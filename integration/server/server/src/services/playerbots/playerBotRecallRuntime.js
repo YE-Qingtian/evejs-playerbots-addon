@@ -65,6 +65,15 @@ function stationsNear(systemID, maxHops = 12) {
   const world = deps.world();
   const start = world.getSolarSystemByID(systemID) || {};
   const highsecStart = Number(start.security) >= 0.45;
+  let regionPolicy = null;
+  try {
+    const policy = require("./playerBotRegionPolicy");
+    if (policy.isConvergenceActiveForWorld(world) && policy.isSystemAllowed(systemID, world)) {
+      regionPolicy = policy;
+    }
+  } catch (_) {
+    regionPolicy = null;
+  }
   const found = [];
   const queue = [{ systemID, hops: 0 }];
   const seen = new Set([systemID]);
@@ -72,7 +81,8 @@ function stationsNear(systemID, maxHops = 12) {
     const current = queue[cursor];
     const system = world.getSolarSystemByID(current.systemID) || {};
     // From a high-security home the overflow stays in high security.
-    if (current.hops > 0 && (!highsecStart || Number(system.security) >= 0.45)) {
+    if (current.hops > 0 && (!highsecStart || Number(system.security) >= 0.45) &&
+        (!regionPolicy || regionPolicy.isSystemAllowed(current.systemID, world))) {
       for (const station of world.getStationsForSystem(current.systemID) || []) {
         const stationID = positive(station.stationID || station.itemID);
         if (stationID) found.push({ stationID, systemID: current.systemID, hops: current.hops });
@@ -83,6 +93,7 @@ function stationsNear(systemID, maxHops = 12) {
       const far = world.getStargateByID(gate.destinationID);
       const next = positive(gate.destinationSolarSystemID || far && far.solarSystemID);
       if (!next || seen.has(next)) continue;
+      if (regionPolicy && !regionPolicy.isSystemAllowed(next, world)) continue;
       seen.add(next);
       queue.push({ systemID: next, hops: current.hops + 1 });
     }

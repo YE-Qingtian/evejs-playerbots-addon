@@ -215,27 +215,35 @@ const PRIORITY_JOBS = Object.freeze({
 function jobTargets(corporationID, size, options = {}) {
   const total = Math.max(0, Math.trunc(Number(size) || 0));
   const pirate = (options.specialty || managedSpecialty(corporationID)) === "piracy";
-  const weights = Object.fromEntries(JOBS.map((job) => [job, BASE_WEIGHTS[job] ?? 1]));
+  const jobs = String(process.env.EVEJS_PLAYER_BOTS_PI_ENABLED ?? "1").trim() === "0"
+    ? JOBS.filter((job) => job !== "planetary") : JOBS;
+  const weights = Object.fromEntries(jobs.map((job) => [job, BASE_WEIGHTS[job] ?? 1]));
   for (const order of options.orders || getOrders(corporationID)) {
-    for (const [job, weight] of Object.entries((ORDERS[order.id] || {}).jobs || {})) weights[job] += weight;
+    for (const [job, weight] of Object.entries((ORDERS[order.id] || {}).jobs || {})) {
+      if (Object.hasOwn(weights, job)) weights[job] += weight;
+    }
   }
   let dashboard = options.priorityIDs;
   if (!dashboard) {
     try { dashboard = require("./playerBotCorporationPriorities").getCorporationPriorities(corporationID).priorityIDs; } catch (_) { dashboard = []; }
   }
-  for (const id of dashboard || []) for (const job of PRIORITY_JOBS[id] || []) weights[job] += 0.5;
-  const counts = Object.fromEntries(JOBS.map((job) => [job, 0]));
+  for (const id of dashboard || []) {
+    for (const job of PRIORITY_JOBS[id] || []) {
+      if (Object.hasOwn(weights, job)) weights[job] += 0.5;
+    }
+  }
+  const counts = Object.fromEntries(jobs.map((job) => [job, 0]));
   // One of each first, heaviest job first when there are fewer pilots than jobs.
-  const byWeight = [...JOBS].sort((a, b) => weights[b] - weights[a] || JOBS.indexOf(a) - JOBS.indexOf(b));
+  const byWeight = [...jobs].sort((a, b) => weights[b] - weights[a] || JOBS.indexOf(a) - JOBS.indexOf(b));
   let left = total;
   for (const job of byWeight) { if (left <= 0) break; counts[job] += 1; left -= 1; }
-  const sum = JOBS.reduce((acc, job) => acc + weights[job], 0);
-  const shares = JOBS.map((job) => ({ job, exact: left * weights[job] / sum }));
+  const sum = jobs.reduce((acc, job) => acc + weights[job], 0);
+  const shares = jobs.map((job) => ({ job, exact: left * weights[job] / sum }));
   for (const share of shares) { const whole = Math.floor(share.exact); counts[share.job] += whole; share.rest = share.exact - whole; }
-  let given = JOBS.reduce((acc, job) => acc + counts[job], 0);
+  let given = jobs.reduce((acc, job) => acc + counts[job], 0);
   for (const share of shares.sort((a, b) => b.rest - a.rest)) { if (given >= total) break; counts[share.job] += 1; given += 1; }
   const out = {};
-  for (const job of JOBS) out[job === "combat" ? (pirate ? "piracy" : "security") : job] = counts[job];
+  for (const job of jobs) out[job === "combat" ? (pirate ? "piracy" : "security") : job] = counts[job];
   return out;
 }
 

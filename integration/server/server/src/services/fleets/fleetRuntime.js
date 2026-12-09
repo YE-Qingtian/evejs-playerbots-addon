@@ -1755,7 +1755,13 @@ function inviteCharacter(session, fleetID, inviteeCharID, wingID, squadID, role,
   if (!normalizedInvitee || normalizedInvitee === inviterCharID) {
     return false;
   }
-  if (getFleetForCharacter(normalizedInvitee)) {
+  const bot = require("../playerbots/playerBotRuntime").listBots()
+    .find((entry) => Number(entry.characterID) === normalizedInvitee);
+  if (bot && require("../playerbots/playerBotFleetUpRuntime").mayAcceptInvite(bot, inviterCharID) !== true) return false;
+  const previousFleet = getFleetForCharacter(normalizedInvitee);
+  const canTransferBot = bot && !options.autoAccept && !session?._playerBotActor &&
+    previousFleet && previousFleet.fleetID !== fleet.fleetID;
+  if (previousFleet && !canTransferBot) {
     throwWrappedUserError("FleetError");
   }
   // A placed invitation (the invite menu's places: a wing, a squad or a role said) is held to the inviter's command;
@@ -1777,6 +1783,15 @@ function inviteCharacter(session, fleetID, inviteeCharID, wingID, squadID, role,
   } else if (invitedSquadID) {
     placement.squadID = invitedSquadID;
   }
+  let actorSession;
+  if (bot) actorSession = require("../playerbots/playerBotSpaceRuntime").getActorSession(bot);
+  if (canTransferBot) {
+    const joinLimit = fleet.advert?.advertJoinLimit ?? FLEET.MAX_MEMBERS_IN_FLEET;
+    if (fleet.members.size >= Math.min(fleet.maxSize, FLEET.MAX_MEMBERS_IN_FLEET, Math.max(1, toInteger(joinLimit, FLEET.MAX_MEMBERS_IN_FLEET)))) {
+      throwWrappedUserError("FleetTooManyMembers");
+    }
+    leaveFleet(actorSession, previousFleet.fleetID);
+  }
   createInviteRecord(fleet, inviterCharID, normalizedInvitee, placement, options);
 
   const inviteeSession = findSessionByCharacterID(normalizedInvitee);
@@ -1792,25 +1807,7 @@ function inviteCharacter(session, fleetID, inviteeCharID, wingID, squadID, role,
 
   // Managed pilots are online virtual actors with no client to click the
   // invitation. Seat them through the same accept authority used by a human.
-  const bot = require("../playerbots/playerBotRuntime").listBots()
-    .find((entry) => Number(entry.characterID) === normalizedInvitee);
-  if (bot) {
-    // A bot takes invitations from its corporation, alliance and allies only
-    // (playerBotFleetUpRuntime.mayAcceptInvite); anyone else's lapses.
-    let allowed = true;
-    try { allowed = require("../playerbots/playerBotFleetUpRuntime").mayAcceptInvite(bot, inviterCharID) === true; } catch (_) { allowed = true; }
-    if (!allowed) {
-      clearInvite(normalizedInvitee);
-      log.info(`[Fleet] Playerbot ${normalizedInvitee} declined fleet ${fleet.fleetID} from ${inviterCharID} (not its corporation, alliance or ally).`);
-      return false;
-    }
-    const space = require("../playerbots/playerBotSpaceRuntime");
-    const actorSession = space.getActorSession(bot);
-    // A bot in a player's fleet is a real, connected pilot from now on, even
-    // docked (playerBotSightRuntime): fleet window, orders, warps.
-    if (!require("../playerbots/playerBotRuntime").getBotByCharacterID(inviterCharID) && typeof space.makeReal === "function") {
-      try { space.makeReal(bot.characterID, actorSession); } catch (_) { /* next reconcile */ }
-    }
+  if (actorSession) {
     acceptInvite(actorSession, fleet.fleetID, getSessionShipTypeID(actorSession));
   }
 

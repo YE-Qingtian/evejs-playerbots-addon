@@ -55,8 +55,13 @@ function hash(value) {
   return h;
 }
 
+function planetaryEnabled() {
+  return String(process.env.EVEJS_PLAYER_BOTS_PI_ENABLED ?? "1").trim() !== "0";
+}
+
 function primaryKind(bot) {
-  return SPECIALTY_KIND[String(bot && bot.specialty || "").toLowerCase()] || "mining";
+  const kind = SPECIALTY_KIND[String(bot && bot.specialty || "").toLowerCase()];
+  return !kind || (kind === "planetary" && !planetaryEnabled()) ? "mining" : kind;
 }
 
 // The corporation's standing orders lead (playerBotCorpOrdersRuntime), then
@@ -89,6 +94,7 @@ function workOrder(bot, options = {}) {
   const brain = options.brain === undefined ? brainBridge() : options.brain;
   const primary = primaryKind(bot);
   const ordered = [...new Set([primary, ...corporationKinds(bot && bot.corporationID, readPriorities, brain, options.readOrders), ...DEFAULT_ORDER])];
+  if (!planetaryEnabled() && ordered.includes("planetary")) ordered.splice(ordered.indexOf("planetary"), 1);
   // The brain's pick for a bot near players leads, then the usual order.
   let suggested = null;
   try { suggested = brain && brain.preferredWork(bot && bot.characterID); } catch (_) { suggested = null; }

@@ -102,6 +102,9 @@ function getCampaignObjectives(bot, options = {}) {
   if (!cached || cached.expiresAt <= now) for (const system of worldData.getSolarSystems()) {
     const systemID = normalizeID(system.solarSystemID || system.solarSystemID2);
     if (!systemID) continue;
+    try {
+      if (!require("./playerBotRegionPolicy").isSystemAllowed(systemID, worldData)) continue;
+    } catch (_) { /* no region policy */ }
     const state = sov.getSystemState(systemID);
     const hubs = (Array.isArray(state && state.structures) ? state.structures : [])
       .filter((structure) => Number(structure.typeID) === HUB_TYPE_ID && normalizeID(structure.itemID));

@@ -707,7 +707,10 @@ function manageEwar(session, entity, cap, target, distance, angularVel, mode = "
 function selectOptimalChargeByType(characterID, shipID, weapons, target, distance, cargoItems, shipItem) {
   const wanted = new Map();
   for (const w of weapons) {
-    if (wanted.has(w.typeID) || w.chargeOptional) continue;
+    // Decision 1: keep 1s range-based crystal switching for laser turrets;
+    // non-laser weapons use randomly chosen cheap compatible ammo on reload
+    // rather than mid-magazine swapping.
+    if (w.family !== "laserTurret" || wanted.has(w.typeID) || w.chargeOptional) continue;
     wanted.set(w.typeID, 0);
     const candidates = new Map();
     if (w.charge) candidates.set(Number(w.charge.typeID), w.charge);
@@ -743,7 +746,7 @@ function selectOptimalChargeByType(characterID, shipID, weapons, target, distanc
   return wanted.size ? wanted : null;
 }
 
-function reloadWeapons(bot, session, shipID, weaponsToReload, state, now, wantedMap, cargoItems) {
+function reloadWeapons(bot, session, shipID, weaponsToReload, state, now, wantedMap, cargoItems, rng = Math.random) {
   const fitting = fittingState();
   const byType = new Map();
   for (const w of weaponsToReload) {
@@ -756,7 +759,19 @@ function reloadWeapons(bot, session, shipID, weaponsToReload, state, now, wanted
   for (const [typeID, group] of byType) {
     const compat = compatibleCargo(bot.characterID, shipID, typeID, cargoItems);
     if (!compat.length) continue;
-    const preferredID = (wantedMap && wantedMap.get(typeID)) || (group[0].charge && Number(group[0].charge.typeID)) || state.lastChargeTypeID.get(typeID) || 0;
+    const isLaser = group[0] && group[0].family === "laserTurret";
+    let preferredID = (wantedMap && wantedMap.get(typeID)) || 0;
+    if (!preferredID && !isLaser) {
+      // Decision 1: randomly pick among compatible non-laser ammo types in cargo.
+      const uniqueTypes = [...new Set(compat.map((i) => Number(i.typeID)).filter((id) => id > 0))];
+      if (uniqueTypes.length > 0) {
+        const pickIdx = Math.min(uniqueTypes.length - 1, Math.floor(Math.max(0, Number(rng()) || 0) * uniqueTypes.length));
+        preferredID = uniqueTypes[pickIdx];
+      }
+    }
+    if (!preferredID) {
+      preferredID = (group[0].charge && Number(group[0].charge.typeID)) || state.lastChargeTypeID.get(typeID) || 0;
+    }
     let stacks = preferredID ? compat.filter((i) => Number(i.typeID) === Number(preferredID)) : [];
     if (!stacks.length) {
       const topType = Number(compat[0].typeID);

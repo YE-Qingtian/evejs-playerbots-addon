@@ -10,6 +10,7 @@ import { prefs, setPref, onPrefs, applyTheme, effectiveTheme, REFRESH_CHOICES } 
 import { openPalette, closePalette, paletteOpen } from "./palette.js";
 import { renderRail } from "./rail.js";
 import * as activity from "./view-activity.js";
+import * as market from "./view-market.js";
 import * as corporations from "./view-corporations.js";
 import * as fleets from "./view-fleets.js";
 import * as reputation from "./view-reputation.js";
@@ -30,9 +31,10 @@ import * as guide from "./view-guide.js";
 import * as freight from "./view-freight.js";
 import { PAGE_TOPICS } from "./guide-content.js";
 
-const VIEWS = { freight, story, activity, corporations, industry, alliances, fleets, reputation, history, world, killmails, brain, economy, projects, director, performance, processes, settings, guide };
+const VIEWS = { freight, story, activity, market, corporations, industry, alliances, fleets, reputation, history, world, killmails, brain, economy, projects, director, performance, processes, settings, guide };
 export const NAV = [
   { view: "activity", label: "Activity", icon: "activity", key: "a", group: "Monitor" },
+  { view: "market", label: "Bot Market", icon: "briefcase", key: "m", group: "Monitor" },
   { view: "world", label: "World", icon: "world", key: "w", group: "Monitor" },
   { view: "killmails", label: "Killmails", icon: "target", key: "k", group: "Monitor" },
   { view: "story", label: "Story", icon: "history", key: "y", group: "Monitor" },

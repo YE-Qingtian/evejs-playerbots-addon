@@ -133,7 +133,10 @@ function desiredFit(structureTypeID) {
   add([...(large ? LARGE_WEAPONS : []), ...WEAPONS], "hi", slotCount(structureTypeID, "hiSlots", 3));
   add(MIDS, "med", slotCount(structureTypeID, "medSlots", 3));
   add(LOWS, "low", slotCount(structureTypeID, "lowSlots", 2));
-  const services = [...SERVICES[kind], ...(/Sotiyo/i.test(name) ? ["Standup Capital Shipyard I"] : [])];
+  let services = [...SERVICES[kind], ...(/Sotiyo/i.test(name) ? ["Standup Capital Shipyard I"] : [])];
+  if (kind === "refinery" && !require("./playerBotMoonMiningRuntime").enabled()) {
+    services = services.filter((service) => service !== "Standup Moon Drill I");
+  }
   add(services, "service", slotCount(structureTypeID, "serviceSlots", kind === "citadel" ? 3 : 3));
   // Ammunition for each launcher in the fit: the first kind this server has.
   for (const part of parts.filter((entry) => AMMO[entry.name])) {

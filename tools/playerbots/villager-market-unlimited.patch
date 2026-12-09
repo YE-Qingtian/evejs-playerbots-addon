@@ -1,0 +1,126 @@
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -3042,6 +3042,26 @@
+     Ok(response)
+ }
+ 
++fn is_unlimited_seed_stock(
++    transaction: &Transaction<'_>,
++    station_id: u64,
++    type_id: u32,
++) -> Result<bool> {
++    let configured: bool = transaction.query_row(
++        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'unlimited_seed_stock')",
++        [],
++        |row| row.get(0),
++    )?;
++    if !configured {
++        return Ok(false);
++    }
++    Ok(transaction.query_row(
++        "SELECT EXISTS(SELECT 1 FROM unlimited_seed_stock WHERE station_id = ?1 AND type_id = ?2)",
++        params![station_id, type_id],
++        |row| row.get(0),
++    )?)
++}
++
+ fn fill_order_in_db(database_path: &Path, request: FillOrderRequest) -> Result<FillOrderResponse> {
+     if request.fill_quantity == 0 {
+         bail!("fill_quantity must be greater than zero");
+@@ -3080,13 +3100,20 @@
+             bail!("fill quantity exceeds remaining order volume");
+         }
+ 
+-        let next_remaining = vol_remaining - request.fill_quantity;
+-        transaction.execute(
+-            "UPDATE seed_stock
+-             SET quantity = ?3, updated_at = ?4
+-             WHERE station_id = ?1 AND type_id = ?2",
+-            params![station_id, type_id, next_remaining, now_rfc3339()],
+-        )?;
++        let unlimited = vol_remaining == i32::MAX as u64
++            && is_unlimited_seed_stock(&transaction, station_id, type_id)?;
++        let next_remaining = if unlimited {
++            vol_remaining
++        } else {
++            let remaining = vol_remaining - request.fill_quantity;
++            transaction.execute(
++                "UPDATE seed_stock
++                 SET quantity = ?3, updated_at = ?4
++                 WHERE station_id = ?1 AND type_id = ?2",
++                params![station_id, type_id, remaining, now_rfc3339()],
++            )?;
++            remaining
++        };
+         let response = FillOrderResponse {
+             order_id: request.order_id,
+             owner_id: 0,
+@@ -3104,7 +3131,7 @@
+             } else {
+                 "open".to_string()
+             },
+-            invalidated: true,
++            invalidated: !unlimited,
+             duplicate: false,
+         };
+         return commit_fill(
+@@ -4092,6 +4119,59 @@
+     }
+ 
+     #[test]
++    fn unlimited_seed_sell_fill_keeps_quantity_and_replays_receipt() -> Result<()> {
++        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
++        let database_path = std::env::temp_dir().join(format!(
++            "evejs-market-unlimited-stock-{}-{unique}.sqlite",
++            std::process::id()
++        ));
++        let station_id = 60_003_760_u64;
++        let type_id = 2393_u32;
++        let quantity = i32::MAX as u64;
++        {
++            let connection = load_connection(&database_path)?;
++            connection.execute_batch(SCHEMA_SQL)?;
++            connection.execute_batch(
++                "CREATE TABLE market_fill_receipts (
++                   idempotency_key TEXT PRIMARY KEY, order_id INTEGER NOT NULL,
++                   fill_quantity INTEGER NOT NULL, response_json TEXT NOT NULL, created_at TEXT NOT NULL
++                 );
++                 CREATE TABLE unlimited_seed_stock (
++                   station_id INTEGER NOT NULL, type_id INTEGER NOT NULL, PRIMARY KEY (station_id, type_id)
++                 );",
++            )?;
++            connection.execute(
++                "INSERT INTO seed_stock VALUES (?1, 30000142, 20000020, 10000002, ?2, 8.0, ?3, ?3, 1, ?4)",
++                params![station_id, type_id, quantity, now_rfc3339()],
++            )?;
++            connection.execute("INSERT INTO unlimited_seed_stock VALUES (?1, ?2)", params![station_id, type_id])?;
++        }
++        let request = FillOrderRequest {
++            order_id: seed_sell_order_id(station_id, type_id),
++            fill_quantity: 3,
++            idempotency_key: Some("test:unlimited-seed-sell-fill".to_string()),
++        };
++        let first = fill_order_in_db(&database_path, request.clone())?;
++        assert_eq!(first.filled_quantity, 3);
++        assert_eq!(first.vol_remaining, quantity);
++        assert!(!first.invalidated);
++        let replay = fill_order_in_db(&database_path, request)?;
++        assert_eq!(replay.vol_remaining, quantity);
++        assert!(replay.duplicate);
++        {
++            let connection = load_connection(&database_path)?;
++            let persisted: u64 = connection.query_row(
++                "SELECT quantity FROM seed_stock WHERE station_id = ?1 AND type_id = ?2",
++                params![station_id, type_id],
++                |row| row.get(0),
++            )?;
++            assert_eq!(persisted, quantity);
++        }
++        remove_test_database(&database_path);
++        Ok(())
++    }
++
++    #[test]
+     fn cancelling_an_order_records_one_recoverable_terminal_event() -> Result<()> {
+         let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+         let database_path = std::env::temp_dir().join(format!(

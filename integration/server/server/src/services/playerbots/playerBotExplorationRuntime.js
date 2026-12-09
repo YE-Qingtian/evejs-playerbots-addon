@@ -787,19 +787,34 @@ function lootTypeID(entry) {
 function hackSites(sites, systemID, levels, operationID, random, now, kitted = true) {
   const hacked = readState().hacked;
   const loot = deps.loot();
+  const grants = [];
   const haul = {};
   const report = [];
   for (const site of sites.filter((entry) => HACKABLE_FAMILIES[entry.family] && !hacked[String(entry.instanceID)]).slice(0, MAX_HACKS_PER_SYSTEM)) {
-    const containers = 3 + (site.difficulty > 2 ? 1 : 0);
+    const instance = deps.dungeons().getInstance?.(site.instanceID);
+    const template = instance && deps.dungeonAuthority().getTemplateByIDReadOnly(instance.templateID);
+    const universe = template && require("../dungeon/dungeonUniverseSiteService");
+    const native = universe && universe._testing;
+    const hints = native && native.resolvePopulationHints(instance, template);
+    const root = native && universe.buildSiteEntity(instance);
+    const descriptors = native ? native.buildContainerEntities(instance, root, hints, template)
+      .filter(can => /^(pirate|sleeper|talocan|ghost)_.*loot$/.test(can.dungeonSiteContentLootProfile || "")) : [];
+    const containers = template ? descriptors.length : 3 + (site.difficulty > 2 ? 1 : 0);
+    const localPirates = template && require("../../space/npc/pirateFactionPolicy").resolvePirateFactionKeyForSystem(systemID);
+    const label = template?.resolvedName || template?.name || site.label;
+    const lootTemplate = localPirates && !/angel|cartel|blood|guristas|pith|sansha|serpentis/i.test(label)
+      ? { ...template, resolvedName: label + " " + localPirates } : template;
     let opened = 0;
     for (let index = 0; index < containers; index += 1) {
       if (random() >= hackChance(levels, site.family, site.difficulty, kitted)) continue;
       opened += 1;
       let entries = null;
       try {
-        entries = loot.rollTieredContainerLoot({
+        entries = native ? native.buildLootGrantEntriesForContainer(descriptors[index], hints,
+          { instance, siteEntity: root, template: lootTemplate }) : loot.rollTieredContainerLoot({
           profileKey: HACKABLE_FAMILIES[site.family],
-          role: "container",
+          role: (site.family === "data" ? ["info_shard","com_tower","mainframe","databank"] :
+            ["debris","rubble","remains","ruins"])[index % 4],
           siteLabel: site.label,
           securityBand: securityBand(systemID),
           seed: `playerbot-explore:${site.instanceID}:${operationID}:${index}`,
@@ -808,13 +823,15 @@ function hackSites(sites, systemID, levels, operationID, random, now, kitted = t
       for (const entry of Array.isArray(entries) ? entries : []) {
         const typeID = lootTypeID(entry);
         const quantity = Math.max(1, Math.trunc(Number(entry.quantity) || 1));
-        if (typeID) haul[String(typeID)] = (haul[String(typeID)] || 0) + quantity;
+        if (typeID) {
+          grants.push({ itemType: typeID, quantity, options: entry.options || undefined });
+          haul[String(typeID)] = (haul[String(typeID)] || 0) + quantity;
+        }
       }
     }
-    hacked[String(site.instanceID)] = now;
     report.push({ instanceID: site.instanceID, family: site.family, label: site.label, containers, opened });
   }
-  return { haul, report };
+  return { haul, report, grants };
 }
 
 // ------------------------------------------------------------------ filaments
@@ -1160,10 +1177,20 @@ function startScan(operation, bot, kit, now, systemID) {
 // otherwise the market at base.
 function decideDropoff(operation) {
   const corporationID = positive(operation.corporationID);
+  const lootSortingOn = typeof process !== "undefined" && String(process.env.EVEJS_PLAYER_BOTS_LOOT_SORTING || "0").trim() === "1";
+  if (lootSortingOn && corporationID) {
+    try {
+      const villager = require("./playerBotVillagerEconomyRuntime");
+      if (villager && typeof villager.isPlayerManaged === "function" && villager.isPlayerManaged(corporationID)) {
+        const stationID = require("./playerBotLootSortingRuntime").playerIndustryStationID();
+        if (stationID > 0) return { mode: "deposit", stationID };
+      }
+    } catch (_) { /* fall through */ }
+  }
   let deposit = null;
   try { deposit = deps.deposit(); } catch (_) { deposit = null; }
   try {
-    if (deposit && deposit.isEnabled(corporationID)) {
+    if (deposit && (lootSortingOn || deposit.isEnabled(corporationID))) {
       const depot = deposit.resolveDepot(corporationID);
       if (depot && positive(depot.stationID)) return { mode: "deposit", stationID: positive(depot.stationID) };
     }
@@ -1204,9 +1231,10 @@ async function dropOff(operation, bot, kit) {
   if (!stacks.length) return kit.finish(operation, `Exploration done (${value} haul): nothing left to drop off.`);
   if (plan.mode === "deposit") {
     const deposit = deps.deposit();
+    const lootSortingOn = typeof process !== "undefined" && String(process.env.EVEJS_PLAYER_BOTS_LOOT_SORTING || "0").trim() === "1";
     let prepared = null;
     try {
-      if (deposit.getSettings(operation.corporationID).target === "hangar") {
+      if (lootSortingOn || deposit.getSettings(operation.corporationID).target === "hangar") {
         prepared = await deps.hangars().prepareDeposit(bot, positive(operation.corporationID), plan.stationID, "explore");
       }
     } catch (_) { prepared = null; }
@@ -1215,8 +1243,11 @@ async function dropOff(operation, bot, kit) {
     return kit.finish(operation, `Exploration done: deposited ${filed} stack(s) worth about ${value} in ${target.label}.`);
   }
   if (plan.mode === "industry") {
-    const filed = fileStacks(operation, stacks, { locationID: plan.officeID, flagID: 117, label: "the Industry hangar", fallback: null });
-    if (filed) return kit.finish(operation, `Exploration done: filed ${filed} stack(s) worth about ${value} in the corporation's Industry hangar.`);
+    const lootSortingOn = typeof process !== "undefined" && String(process.env.EVEJS_PLAYER_BOTS_LOOT_SORTING || "0").trim() === "1";
+    const flagID = lootSortingOn ? 121 : 117;
+    const label = lootSortingOn ? "the corporation's Loot hangar" : "the corporation's Industry hangar";
+    const filed = fileStacks(operation, stacks, { locationID: plan.officeID, flagID, label, fallback: null });
+    if (filed) return kit.finish(operation, `Exploration done: filed ${filed} stack(s) worth about ${value} in ${label}.`);
   }
   if (typeof kit.sellLoot === "function") {
     const sale = await kit.sellLoot(operation, bot, plan.stationID, Object.keys(operation.haul || {}).map(Number));
@@ -1291,6 +1322,17 @@ async function advance(operation, bot, kit) {
   // A trip saved by an older version (no chain walk recorded) starts its walk
   // over from its target system.
   if (WALK_STAGES.has(operation.stage) && !operation.walk) operation.stage = "to-site";
+  if (["start", "to-site", "to-base"].includes(operation.stage)) {
+    const { character } = shipOf(bot);
+    const current = positive(character.solarSystemID);
+    if (!positive(character.stationID || character.structureID) && isWormholeSpace(current)) {
+      operation.walk ||= { current, path: [], visited: [current], exits: [], startedAt: now, systems: 1 };
+      operation.walk.inSpace = true;
+      enterStranded(operation, bot, { systemID: current, pairID: null, real: true }, kit, now);
+      kit.save(operation);
+      return { delayMs: STEP_MS };
+    }
+  }
   if (operation.stage === "to-site") {
     const { character } = shipOf(bot);
     const origin = positive(character.solarSystemID);
@@ -1369,13 +1411,29 @@ async function advance(operation, bot, kit) {
     // Fresh read: a site that despawned meanwhile is not run.
     const sites = listSites(walk.current, now, { fresh: true }).filter((site) => wanted.has(site.instanceID));
     pruneHacked(now);
-    const { haul, report } = hackSites(sites, walk.current, levels, operation.operationID, random, now, explorationKitted(bot));
-    const grants = Object.entries(haul).map(([typeID, quantity]) => ({ itemType: Number(typeID), quantity }));
-    const { shipID } = shipOf(bot);
-    if (grants.length && shipID) {
-      const result = deps.itemStore().grantItemsToCharacterLocation(bot.characterID, shipID, kit.inventory.FLAG_CARGO, grants);
-      if (!result || result.success === false) kit.record(operation, `The loot could not be loaded (${result && result.errorMsg || "unknown"}).`);
+    if (!operation.pendingHack) {
+      operation.pendingHack = hackSites(sites, walk.current, levels, operation.operationID, random, now, explorationKitted(bot));
+      await (kit.saveDurable || kit.save)(operation);
     }
+    const { haul, report, grants } = operation.pendingHack;
+    const { shipID } = shipOf(bot);
+    if (grants.length) {
+      const store = deps.itemStore();
+      const result = store.grantItemsToOwnerLocationIdempotent
+        ? store.grantItemsToOwnerLocationIdempotent(bot.characterID, shipID, kit.inventory.FLAG_CARGO, grants,
+          { receiptKey: `playerbot-explore:${operation.operationID}:${walk.current}` })
+        : store.grantItemsToCharacterLocation(bot.characterID, shipID, kit.inventory.FLAG_CARGO, grants);
+      if (!result?.success) { kit.record(operation, `Cargo delivery pending: ${result?.errorMsg || "unknown"}`); return { delayMs: 60_000 }; }
+      const copies = (result.data?.items || []).filter(item => Number(item.singleton) === 2);
+      for (const grant of grants.filter(entry => entry.options?.blueprintState)) {
+        const index = copies.findIndex(item => Number(item.typeID) === grant.itemType);
+        const initialized = require("../inventory/blueprintRewardState").ensureGrantedBlueprintCopyState(
+          index < 0 ? [] : copies.splice(index, 1), grant.options.blueprintState);
+        if (!initialized.success) { kit.record(operation, initialized.errorMsg); return { delayMs: 60_000 }; }
+      }
+    }
+    for (const entry of report) readState().hacked[String(entry.instanceID)] = now;
+    delete operation.pendingHack;
     for (const [typeID, units] of Object.entries(haul)) operation.haul[typeID] = (operation.haul[typeID] || 0) + units;
     operation.hacks.push(...report.map((entry) => ({ ...entry, systemID: walk.current })));
     operation.haulValue = haulValue(operation.haul);
@@ -1638,9 +1696,12 @@ module.exports = {
   advance,
   buildWormholeMap,
   chooseExploration,
+  activeTrips(now = deps.now()) {
+    let count = 0;
+    for (const claim of claims.values()) if (claim.until > now) count += 1;
+    return count;
+  },
   releaseClaim: (systemID) => claims.delete(positive(systemID)),
-  // Trips under way (each holds a claim on its target system).
-  activeTrips: (now = deps.now()) => { let count = 0; for (const claim of claims.values()) if (claim.until > now) count += 1; return count; },
   maxJumps,
   enabled,
   noteThreat,

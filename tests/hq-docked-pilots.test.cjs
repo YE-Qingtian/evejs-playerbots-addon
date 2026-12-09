@@ -21,9 +21,12 @@ function slice(source, from, to) {
 }
 
 test("a player corporation's pilots are not held while its players are online", () => {
-  assert.doesNotMatch(director, /held for its players/);
-  assert.doesNotMatch(director, /shouldDeferHumanCorporationBot/);
-  assert.doesNotMatch(fs.readFileSync(require.resolve(`${SERVICES}/playerBotConfigurationRuntime`), "utf8"), /humanCorpWorkingMin/);
+  const env = fs.readFileSync(require.resolve("../deploy/villager.env"), "utf8");
+  assert.match(env, /^EVEJS_PLAYER_BOTS_DEFER_HUMAN_CORP=0$/m);
+  const context = { process: { env: { EVEJS_PLAYER_BOTS_DEFER_HUMAN_CORP: "0" } } };
+  vm.runInNewContext(`${slice(director, "function shouldDeferHumanCorporationBot(", "\n}\n")}\n}
+    this.defer = shouldDeferHumanCorporationBot;`, context);
+  assert.equal(context.defer({ hasHuman: true }), false);
 });
 
 function idleSov({ fit = false, request = null, rearm = null } = {}) {

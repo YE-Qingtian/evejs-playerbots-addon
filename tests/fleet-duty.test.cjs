@@ -175,6 +175,10 @@ function world(overrides = {}) {
       mineNearestAsteroid: async () => { log("mine"); return { success: true, targetID: 9001 }; },
     },
     "./playerBotCombatPolicy": { isPirateNpc: (entity) => entity && entity.npcEntityType === "npc" },
+    "./playerBotPorpoiseRuntime": {
+      isPorpoise: (pilot) => characters.get(pilot.characterID)?.shipTypeID === 42244,
+      serviceFleetBursts: (_attached, enabled) => log("bursts", enabled),
+    },
     "./playerBotCombatRuntime": {
       authorizeFleetAttackTarget: () => ({ success: false }),
       findNearestRepairStation: () => ({ success: true, stationID: STATION }),
@@ -214,6 +218,7 @@ function world(overrides = {}) {
       jettisonItemsForSession: (session, ids) => { log("jettison", ids); return { success: true }; },
     },
     "../../space/runtime": { getSceneForSession: () => scene },
+    "../../space/runtime/inventoryLootRights": { sessionHasInventoryLootRight: (_session, wreck) => wreck.owned === true },
     "../../space/runtime/moduleActivationEffectRecord": { resolveDefaultActivationEffect: () => null },
     "../mining/miningNpcOperations": { resolveAvailableMineableTargetEntries: () => [] },
     "../../_secondary/fitting/fittingStore": {
@@ -444,6 +449,28 @@ test("on the FC's grid a miner mines with lasers and drones", async () => {
   assert.deepEqual(w.names("mineDrones")[0].slice(1), [2, 9001]);
 });
 
+test("a Porpoise in a Rorqual mining fleet recalls mining drones before launching combat drones", async () => {
+  const w = world({ roleFits: ["security"] });
+  enableDuty(w, "mining");
+  w.characters.get(FC).shipTypeID = 28352;
+  w.characters.get(BOT).shipTypeID = 42244;
+  w.characters.get(BOT).stationID = 0;
+  w.state.inSpace = true;
+  w.visible.push(w.rat);
+  w.dynamicEntities.set(w.rat.itemID, w.rat);
+  w.dynamicEntities.set(9120, { itemID: 9120, kind: "drone", controllerID: BOT_SHIP, typeID: 10246 });
+  w.items.push({ itemID: 72, ownerID: BOT, locationID: BOT_SHIP, flagID: 87, typeID: 2454, stacksize: 5 });
+  const first = await w.step();
+  assert.deepEqual(w.names("bursts").at(-1), ["bursts", false]);
+  assert.equal(w.names("returnBay").length, 1);
+  assert.equal(w.names("launchDrones").length, 0);
+  const locking = await w.step(first.operation);
+  assert.deepEqual(w.names("lockTarget")[0], ["lockTarget", w.rat.itemID]);
+  await w.step(locking.operation);
+  assert.deepEqual(w.names("launchDrones")[0][1], [[72, 5]]);
+  assert.equal(w.names("mine").length, 0);
+});
+
 test("a full miner unloads into the FC's fleet hangar, or a jet can without access", async () => {
   const w = world({ cargo: { capacity: 5_000, used: 4_800, free: 200 } });
   enableDuty(w, "mining");
@@ -463,6 +490,22 @@ test("a full miner unloads into the FC's fleet hangar, or a jet can without acce
   step = await w.step(step.operation);
   assert.deepEqual(w.names("jettison")[0][1], [52]);
   assert.match(w.names("record").at(-1)[1], /does not allow fleet access/);
+});
+
+test("a guard recovers its rat's loot when the grid is clear and leaves other wrecks alone", async () => {
+  const w = world({ roleFits: ["security"] });
+  enableDuty(w, "escort");
+  w.characters.get(BOT).stationID = 0;
+  w.state.inSpace = true;
+  w.visible.push(w.rat);
+  w.dynamicEntities.set(w.rat.itemID, w.rat);
+  const { operation } = await w.step(w.duty({ fleetType: "escort" }));
+  assert.equal(operation.escortWrecks[0].targetID, w.rat.itemID);
+  w.dynamicEntities.delete(w.rat.itemID);
+  const wreck = (itemID, launcherID, owned) => ({ kind: "wreck", itemID, launcherID, owned, position: w.botEntity.position });
+  w.visible.splice(0, w.visible.length, wreck(7100, 7999, true), wreck(7101, w.rat.itemID, false), wreck(7102, w.rat.itemID, true));
+  await w.step(operation);
+  assert.deepEqual(w.names("loadFromContainer"), [["loadFromContainer", 7102]]);
 });
 
 test("combat bots lock the rat nearest the FC and send drones", async () => {
@@ -733,6 +776,17 @@ test("a ratting bot forms a combat fleet with an idle corpmate docked in its sys
   const [fleet] = plain(w.runtime.getOverview()).fleets;
   assert.equal(fleet.doctrine.fleetType, "combat");
   assert.equal(fleet.botLed, true);
+});
+
+test("a tier-one anomaly leaves other combat pilots available", () => {
+  const w = world({ roleFits: ["security"] });
+  w.fleets.clear();
+  for (const id of [BOT, BOT2]) w.bots.get(id).corporationID = 98000002;
+  w.operations.set(BOT2, { kind: "combat", mode: "security", stage: "to-home", status: "active",
+    autonomous: true, characterID: BOT2, corporationID: 98000002, targetSystemID: SYSTEM, siteInstanceID: 14212, siteDifficulty: 1 });
+  w.runtime.reconcile();
+  assert.equal(w.names("createFleet").length, 0);
+  assert.equal(w.names("invite").length, 0);
 });
 
 test("a trader setting off in a freighter takes combat corpmates along as an escort", () => {

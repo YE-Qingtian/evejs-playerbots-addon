@@ -44,7 +44,6 @@ function hubStationFor(botOrCharacterID) {
     ? economy.getHubStationIDForBot(botOrCharacterID)
     : DEFAULT_MARKET_STATION_ID;
 }
-const LIST_UNDERCUT = 0.98;
 const MAX_CYCLE_RUNS = 100;
 const MAX_CYCLE_SPEND_ISK = 1_000_000_000;
 const MAX_HISTORY = 25;
@@ -359,6 +358,7 @@ function startExpiredCorporateResale(botQuery) {
   if (!bot) return { success: false, message: `No unique playerbot found with that name: ${botQuery}.` };
   const existing = getCycle(bot.characterID);
   if (existing && (ACTIVE_STATUSES.has(existing.status) || existing.status === "review" || existing.pending ||
+      (existing.corporateProcurement && require("./playerBotCorporateProcurement").hasUnsettledShipment(existing)) ||
       existing.loadSheddingPaused === true)) {
     return { success: false, message: `${bot.characterName} already has industry cycle ${existing.cycleID} in progress (${existing.stage}).` };
   }
@@ -409,6 +409,17 @@ function listCycles() {
   return Object.values(readCycleMap()).filter((cycle) => cycle && cycle.characterID);
 }
 
+function shouldAdvanceCycle(cycle) {
+  if (!cycle) return false;
+  if (ACTIVE_STATUSES.has(cycle.status)) return true;
+  if (cycle.status === "blocked" && cycle.stage === "travel" && !cycle.pending &&
+      !cycle.travelRecoveryAttempted && /Could not issue a warp order/.test(cycle.lastError || "")) return true;
+  const pending = cycle.pending;
+  return cycle.status === "review" && pending?.action === "list" &&
+    Array.isArray(pending.baselineOrderIDs) &&
+    (pending.listingAutoRecoveryBlocked !== true || pending.escrowRecoveryChecked !== true);
+}
+
 function listActiveCycles() {
   return listActiveCycleRecords().map(cycle => JSON.parse(JSON.stringify(cycle)));
 }
@@ -416,10 +427,7 @@ function listActiveCycles() {
 // Read-only references for hot director/capacity scans. Keep public list APIs
 // detached because many legacy callers treat their results as mutable copies.
 function listActiveCycleRecords() {
-  return Object.values(readSharedCycleMap()).filter((cycle) => cycle && cycle.characterID &&
-    (ACTIVE_STATUSES.has(cycle.status) || cycle.status === "review" && cycle.pending &&
-      cycle.pending.action === "list" && cycle.pending.listingAutoRecoveryBlocked !== true &&
-      Array.isArray(cycle.pending.baselineOrderIDs)));
+  return Object.values(readSharedCycleMap()).filter((cycle) => cycle && cycle.characterID && shouldAdvanceCycle(cycle));
 }
 
 function listCycleRecords() {
@@ -515,6 +523,23 @@ function journalAfterListingCheckpoint(entry, pending) {
   return startedAtMs > 0 && journalMs > 0 && journalMs >= startedAtMs - 2_000;
 }
 
+function matchesRepricedListing(cycle, pending, order) {
+  const item = itemStore.findItemById(Number(pending.itemID));
+  const escrow = require("../market/marketEscrowState").getEscrowRecord(order.order_id);
+  if (!item || escrow?.escrowType !== "sell" || escrow.escrowState !== "active" || escrow.pendingFill) return false;
+  const elapsed = Date.parse(order.issued_at) - Date.parse(pending.startedAt);
+  const remaining = Number(order.vol_remaining);
+  return elapsed >= -2_000 && elapsed <= 120_000 &&
+    Number(escrow.sourceOwnerId) === getCycleAssetOwnerID(cycle) &&
+    Number(escrow.stationId) === Number(cycle.stationID) &&
+    Number(escrow.typeId) === Number(cycle.productTypeID) &&
+    Number(item.ownerID) === Number(escrow.sourceOwnerId) &&
+    Number(item.locationID) === Number(escrow.escrowLocationID) &&
+    Number(item.typeID) === Number(cycle.productTypeID) &&
+    remaining > 0 && remaining === Number(escrow.remainingQuantity) &&
+    remaining === Number(order.vol_entered) && remaining === Number(item.stacksize ?? item.quantity);
+}
+
 function reconcilePendingListing(cycle) {
   const pending = cycle && cycle.pending;
   if (!pending || pending.action !== "list") return false;
@@ -526,7 +551,8 @@ function reconcilePendingListing(cycle) {
   const baselineIDs = new Set(pending.baselineOrderIDs.map(Number));
   const createdOrders = orders.orders.filter((order) => !baselineIDs.has(Number(order.order_id)));
   if (createdOrders.length > 1 || createdOrders.some((order) =>
-    Math.abs(Number(order.price) - Number(pending.price)) >= 0.01)) return false;
+    Math.abs(Number(order.price) - Number(pending.price)) >= 0.01 &&
+    !matchesRepricedListing(cycle, pending, order))) return false;
   const listed = createdOrders.reduce((total, order) =>
     total + Math.max(0, Math.trunc(Number(order.vol_remaining) || 0)), 0);
   const remainingUnits = countUnits(cycle.characterID, cycle.stationID, cycle.productTypeID, cycle);
@@ -593,6 +619,8 @@ function reconcilePendingListing(cycle) {
     record(cycle, `Recovered pending listing: ${sold} sold, ${listed} still listed; wallet and market journal reconcile.`);
   }
   cycle.pending = null;
+  cycle.status = "active";
+  cycle.lastError = null;
   saveCycle(cycle);
   return true;
 }
@@ -697,10 +725,10 @@ function listCycleItems(cycle, stationID, typeID) {
   const session = getSpace().getActorSession(resolveBotByID(cycle.characterID));
   const locations = getIndustry().resolveFacilityLocations(stationID, ownerID, null, session);
   const flagID = getCycleHangarFlag(cycle);
-  const accessible = locations.some((location) => Number(location.flagID) === flagID &&
+  const accessible = locations.find((location) => Number(location.flagID) === flagID &&
     Number(location.ownerID) === ownerID && location.canView !== false && location.canTake === true);
   if (!accessible) return [];
-  return itemStore.listOwnedItems(ownerID, { locationID: stationID, flagID, typeID });
+  return itemStore.listOwnedItems(ownerID, { locationID: Number(accessible.inventoryLocationID) || stationID, flagID, typeID });
 }
 
 function countUnits(characterID, stationID, typeID, cycle = null) {
@@ -819,6 +847,11 @@ function startCycle(botQuery, blueprintTypeID, runs, maxSpend, options = {}) {
   if (corporateAssets && (autoPlan || !corporationID || hangarDivision < 1 || hangarDivision > 7 || walletDivision < 1 || walletDivision > 7)) {
     return { success: false, message: "Corporation cycles need an explicit blueprint type, a valid member corporation, and hangar and wallet divisions from 1 to 7." };
   }
+  const reservedBlueprintItemID = corporateAssets ? normalizePositiveInteger(options.blueprintItemID) : null;
+  if (reservedBlueprintItemID && listActiveCycleRecords().some(row => row.assetOwnerID === corporationID &&
+      [row.reservedBlueprintItemID, row.blueprintItemID].includes(reservedBlueprintItemID))) {
+    return { success: false, message: "That corporation blueprint is already reserved by another cycle." };
+  }
   let deliverTo = null;
   if (options.deliverTo && Number(options.deliverTo.orderID)) {
     if (corporateAssets) {
@@ -849,6 +882,7 @@ function startCycle(botQuery, blueprintTypeID, runs, maxSpend, options = {}) {
   }
   const existing = getCycle(bot.characterID);
   if (existing && (ACTIVE_STATUSES.has(existing.status) || existing.status === "review" || existing.pending ||
+      (existing.corporateProcurement && require("./playerBotCorporateProcurement").hasUnsettledShipment(existing)) ||
       existing.loadSheddingPaused === true)) {
     return { success: false, message: `${bot.characterName} already has industry cycle ${existing.cycleID} in progress (${existing.stage}). Stop it before starting another.` };
   }
@@ -870,6 +904,9 @@ function startCycle(botQuery, blueprintTypeID, runs, maxSpend, options = {}) {
     blueprintTypeID: Number(definition.blueprintTypeID),
     productTypeID: Number(definition.productTypeID),
     autoPlan,
+    checkMarketProfit: autoPlan || options.checkMarketProfit === true,
+    replenishCorporation: options.replenishCorporation === true && corporateAssets,
+    reservedBlueprintItemID,
     runs: normalizedRuns,
     maxSpend: normalizedSpend,
     minUnitPrice,
@@ -908,6 +945,7 @@ function startCycle(botQuery, blueprintTypeID, runs, maxSpend, options = {}) {
       lastError: existing.lastError,
     } : null,
   };
+  if (options.forecast) setForecast(cycle, options.forecast, "planning");
   const facilityName = facility.stationName || facility.name || String(stationID);
   record(cycle, `Started cycle: ${definition.blueprintName} ×${normalizedRuns} at ${facilityName}, maximum spend ${normalizedSpend.toFixed(2)} ISK${corporateAssets ? ` from corporation hangar ${hangarDivision} and wallet ${walletDivision}` : " from the personal hangar and wallet"}.`);
   saveCycle(cycle);
@@ -924,6 +962,9 @@ function stopCycle(botQuery) {
   const bot = getPlayerBots().resolveBot(botQuery);
   if (!bot) return { success: false, message: `No unique playerbot found with that name: ${botQuery}.` };
   const cycle = getCycle(bot.characterID);
+  if (cycle?.corporateProcurement && runningBots.has(Number(bot.characterID))) {
+    return { success: false, message: `${bot.characterName} is completing a corporation purchase step. Stop after it confirms the result.` };
+  }
   if (!cycle || (!ACTIVE_STATUSES.has(cycle.status) && !["review", "blocked"].includes(cycle.status) &&
       cycle.loadSheddingPaused !== true)) {
     return { success: true, message: `${bot.characterName} has no active industry cycle.` };
@@ -1094,6 +1135,7 @@ async function stepTravel(cycle, bot) {
   if (distance === null) return block(cycle, "blocked", `Station ${cycle.stationID} is not in the local scene.`);
   if (distance > DOCK_WARP_RANGE_METERS) {
     const result = space.warp(bot, cycle.stationID);
+    if (result.blocked) return { delayMs: 15_000, interdictionHold: true };
     if (!result.success) return block(cycle, "blocked", result.message);
     record(cycle, `Warping to station ${cycle.stationID} (${Math.round(distance / 1000)} km).`);
     if (typeof saveCycleDurable === "function") await saveCycleDurable(cycle);
@@ -1515,7 +1557,13 @@ function findUsableBlueprint(cycle) {
   const bot = resolveBotByID(cycle.characterID);
   const session = getSpace().getActorSession(bot);
   const items = listCycleItems(cycle, cycle.stationID, cycle.blueprintTypeID);
+  const reserved = cycle.assetOwner === "corporation"
+    ? new Set(listActiveCycles().filter(row => row.cycleID !== cycle.cycleID && row.assetOwnerID === cycle.assetOwnerID)
+      .map(row => row.reservedBlueprintItemID || row.blueprintItemID).filter(Boolean))
+    : new Set();
   for (const item of items) {
+    if (reserved.has(Number(item.itemID)) ||
+        (cycle.reservedBlueprintItemID && Number(item.itemID) !== cycle.reservedBlueprintItemID)) continue;
     const blueprint = industry.getBlueprintByItemID(item.itemID, session);
     if (!blueprint || Number(blueprint.ownerID) !== getCycleAssetOwnerID(cycle) || blueprint.jobID) continue;
     if (!blueprint.original && Number(blueprint.runs) < cycle.runs) continue;
@@ -1524,15 +1572,187 @@ function findUsableBlueprint(cycle) {
   return null;
 }
 
-// Mineral-only T1 blueprints that the planner prices at the station before
-// each cycle. Blueprint prices are capped so no single cycle sinks a fortune.
-const PLAN_CANDIDATES = Object.freeze([
-  10040, 32783, 17649, 17669, 17657, 17675, 17663, 17671, 1833, 17679,
-  17659, 2507, 17655, 17667, 1221, 2511, 17677, 17651,
-  32881, 983, 691, // Venture, Badger and Rifter: selected only when economic.
-]);
 const PLAN_MAX_BLUEPRINT_ISK = 10_000_000;
 const PLAN_VARIETY = 4;
+
+function setForecast(cycle, estimate, source) {
+  if (!Number.isFinite(estimate.cost) || !Number.isFinite(estimate.revenue)) return;
+  cycle.plannedProfit = roundIsk(estimate.revenue - estimate.cost);
+  cycle.forecast = {
+    cost: roundIsk(estimate.cost),
+    revenue: roundIsk(estimate.revenue),
+    profit: cycle.plannedProfit,
+    quotedAt: new Date().toISOString(),
+    source,
+  };
+}
+
+function marketOutputValue(cycle, units, options) {
+  const economy = require("./playerBotEconomyRuntime");
+  const demand = require("./playerBotProductionDemand");
+  if (cycle.deliverTo) {
+    const order = economy.getPlayerBuyOrder(cycle.deliverTo.orderID);
+    if (!order || Number(order.vol_remaining) < units || Number(order.min_volume) > units) return null;
+    return units * Number(order.price) * 0.925;
+  }
+  const asks = economy.listSellOffers(cycle.productTypeID, options);
+  const local = demand.lotCost(asks.filter(row => Number(row.stationID) === cycle.stationID), units);
+  const seed = demand.lotCost(asks.filter(row => economy.isJitaStation(row.stationID)), units);
+  const regional = demand.lotCost(asks.filter(row => !economy.isJitaStation(row.stationID)), units);
+  if (cycle.replenishCorporation) return local ?? seed ?? regional;
+  const market = require("./playerBotRegionalMarketRuntime");
+  const buyerID = getCycleAssetOwnerID(cycle);
+  const funded = economy.listFundedBuyOrders(cycle.productTypeID, cycle.characterID, buyerID)
+    .find(order => market.canFillAt(order, cycle.stationID) && market.fillQuantity(order, units) === units);
+  const unitPrice = Number(funded?.price) || market.listingPrice(cycle.productTypeID, cycle.stationID, 0, buyerID);
+  return unitPrice > 0 ? unitPrice * units * (1 - market.SALES_TAX_RESERVE) : null;
+}
+
+function manufacturingMargin(cycle, quote, options) {
+  const demand = require("./playerBotProductionDemand");
+  const definition = getBlueprintDefinitionByTypeID(cycle.blueprintTypeID);
+  const units = cycle.runs * (Number(definition?.activities?.manufacturing?.products?.[0]?.quantity) || 1);
+  const revenue = marketOutputValue(cycle, units, options);
+  const materialValue = demand.quoteInputs(quote.materials, cycle.stationID, options);
+  if (revenue === null || materialValue === null) return null;
+  const previouslyOwned = Object.entries(cycle.ledger.unpricedInputs || {}).map(([typeID, quantity]) => ({ typeID, quantity }));
+  const inputValue = demand.quoteInputs(previouslyOwned, cycle.stationID);
+  if (inputValue === null) return null;
+  const costs = Math.max(materialValue, inputValue + (Number(cycle.ledger.materialSpend) || 0)) +
+    (Number(cycle.ledger.blueprintSpend) || 0) + Number(quote.totalCost || 0);
+  return { profit: revenue - costs, cost: costs, revenue, inputValue };
+}
+
+function corporateMaterialQuote(context) {
+  if (context.success) return context.quote;
+  const { INDUSTRY_ERROR } = require("../industry/industryConstants");
+  const failure = context.quoteResult;
+  return failure?.errors?.length && failure.errors.every(row => Number(row.code) === INDUSTRY_ERROR.MISSING_MATERIAL)
+    ? failure.quote : null;
+}
+
+function corporatePurchaseCheck(cycle, quote, available, balance, lot = null) {
+  const demand = require("./playerBotProductionDemand");
+  const materials = quote.materials;
+  const fees = Number(quote.totalCost) || 0;
+  const purchaseCosts = lot ? lot.quantity * lot.unitPrice : 0;
+  const remaining = materials.map(row => ({
+    typeID: row.typeID, quantity: Math.max(0, Number(row.quantity) - (Number(available[row.typeID]) || 0) -
+      (lot?.typeID === row.typeID ? lot.quantity : 0)),
+  }));
+  if (lot && demand.quoteInputs([{ typeID: lot.typeID, quantity: lot.quantity }], cycle.stationID,
+    { requireJita: true }) === null) return null;
+  const currentStock = materials.map(row => ({
+    typeID: row.typeID,
+    quantity: Math.max(0, Math.min(Number(row.quantity), Number(available[row.typeID]) || 0) -
+      (Number(cycle.ledger.unitsBought?.[row.typeID]) || 0)),
+  }));
+  // The first quote uses full order-book depth. A live source price is used
+  // for the imminent lot, so a higher purchase price can't slip past Jita.
+  const nextCosts = demand.quoteInputs(remaining, cycle.stationID, { requireJita: true });
+  const ownedValue = demand.quoteInputs(currentStock, cycle.stationID);
+  const recipeValue = demand.quoteInputs(materials, cycle.stationID);
+  const output = getBlueprintDefinitionByTypeID(cycle.blueprintTypeID)?.activities?.manufacturing?.products?.[0];
+  const revenue = marketOutputValue(cycle, cycle.runs * (Number(output?.quantity) || 1));
+  if ([nextCosts, ownedValue, recipeValue, revenue].some(value => value === null)) return null;
+  const cashNeeded = nextCosts + purchaseCosts + fees;
+  if (cashNeeded > Math.min(remainingBudget(cycle), balance)) return null;
+  const projectCost = Math.max(recipeValue, ownedValue + nextCosts + purchaseCosts + (Number(cycle.ledger.materialSpend) || 0)) +
+    fees + (Number(cycle.ledger.blueprintSpend) || 0);
+  return { profit: revenue - projectCost, cost: projectCost, revenue, cashNeeded };
+}
+
+function planCorporationProduction(bot, runsLimit, spendLimit) {
+  const character = (typeof readCharacterRecord === "function" ? readCharacterRecord(bot.characterID) : getCharacterRecord(bot.characterID)) || {};
+  const stationID = Number(character.stationID);
+  const corporationID = Number(character.corporationID || bot.corporationID);
+  if (!stationID || !corporationID) return null;
+  const session = getSpace().getActorSession(bot);
+  if (!getFacilityPayloadByID(stationID, session)?.activities?.[require("../industry/industryConstants").INDUSTRY_ACTIVITY.MANUFACTURING]) return null;
+  const cycle = { stationID, characterID: bot.characterID, assetOwner: "corporation", assetOwnerID: corporationID,
+    hangarDivision: 3, walletDivision: 1, replenishCorporation: true };
+  const items = listCycleItems(cycle, stationID);
+  const stored = items.filter(item => Number(item.categoryID) === 9 && Number(item.singleton) === 2);
+  if (!stored.length) return null;
+  const balance = getCycleBalance(cycle);
+  if (!(balance > 0)) return null;
+  const active = listActiveCycles();
+  if (active.some(row => row.assetOwner === "corporation" && row.assetOwnerID === corporationID &&
+      row.replenishCorporation)) return null;
+  const reserved = new Set(active.filter(row => row.assetOwnerID === corporationID)
+    .map(row => row.reservedBlueprintItemID || row.blueprintItemID).filter(Boolean));
+  const demand = require("./playerBotProductionDemand").demandAt(stationID, active, bot.characterID);
+  const storedUnits = new Map();
+  for (const item of items) {
+    storedUnits.set(Number(item.typeID), (storedUnits.get(Number(item.typeID)) || 0) +
+      (Number(item.singleton) > 0 ? 1 : Number(item.stacksize ?? item.quantity) || 0));
+  }
+  let best = null;
+  for (const item of stored) {
+    const blueprint = getIndustry().getBlueprintByItemID(item.itemID, session);
+    if (!blueprint || blueprint.original !== false || blueprint.jobID || reserved.has(blueprint.itemID)) continue;
+    const definition = getBlueprintDefinitionByTypeID(blueprint.typeID);
+    const product = definition?.activities?.manufacturing?.products?.[0];
+    if (!product || !Number(product.quantity)) continue;
+    const owned = storedUnits.get(product.typeID) || 0;
+    const missing = (demand.missing.get(product.typeID) || 0) - owned;
+    const venturePriority = Number((demand.venture.get(product.typeID) || 0) > owned);
+    let runs = Math.min(runsLimit, Number(blueprint.runs), Math.ceil(missing / product.quantity));
+    while (runs >= 1) {
+      const context = getIndustryPolicy().getManufacturingContext(bot, blueprint.itemID, runs, cycle);
+      const maxSpend = Math.min(spendLimit, balance);
+      const quote = context.success || mayPurchaseCorporationStock(session) ? corporateMaterialQuote(context) : null;
+      if (quote && Number(quote.totalCost) <= maxSpend) {
+        const candidate = { ...cycle, blueprintTypeID: blueprint.typeID, productTypeID: product.typeID, runs, maxSpend, ledger: {} };
+        const margin = context.success ? manufacturingMargin(candidate, quote)
+          : corporatePurchaseCheck(candidate, quote, quote.availableMaterials || {}, balance);
+        if (margin?.profit > 0 && (!best || venturePriority > best.venturePriority ||
+            (venturePriority === best.venturePriority && margin.profit > best.profit))) {
+          best = { blueprintTypeID: blueprint.typeID, blueprintItemID: blueprint.itemID, stationID, runs,
+            maxSpend, profit: margin.profit, venturePriority, forecast: { cost: margin.cost, revenue: margin.revenue } };
+        }
+        break;
+      }
+      runs -= 1;
+    }
+  }
+  return best;
+}
+
+function mayPurchaseCorporationStock(session) {
+  const { getPersistedCorporationAuthority, corporationAuthorityHasRole } = require("../corporation/corporationAuthority");
+  const { CORP_ROLE_TRADER } = require("../corporation/corporationRuntimeState");
+  return corporationAuthorityHasRole(getPersistedCorporationAuthority(session), CORP_ROLE_TRADER);
+}
+
+function startCorporationProduction(bot, plan) {
+  return startCycle(bot.characterName, plan.blueprintTypeID, plan.runs, plan.maxSpend, {
+    stationID: plan.stationID,
+    assetOwner: "corporation",
+    hangarDivision: 3,
+    walletDivision: 1,
+    blueprintItemID: plan.blueprintItemID,
+    replenishCorporation: true,
+    checkMarketProfit: true,
+    forecast: plan.forecast,
+  });
+}
+
+function estimateExplicitOrder(cycle) {
+  const definition = getBlueprintDefinitionByTypeID(cycle.blueprintTypeID);
+  const recipe = definition?.activities?.manufacturing;
+  if (!recipe) return false;
+  const output = cycle.runs * (Number(recipe.products?.[0]?.quantity) || 1);
+  const revenue = marketOutputValue(cycle, output);
+  const demand = require("./playerBotProductionDemand");
+  const materials = demand.quoteInputs(recipe.materials.map(row =>
+    ({ typeID: row.typeID, quantity: row.quantity * cycle.runs })), cycle.stationID);
+  const blueprint = findUsableBlueprint(cycle) ? 0 : demand.quoteInputs([{ typeID: cycle.blueprintTypeID, quantity: 1 }], cycle.stationID);
+  if (revenue === null || materials === null || blueprint === null) return false;
+  const cost = materials * 1.05 + blueprint;
+  setForecast(cycle, { cost, revenue }, "planning");
+  return revenue > cost;
+}
 
 function missingSkills(definition, characterID) {
   const map = require("../skills/skillState").getCharacterSkillMap(characterID);
@@ -1668,212 +1888,99 @@ async function stepPlan(cycle, bot) {
     return prices.get(typeID);
   };
   const options = [];
+  const demand = require("./playerBotProductionDemand");
+  const forecast = demand.demandAt(cycle.stationID, listActiveCycles(), cycle.characterID);
+  const { getBlueprintDefinitionByProductTypeID } = require("../industry/industryStaticData");
   const structureTransportCapacity = cycle.structureFacility === true
     ? require("./playerBotInventoryRuntime").getCargoBayCapacity(bot)
     : Infinity;
-  const computePool = typeof getIndustryComputePool === "function" ? getIndustryComputePool() : null;
-  const evalCacheKey = computePool ? buildIndustryEvalCacheKey(cycle, structureTransportCapacity) : null;
-  let usedEvalCache = false;
-  if (evalCacheKey) {
-    const cachedOptions = readIndustryEvalCache(evalCacheKey);
-    if (cachedOptions) {
-      const rehydrated = [];
-      let cacheStillValid = true;
-      for (const entry of cachedOptions) {
-        const def = getBlueprintDefinitionByTypeID(entry.blueprintTypeID);
-        if (!def) { cacheStillValid = false; break; }
-        let liveOrder = null;
-        if (entry.order && entry.order.order_id) {
-          const orderObj = typeof economy.getPlayerBuyOrder === "function"
-            ? economy.getPlayerBuyOrder(entry.order.order_id)
-            : entry.order;
-          const remaining = orderObj
-            ? Math.max(0, Number(orderObj.vol_remaining ?? orderObj.availableUnits ?? 0) - reservedOrderUnits(entry.order.order_id, cycle.characterID))
-            : 0;
-          if (!orderObj || remaining < Number(entry.maxUnits || 1)) {
-            cacheStillValid = false;
-            break;
-          }
-          liveOrder = orderObj;
-        }
-        rehydrated.push({
-          blueprintTypeID: entry.blueprintTypeID,
-          definition: def,
-          runs: entry.runs,
-          profit: entry.profit,
-          perHour: entry.perHour,
-          order: liveOrder,
-          maxUnits: entry.maxUnits,
-          ...(entry.estimatedListingPrice !== undefined ? { estimatedListingPrice: entry.estimatedListingPrice } : {}),
-        });
-      }
-      if (cacheStillValid) {
-        options.push(...rehydrated);
-        usedEvalCache = true;
-      } else {
-        industryEvalCache.delete(evalCacheKey);
-      }
+  for (const [productTypeID, missingUnits] of forecast.missing) {
+    const definition = getBlueprintDefinitionByProductTypeID(productTypeID);
+    const blueprintTypeID = definition?.blueprintTypeID;
+    const manufacturing = definition && definition.activities && definition.activities.manufacturing;
+    if (!manufacturing || missingSkills(definition, cycle.characterID)) continue;
+    const productType = require("../inventory/itemTypeRegistry").resolveItemByTypeID(Number(definition.productTypeID)) || {};
+    if (cycle.structureFacility === true && Number(productType.categoryID) === 6) continue;
+    const ownsBlueprint = Boolean(findUsableBlueprintOfType(cycle, blueprintTypeID));
+    const blueprintQuote = ownsBlueprint ? null : await quote(blueprintTypeID);
+    const blueprintCost = ownsBlueprint ? 0 : blueprintQuote && blueprintQuote.success && blueprintQuote.bestAsk ? blueprintQuote.bestAsk.price : null;
+    if (blueprintCost === null || blueprintCost > PLAN_MAX_BLUEPRINT_ISK) continue;
+    let materialCost = 0;
+    let available = true;
+    let maxRunsByStock = Infinity;
+    for (const material of manufacturing.materials) {
+      const materialQuote = await quote(Number(material.typeID));
+      const owned = countUnits(cycle.characterID, cycle.stationID, Number(material.typeID), cycle);
+      const input = planMaterialInput(material, owned, materialQuote);
+      if (!input) { available = false; break; }
+      materialCost += input.perRun;
+      maxRunsByStock = Math.min(maxRunsByStock, input.maxRuns);
     }
-  }
-  const workerCandidates = computePool && !usedEvalCache ? [] : null;
-  if (!usedEvalCache) {
-    for (const blueprintTypeID of PLAN_CANDIDATES) {
-      const definition = getBlueprintDefinitionByTypeID(blueprintTypeID);
-      const manufacturing = definition && definition.activities && definition.activities.manufacturing;
-      if (!manufacturing || missingSkills(definition, cycle.characterID)) continue;
-      const productType = require("../inventory/itemTypeRegistry").resolveItemByTypeID(Number(definition.productTypeID)) || {};
-      if (cycle.structureFacility === true && Number(productType.categoryID) === 6) continue;
-      const ownsBlueprint = Boolean(findUsableBlueprintOfType(cycle, blueprintTypeID));
-      const blueprintQuote = ownsBlueprint ? null : await quote(blueprintTypeID);
-      const blueprintCost = ownsBlueprint ? 0 : blueprintQuote && blueprintQuote.success && blueprintQuote.bestAsk ? blueprintQuote.bestAsk.price : null;
-      if (blueprintCost === null || blueprintCost > PLAN_MAX_BLUEPRINT_ISK) continue;
-      let materialCost = 0;
-      let available = true;
-      let maxRunsByStock = Infinity;
-      const serializedMaterials = workerCandidates ? [] : null;
-      for (const material of manufacturing.materials) {
-        const materialQuote = await quote(Number(material.typeID));
-        const owned = countUnits(cycle.characterID, cycle.stationID, Number(material.typeID), cycle);
-        const input = planMaterialInput(material, owned, materialQuote);
-        if (!input) { available = false; break; }
-        materialCost += input.perRun;
-        maxRunsByStock = Math.min(maxRunsByStock, input.maxRuns);
-        if (serializedMaterials) {
-          const ask = materialQuote && materialQuote.success && materialQuote.bestAsk;
-          const bid = materialQuote && materialQuote.success && materialQuote.bestBid;
-          serializedMaterials.push({
-            typeID: Number(material.typeID),
-            quantity: Number(material.quantity) || 0,
-            owned: Math.max(0, Number(owned) || 0),
-            askPrice: Number(ask && ask.price) || 0,
-            askQuantity: Math.max(0, Number(ask && ask.quantity) || 0),
-            bidPrice: Number(bid && bid.price) || 0,
-          });
-        }
-      }
-      if (!available) continue;
-      const perRun = Number(manufacturing.products?.[0]?.quantity) || 1;
-      const outputVolume = Math.max(0, Number(productType.volume) || 0) * perRun;
-      const maxRunsByTransport = cycle.structureFacility === true
-        ? (outputVolume > 0 ? Math.floor(structureTransportCapacity / outputVolume) : 0)
-        : Infinity;
-      const productOrders = eligibleExternalOrders(Number(definition.productTypeID), perRun)
-        .map((order) => ({
-          order,
-          availableUnits: Math.max(0, Number(order.vol_remaining) - reservedOrderUnits(order.order_id, cycle.characterID)),
-        }))
-        .filter(({ order, availableUnits }) => availableUnits >= Math.max(Number(order.min_volume) || 1, perRun))
-        .sort((left, right) => Number(right.order.price) - Number(left.order.price) || Number(left.order.order_id) - Number(right.order.order_id));
-      const budget = Number(cycle.maxSpend) - blueprintCost;
-      const maxRunsByBudget = Math.floor(budget / Math.max(1, materialCost * 1.05));
-      const optionCountBefore = options.length;
-      if (productOrders.length) {
-        for (const { order, availableUnits } of productOrders.slice(0, 8)) {
-          const maxRunsByBid = Math.max(0, Math.floor(availableUnits / perRun));
-          const runs = Math.min(cycle.runs, maxRunsByBid, maxRunsByStock, maxRunsByBudget, maxRunsByTransport);
-          if (runs < 1 || runs * perRun < Math.max(1, Number(order.min_volume) || 1)) continue;
-          const grossRevenue = runs * perRun * Number(order.price);
-          const netRevenue = grossRevenue * 0.925; // 7.5% default transaction tax, before Accounting skill reductions.
-          const profit = netRevenue - runs * materialCost - blueprintCost;
-          if (profit <= 0) continue;
-          options.push({
-            blueprintTypeID,
-            definition,
-            runs,
-            profit,
-            perHour: profit / Math.max(60, manufacturing.time * runs) * 3600,
-            order,
-            maxUnits: Math.min(availableUnits, runs * perRun),
-          });
-        }
-      }
-      let outsideAskPrice = 0;
-      if (options.length === optionCountBefore) {
-        // With no buyer, price against non-Jita sell offers or static base value
-        // and post an outside-Jita sell order. This estimate is not revenue: the
-        // cycle remains pending until the market authority records a fill.
-        let listingReference = Number(require("../inventory/itemTypeRegistry")
-          .resolveItemByTypeID(Number(definition.productTypeID))?.basePrice) || 0;
-        const outsideAsk = await trade.readBestAskOutsideJita(bot.characterName, Number(definition.productTypeID))
-          .catch(() => ({ success: false }));
-        if (outsideAsk.success && outsideAsk.bestAsk && Number(outsideAsk.bestAsk.price) > 0) {
-          outsideAskPrice = Number(outsideAsk.bestAsk.price);
-          listingReference = outsideAskPrice * LIST_UNDERCUT;
-        }
-        if (listingReference > 0) {
-          const runs = Math.min(cycle.runs, maxRunsByStock, maxRunsByBudget, maxRunsByTransport);
-          if (runs >= 1) {
-            const estimatedNetRevenue = runs * perRun * listingReference * 0.925;
-            const estimatedProfit = estimatedNetRevenue - runs * materialCost - blueprintCost;
-            if (estimatedProfit > 0) {
-              options.push({
-                blueprintTypeID,
-                definition,
-                runs,
-                profit: estimatedProfit,
-                perHour: estimatedProfit / Math.max(60, manufacturing.time * runs) * 3600,
-                order: null,
-                maxUnits: runs * perRun,
-                estimatedListingPrice: listingReference,
-              });
-            }
-          }
-        }
-      }
-      if (workerCandidates) {
-        workerCandidates.push({
+    if (!available) continue;
+    const perRun = Number(manufacturing.products?.[0]?.quantity) || 1;
+    const referenceCost = demand.quoteInputs(manufacturing.materials, cycle.stationID);
+    if (referenceCost === null) continue;
+    materialCost = Math.max(referenceCost, materialCost);
+    const outputVolume = Math.max(0, Number(productType.volume) || 0) * perRun;
+    const maxRunsByTransport = cycle.structureFacility === true
+      ? (outputVolume > 0 ? Math.floor(structureTransportCapacity / outputVolume) : 0)
+      : Infinity;
+    const productOrders = eligibleExternalOrders(Number(definition.productTypeID), perRun)
+      .map((order) => ({
+        order,
+        availableUnits: Math.max(0, Number(order.vol_remaining) - reservedOrderUnits(order.order_id, cycle.characterID)),
+      }))
+      .filter(({ order, availableUnits }) => availableUnits >= Math.max(Number(order.min_volume) || 1, perRun))
+      .sort((left, right) => Number(right.order.price) - Number(left.order.price) || Number(left.order.order_id) - Number(right.order.order_id));
+    const budget = Number(cycle.maxSpend) - blueprintCost;
+    const maxRunsByBudget = Math.floor(budget / Math.max(1, materialCost * 1.05));
+    const optionCountBefore = options.length;
+    if (productOrders.length) {
+      for (const { order, availableUnits } of productOrders.slice(0, 8)) {
+        const maxRunsByBid = Math.max(0, Math.floor(availableUnits / perRun));
+        const runs = Math.min(cycle.runs, maxRunsByBid, maxRunsByStock, maxRunsByBudget, maxRunsByTransport);
+        if (runs < 1 || runs * perRun < Math.max(1, Number(order.min_volume) || 1)) continue;
+        const grossRevenue = runs * perRun * Number(order.price);
+        const netRevenue = grossRevenue * 0.925; // 7.5% default transaction tax, before Accounting skill reductions.
+        const cost = runs * materialCost + blueprintCost;
+        const profit = netRevenue - cost;
+        if (profit <= 0) continue;
+        options.push({
           blueprintTypeID,
-          productTypeID: Number(definition.productTypeID),
-          productCategoryID: Number(productType.categoryID) || 0,
-          productVolume: Number(productType.volume) || 0,
-          basePrice: Number(productType.basePrice) || 0,
-          perRun,
-          manufacturingTime: Number(manufacturing.time) || 0,
-          blueprintCost,
-          materials: serializedMaterials,
-          orders: productOrders.slice(0, 8).map(({ order, availableUnits }) => ({
-            order_id: Number(order.order_id),
-            station_id: Number(order.station_id),
-            solar_system_id: Number(order.solar_system_id) || 0,
-            price: Number(order.price),
-            min_volume: Number(order.min_volume) || 1,
-            vol_remaining: Number(order.vol_remaining) || availableUnits,
-            availableUnits,
-          })),
-          outsideAskPrice,
+          definition,
+          venturePriority: Number(forecast.venture.has(productTypeID)),
+          runs,
+          profit,
+          cost,
+          revenue: netRevenue,
+          perHour: profit / Math.max(60, manufacturing.time * runs) * 3600,
+          order,
+          maxUnits: runs * perRun,
         });
       }
     }
-    if (evalCacheKey) {
-      const sortedForCache = [...options].sort((left, right) => right.perHour - left.perHour).map((entry) => ({
-        blueprintTypeID: entry.blueprintTypeID,
-        productTypeID: Number(entry.definition && entry.definition.productTypeID) || 0,
-        runs: entry.runs,
-        profit: entry.profit,
-        perHour: entry.perHour,
-        order: entry.order ? {
-          order_id: Number(entry.order.order_id),
-          station_id: Number(entry.order.station_id),
-          solar_system_id: Number(entry.order.solar_system_id) || 0,
-          price: Number(entry.order.price),
-          min_volume: Number(entry.order.min_volume) || 1,
-          vol_remaining: Number(entry.order.vol_remaining) || entry.maxUnits,
-        } : null,
-        maxUnits: entry.maxUnits,
-        ...(entry.estimatedListingPrice !== undefined ? { estimatedListingPrice: entry.estimatedListingPrice } : {}),
-      }));
-      writeIndustryEvalCache(evalCacheKey, sortedForCache);
-      if (workerCandidates && workerCandidates.length) {
-        prewarmIndustryCandidates({
-          candidates: workerCandidates,
-          cycleRuns: cycle.runs,
-          maxSpend: cycle.maxSpend,
-          structureFacility: cycle.structureFacility === true,
-          structureTransportCapacity: Number.isFinite(structureTransportCapacity) ? structureTransportCapacity : null,
-          planMaxBlueprintIsk: PLAN_MAX_BLUEPRINT_ISK,
-          listUndercut: LIST_UNDERCUT,
-        }, evalCacheKey);
-      }
+    if (options.length === optionCountBefore) {
+      if (missingUnits <= 0) continue;
+      const runs = Math.min(cycle.runs, Math.ceil(missingUnits / perRun), maxRunsByStock, maxRunsByBudget, maxRunsByTransport);
+      if (runs < 1) continue;
+      const estimatedNetRevenue = marketOutputValue({ ...cycle, productTypeID }, runs * perRun);
+      if (estimatedNetRevenue === null) continue;
+      const cost = runs * materialCost + blueprintCost;
+      const estimatedProfit = estimatedNetRevenue - cost;
+      if (estimatedProfit <= 0) continue;
+      options.push({
+        blueprintTypeID,
+        definition,
+        venturePriority: Number(forecast.venture.has(productTypeID)),
+        runs,
+        profit: estimatedProfit,
+        cost,
+        revenue: estimatedNetRevenue,
+        perHour: estimatedProfit / Math.max(60, manufacturing.time * runs) * 3600,
+        order: null,
+        maxUnits: runs * perRun,
+        estimatedListingPrice: estimatedNetRevenue / (runs * perRun * 0.925),
+      });
     }
   }
   if (!options.length) {
@@ -1881,13 +1988,14 @@ async function stepPlan(cycle, bot) {
     cycle.planningOutcome = "No safely funded manufacturing plan with a positive market-price estimate was available; no purchase or job was started.";
     return finish(cycle, cycle.planningOutcome);
   }
-  options.sort((left, right) => right.perHour - left.perHour);
+  options.sort((left, right) => right.venturePriority - left.venturePriority || right.perHour - left.perHour);
   // Spread the roster over several good products instead of draining one bid.
-  const choice = options[Number(cycle.characterID) % Math.min(PLAN_VARIETY, options.length)];
+  const topPriorityCount = options.filter(option => option.venturePriority === options[0].venturePriority).length;
+  const choice = options[Number(cycle.characterID) % Math.min(PLAN_VARIETY, topPriorityCount)];
   cycle.blueprintTypeID = choice.blueprintTypeID;
   cycle.productTypeID = Number(choice.definition.productTypeID);
   cycle.runs = choice.runs;
-  cycle.plannedProfit = Math.round(choice.profit * 100) / 100;
+  setForecast(cycle, choice, "planning");
   cycle.deliverTo = choice.order ? {
     orderID: Number(choice.order.order_id),
     stationID: Number(choice.order.station_id),
@@ -1913,6 +2021,13 @@ async function stepPlan(cycle, bot) {
 }
 
 async function stepAcquireBlueprint(cycle, bot) {
+  if (cycle.checkMarketProfit && cycle.deliverTo && !cycle.orderProfitChecked) {
+    if (!estimateExplicitOrder(cycle)) {
+      return finish(cycle, "Manufacturing canceled before procurement: the purchase order does not cover the quoted recipe.");
+    }
+    cycle.orderProfitChecked = true;
+    saveCycle(cycle);
+  }
   const blueprint = findUsableBlueprint(cycle);
   if (blueprint) {
     cycle.blueprintItemID = Number(blueprint.itemID);
@@ -1942,8 +2057,11 @@ async function stepAcquireMaterials(cycle, bot) {
   });
   if (context.success) {
     const inputs = {};
+    cycle.materialDeficits = null;
     for (const material of context.quote.materials || []) {
-      const quantity = Math.min(Number(material.quantity) || 0, Number(cycle.initialMaterialStock[String(material.typeID)]) || 0);
+      const quantity = cycle.replenishCorporation
+        ? Math.max(0, Number(material.quantity) - (Number(cycle.ledger.unitsBought[material.typeID]) || 0))
+        : Math.min(Number(material.quantity) || 0, Number(cycle.initialMaterialStock[String(material.typeID)]) || 0);
       if (quantity > 0) inputs[String(material.typeID)] = quantity;
     }
     cycle.ledger.unpricedInputs = inputs;
@@ -1964,7 +2082,28 @@ async function stepAcquireMaterials(cycle, bot) {
     }))
     .filter((material) => material.deficit > 0);
   if (!missingList.length) return block(cycle, "blocked", context.message);
+  cycle.materialDeficits = Object.fromEntries(missingList.map(row => [row.typeID, row.deficit]));
   if (cycle.assetOwner === "corporation") {
+    if (cycle.replenishCorporation && corporateMaterialQuote(context) && mayPurchaseCorporationStock(context.session || getSpace().getActorSession(bot))) {
+      if (Number(cycle.corporateRetryAtMs) > Date.now()) return { delayMs: WAIT_DELAY_MS };
+      const budget = corporatePurchaseCheck(cycle, quote, available, getCycleBalance(cycle));
+      if (!budget || !(budget.profit > 0)) {
+        return block(cycle, "holding", "Corporation restock is waiting for profitable Jita-priced inputs and enough funds for the entire job.");
+      }
+      const procurement = require("./playerBotCorporateProcurement");
+      for (const item of missingList) {
+        const sourceStationID = procurement.selectSource(bot, cycle.stationID, item.typeID);
+        if (!sourceStationID) continue;
+        const trip = (Number(cycle.corporateProcurementTrips) || 0) + 1;
+        cycle.corporateProcurementTrips = trip;
+        cycle.materialRequirements = Object.fromEntries(quote.materials.map(row => [row.typeID, Number(row.quantity)]));
+        cycle.corporateProcurement = { phase: "buy", trip, sourceStationID, typeID: item.typeID,
+          industryFee: Number(quote.totalCost) || 0 };
+        cycle.stage = "corporate-procurement";
+        saveCycle(cycle);
+        return { delayMs: STEP_DELAY_MS };
+      }
+    }
     return block(cycle, "holding", `Restock corporation hangar division ${cycle.hangarDivision} with ${missingList.map((material) => `${material.deficit}× ${material.typeID}`).join(", ")}; this cycle will not buy corporate inputs with personal funds.`);
   }
   // Buy locally first; otherwise select a non-Jita regional source before the seed market.
@@ -1982,6 +2121,28 @@ async function stepAcquireMaterials(cycle, bot) {
   return block(cycle, "holding", `No market source is currently available for ${missingList.map((item) => item.typeID).join(", ")}.`);
 }
 
+function stepCorporateProcurement(cycle, bot) {
+  const count = (work, typeID) => countUnits(work.characterID, work.stationID, typeID, work);
+  return require("./playerBotCorporateProcurement").advance(cycle, bot, {
+    balance: getCycleBalance,
+    transactions: getCycleMarketTransactions,
+    tradeOptions: getCycleTradeOptions,
+    count,
+    record,
+    save: saveCycle,
+    applyPurchase,
+    block,
+    travel: (work, pilot, stationID) => require("./playerBotOperationRuntime").travelToStation(work, pilot, stationID, CYCLE_STORE),
+    checkLot(work, order, quantity, unitPrice) {
+      const materials = Object.entries(work.materialRequirements).map(([typeID, amount]) => ({ typeID: Number(typeID), quantity: amount }));
+      const available = Object.fromEntries(materials.map(row => [row.typeID, count(work, row.typeID)]));
+      const estimate = corporatePurchaseCheck(work, { materials, totalCost: order.industryFee },
+        available, getCycleBalance(work), { typeID: order.typeID, quantity, unitPrice });
+      return estimate?.profit > 0;
+    },
+  });
+}
+
 async function stepInstall(cycle, bot) {
   const industry = getIndustry();
   const ownerID = getCycleAssetOwnerID(cycle);
@@ -1996,6 +2157,7 @@ async function stepInstall(cycle, bot) {
     }
     cycle.pending = null;
     cycle.jobID = Number(existingJob.jobID);
+    cycle.jobEndsAt = String(existingJob.endDate || "");
     cycle.stage = "manufacturing";
     record(cycle, `Recovered job ${existingJob.jobID} after restart.`);
     saveCycle(cycle);
@@ -2014,6 +2176,14 @@ async function stepInstall(cycle, bot) {
     return { delayMs: STEP_DELAY_MS };
   }
   const totalCost = Number(context.quote.totalCost) || 0;
+  if (cycle.checkMarketProfit) {
+    const margin = manufacturingMargin(cycle, context.quote, { fresh: true });
+    if (!margin || !(margin.profit > 0)) {
+      return finish(cycle, "Manufacturing canceled before installation: the current market quote does not cover materials and fees.");
+    }
+    cycle.ledger.estimatedInputValue = roundIsk(margin.inputValue);
+    setForecast(cycle, margin, "installation");
+  }
   const budget = remainingBudget(cycle);
   if (totalCost > budget) {
     return block(cycle, "holding", `Installation costs ${totalCost.toFixed(2)} ISK, above the remaining budget of ${budget.toFixed(2)} ISK.`);
@@ -2038,6 +2208,7 @@ async function stepInstall(cycle, bot) {
   cycle.jobID = jobID;
   cycle.stage = "manufacturing";
   cycle.lastError = null;
+  cycle.jobEndsAt = String(job.endDate || "");
   record(cycle, `Installed job ${jobID}: ${job.runs} run(s), cost ${cycle.ledger.industryFees.toFixed(2)} ISK, completes ${job.endDate}.`);
   saveCycle(cycle);
   return { delayMs: STEP_DELAY_MS };
@@ -2084,6 +2255,10 @@ function stepDeliver(cycle, bot) {
   const perRun = Number(definition.activities.manufacturing.products?.[0]?.quantity) || 1;
   cycle.pending = null;
   cycle.ledger.unitsProduced = Number(job.runs) * perRun;
+  if (cycle.replenishCorporation) {
+    cycle.ledger.internalStockUnits = cycle.ledger.unitsProduced;
+    return finish(cycle, `Delivered ${cycle.ledger.unitsProduced} ${definition.productName} to corporation industry stock.`);
+  }
   cycle.stage = "sell";
   record(cycle, `Job ${cycle.jobID} delivered: ${cycle.ledger.unitsProduced} ${definition.productName} to the ${cycle.assetOwner === "corporation" ? `corporation hangar division ${cycle.hangarDivision}` : "personal hangar"}.`);
   saveCycle(cycle);
@@ -2093,6 +2268,11 @@ function stepDeliver(cycle, bot) {
 function prepareSettlement(cycle) {
   cycle.ledger.netResult = roundIsk(cycle.ledger.proceeds - totalSpend(cycle) - (Number(cycle.ledger.estimatedInputValue) || 0));
   cycle.ledger.unsoldUnits = countUnits(cycle.characterID, cycle.stationID, cycle.productTypeID, cycle);
+  if (cycle.ledger.internalStockUnits > 0) {
+    cycle.ledger.unsoldUnits = 0;
+    cycle.ledger.resultPending = false;
+    return;
+  }
   cycle.ledger.resultPending = Number(cycle.ledger.unitsListed || 0) > 0 || cycle.ledger.unsoldUnits > 0 ||
     Object.values(cycle.ledger.unpricedInputs || {}).some((quantity) => Number(quantity) > 0);
 }
@@ -2328,7 +2508,6 @@ async function stepSell(cycle, bot) {
   if (!stacks.length) {
     return finishWithCorpShare(cycle, bot, `Cycle complete: sold ${cycle.ledger.unitsSold} units for ${cycle.ledger.proceeds.toFixed(2)} ISK net; spent ${totalSpend(cycle).toFixed(2)} ISK.`);
   }
-  const productType = require("../inventory/itemTypeRegistry").resolveItemByTypeID(cycle.productTypeID);
   if (Object.keys(cycle.ledger.unpricedInputs || {}).length && cycle.ledger.estimatedInputValue === undefined && !cycle.minUnitPrice) {
     let estimated = 0;
     for (const [typeID, quantity] of Object.entries(cycle.ledger.unpricedInputs)) {
@@ -2347,20 +2526,12 @@ async function stepSell(cycle, bot) {
   const operations = require("./playerBotOperationRuntime");
   if (cycle.saleRoute) return advanceRegionalSaleRoute(cycle, bot);
   if (cycle.assetOwner !== "corporation" && cycle.saleRouteAttempted !== true) {
-    const destination = await operations.findBestRegionalSaleStation(bot, cycle.stationID, {
+    const destination = operations.findBestRegionalSaleStation(bot, cycle.stationID, {
       typeID: cycle.productTypeID,
       minimumUnitPrice: floor,
-    }).catch(() => null);
+    });
     cycle.saleRouteAttempted = true;
-    const economy = require("./playerBotEconomyRuntime");
-    const hubStationID = hubStationFor(bot);
-    const fallbackStationID = cycle.structureFacility === true &&
-      Number(cycle.stationID) === Number(cycle.industryFacilityID) &&
-      !economy.isJitaStation(hubStationID) &&
-      worldData.getStationByID(hubStationID)
-      ? Number(hubStationID)
-      : 0;
-    const destinationStationID = Number(destination && destination.stationID) || fallbackStationID;
+    const destinationStationID = Number(destination && destination.stationID) || 0;
     if (destinationStationID && destinationStationID !== Number(cycle.stationID)) {
       cycle.saleRoute = {
         sourceStationID: Number(cycle.stationID),
@@ -2368,9 +2539,7 @@ async function stepSell(cycle, bot) {
         expectedProceeds: Number(destination && destination.expectedProceeds) || 0,
         phase: "load",
       };
-      record(cycle, destination
-        ? `Regional buyer selected at ${destinationStationID} (${destination.expectedProceeds.toFixed(2)} ISK estimated); routing manufactured goods there.`
-        : `The structure has no market service; routing manufactured goods to non-Jita market station ${destinationStationID} for sale or long-duration listing.`);
+      record(cycle, `Regional buyer selected at ${destinationStationID} (${cycle.saleRoute.expectedProceeds.toFixed(2)} ISK estimated); routing manufactured goods there.`);
       saveCycle(cycle);
       return { delayMs: STEP_DELAY_MS };
     }
@@ -2392,15 +2561,12 @@ async function stepSell(cycle, bot) {
         : `No local buy orders for type ${cycle.productTypeID} at station ${cycle.stationID}.`;
     cycle.ledger.saleReason = reason;
     // No buyer here: list it at the hub so the market can form; never in Jita.
-    const localAsk = quote.success ? quote.bestAsk : null;
-    let reference = localAsk ? localAsk.price * LIST_UNDERCUT : 0;
-    if (!reference) {
-      const regional = await getTrade().readRegionalMarketQuote(bot.characterName, cycle.productTypeID).catch(() => ({ success: false }));
-      reference = regional.success && regional.bestAsk
-        ? regional.bestAsk.price * LIST_UNDERCUT
-          : (Number(productType && productType.basePrice) || floor) * 1.1;
+    const listPrice = require("./playerBotRegionalMarketRuntime").listingPrice(
+      cycle.productTypeID, cycle.stationID, floor / 0.925, getCycleAssetOwnerID(cycle));
+    if (!listPrice) {
+      cycle.ledger.saleReason = `${reason} No competitive asking price covers production costs; finished units remain in stock.`;
+      return finish(cycle, cycle.ledger.saleReason);
     }
-    const listPrice = roundIsk(Math.max(floor, reference));
     let listed = 0;
     let soldDuringListing = 0;
     let proceedsDuringListing = 0;
@@ -2515,6 +2681,7 @@ const STAGES = {
   "jita-run": stepJitaRun,
   "acquire-blueprint": stepAcquireBlueprint,
   "acquire-materials": stepAcquireMaterials,
+  "corporate-procurement": stepCorporateProcurement,
   install: stepInstall,
   manufacturing: stepManufacturing,
   deliver: stepDeliver,
@@ -2523,20 +2690,16 @@ const STAGES = {
 };
 
 async function advanceCycle(characterID) {
-  if (require("./playerBotLocalDefenseAdapter").hasLease(characterID)) return { delayMs: 1000, busy: true };
   const id = normalizePositiveInteger(characterID);
+  const cycle = getCycle(id);
+  if (!cycle || !shouldAdvanceCycle(cycle)) return { done: true };
+  if (require("./playerBotLocalDefenseAdapter").hasLease(characterID)) return { delayMs: 15000, busy: true };
   const interruptions = require("./playerBotInterruptRuntime");
-  if (runningBots.has(id) || interruptions.isBusy(id)) return { delayMs: 1000, busy: true };
+  if (runningBots.has(id) || interruptions.isBusy(id)) return { delayMs: 15000, busy: true };
   const operations = require("./playerBotOperationRuntime");
   operations.drainInterruptions(id);
-  if (interruptions.hasPending(id)) return { delayMs: 1000, interrupted: true };
-  if (operations.hasActiveOperation(id)) return { delayMs: 1000, interrupted: true };
-  const cycle = getCycle(id);
-  const recoverableListingReview = cycle && cycle.status === "review" &&
-    cycle.pending && cycle.pending.action === "list" &&
-    cycle.pending.listingAutoRecoveryBlocked !== true &&
-    Array.isArray(cycle.pending.baselineOrderIDs);
-  if (!cycle || (!ACTIVE_STATUSES.has(cycle.status) && !recoverableListingReview)) return { done: true };
+  if (interruptions.hasPending(id)) return { delayMs: 15000, interrupted: true };
+  if (operations.hasActiveOperation(id)) return { delayMs: 15000, interrupted: true };
   const bot = resolveBotByID(id);
   if (!bot) return block(cycle, "blocked", "The bot is no longer in the roster.");
   if (bot.status === "paused" || bot.autonomyPaused === true) return { delayMs: WAIT_DELAY_MS };
@@ -2580,6 +2743,20 @@ async function advanceCycle(characterID) {
   let handlerFailed = false;
   let capacityReason = "";
   try {
+    if (cycle.status === "review" && cycle.pending?.listingAutoRecoveryBlocked === true &&
+        !reconcilePendingListing(cycle)) {
+      cycle.pending.escrowRecoveryChecked = true;
+      saveCycle(cycle);
+      return { done: true };
+    }
+    if (cycle.status === "blocked") {
+      cycle.travelRecoveryAttempted = true;
+      cycle.status = "active";
+      cycle.lastError = null;
+      cycle.routeTaskID = null;
+      record(cycle, "Retrying the blocked warp through the normal navigation authority.");
+      saveCycle(cycle);
+    }
     result = await handler(cycle, bot);
     if (result && result.capacityQueued) capacityReason = String(result.capacityReason || "System actor capacity reached.");
   } catch (error) {
@@ -2703,7 +2880,15 @@ function retireCycleForRemovedPilot(characterID, reason = "The pilot was removed
   return true;
 }
 
+function openOrderPriceFloor(orderID) {
+  return Number(readCorporateListings()[String(orderID)]?.minimumUnitPrice) || 0;
+}
+
 module.exports = {
+  openOrderPriceFloor,
+  shouldAdvanceCycle,
+  planCorporationProduction,
+  startCorporationProduction,
   retireCycleForRemovedPilot,
   _testing: { saveCycle, stepPlan, prewarmIndustryCandidates, clearIndustryEvalCache: () => industryEvalCache.clear(), stepSell, stepJitaRun, stepAcquireMaterials, planMaterialInput, settlePendingPurchase,
     reconcilePendingListing, pendingListingNoEffectFingerprint, confirmPendingListingNoEffect, finish,
@@ -2723,7 +2908,6 @@ module.exports = {
   listActiveCycles,
   listActiveCycleRecords,
   pauseForCapacity,
-  PLAN_CANDIDATES,
   listCycles,
   listCycleRecords,
   findExpiredCorporateOutput,
@@ -2733,6 +2917,5 @@ module.exports = {
   resumeCycle,
   startCycle,
   stopCycle,
-  peekCycle,
 };
 

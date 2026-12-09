@@ -600,6 +600,10 @@ const BOT_FLEET_COMMANDER_WORK = Object.freeze({
 });
 const MINING_STAGES_TO_JOIN = new Set(["to-home", "undock", "to-belt", "mining"]);
 const COMBAT_STAGES_TO_JOIN = new Set(["to-home", "to-system", "undock"]);
+const humanMiningGuards = new Map();
+function supportsCombatFleet(operation) {
+  return operation?.kind === "combat" && (!operation.siteInstanceID || Number(operation.siteDifficulty) > 1);
+}
 // Escorts come from corpmates up to this many jumps from the hauler.
 const ESCORT_RECRUIT_JUMPS = 3;
 const botFleets = new Map(); // fleetID -> { fleetID, commanderID, fleetType, name, corporationID, formedAtMs, ... }
@@ -744,7 +748,7 @@ function requiredGuardTier(systemID) {
   try { return Number(require("./playerBotMiningEscortRuntime").getRequiredSecurityFitTier(systemID)) || 1; } catch { return 1; }
 }
 
-function guardRecruit(corporationID, systemID, taken) {
+function guardRecruit(corporationID, systemID, taken, sameSideOnly = false) {
   const operations = deps.operations();
   const cycles = (() => { try { return require("./playerBotIndustryCycleRuntime"); } catch { return null; } })();
   const allianceID = corporationAlliance(corporationID);
@@ -782,6 +786,7 @@ function guardRecruit(corporationID, systemID, taken) {
     try { fitTier = Number(operations.getRoleShipFitProfile(bot, "security")?.maxSiteDifficulty) || 0; } catch { fitTier = 0; }
     const corp = positive(bot.corporationID);
     const kinship = corp === positive(corporationID) ? 0 : allianceID && corporationAlliance(corp) === allianceID ? 1 : 2;
+    if (sameSideOnly && kinship === 2) continue;
     candidates.push({ bot, stop, kinship, hops, strongEnough: fitTier >= tier ? 0 : 1, fitTier });
   }
   candidates.sort((left, right) => left.strongEnough - right.strongEnough || left.kinship - right.kinship ||
@@ -806,7 +811,7 @@ function ensureFleetGuard(entry, fleet, budget = null) {
   }
   entry._lastGuardIDs = [...entry.guardIDs];
   const wait = entry.guardFoundNone ? GUARD_NONE_RETRY_MS : GUARD_RETRY_MS;
-  if (entry.guardIDs.length || Date.now() - (Number(entry.guardTriedAtMs) || 0) < wait) return false;
+  if (Date.now() - (Number(entry.guardTriedAtMs) || 0) < wait) return false;
   if (budget) { if (budget.left <= 0) return false; budget.left -= 1; }
   entry.guardTriedAtMs = Date.now();
   const commander = deps.characters().getCharacterRecord(entry.commanderID) || {};
@@ -814,7 +819,11 @@ function ensureFleetGuard(entry, fleet, budget = null) {
   if (!systemID) return false;
   const taken = new Set(memberIDs(fleet));
   for (const other of botFleets.values()) for (const id of other.guardIDs || []) taken.add(id);
-  const guard = guardRecruit(entry.corporationID, systemID, taken);
+  const mining = deps.operations().getOperation(entry.commanderID);
+  const escorts = require("./playerBotMiningEscortRuntime");
+  const strength = entry.guardIDs.reduce((sum,id) => sum + escorts.hullStrength(readCharacter(id).shipTypeID), 0);
+  if (entry.guardIDs.length >= 8 || strength >= escorts.escortDemand(mining, systemID)) return false;
+  const guard = guardRecruit(entry.corporationID, systemID, taken, true);
   entry.guardFoundNone = !guard;
   if (!guard) return false;
   const leader = getBot(entry.commanderID);
@@ -822,9 +831,9 @@ function ensureFleetGuard(entry, fleet, budget = null) {
   return inviteGuard(entry, fleet, leader, guard);
 }
 
-function inviteGuard(entry, fleet, leader, guard) {
+function inviteGuard(entry, fleet, leader, guard, commanderSession = null) {
   try {
-    const session = deps.space().getActorSession(leader);
+    const session = commanderSession || deps.space().getActorSession(leader);
     deps.fleetRuntime().inviteCharacter(session, entry.fleetID, positive(guard.bot.characterID), null, null, null, { autoAccept: true });
     if (!fleet.members.has(positive(guard.bot.characterID))) return false;
     if (guard.stop) deps.operations().stopOperation(guard.bot.characterName);
@@ -848,7 +857,7 @@ function inviteGuard(entry, fleet, leader, guard) {
 function memberRole(doctrine, botID) {
   const fleetType = doctrine && doctrine.fleetType;
   if (fleetType !== "mining") return fleetType;
-  const entry = botFleetForCommander(doctrine.commanderID);
+  const entry = botFleetForCommander(doctrine.commanderID) || humanMiningGuards.get(doctrine.commanderID);
   // A guard that lost its ship stays a guard: it refits for combat and comes
   // back alongside its replacement.
   if (entry && (entry.haulerIDs || []).includes(positive(botID))) return "ore-hauling";
@@ -863,7 +872,7 @@ function formEscortFleets(active, taken, settings) {
     const corporationID = positive(operation.corporationID);
     const commanderID = positive(operation.characterID);
     // Super haulers always; any hauler on a trade deal delivery.
-    if (!corporationID || taken.has(commanderID) || (!isSuperHauler(commanderID) && !operation.deal && !(Number(operation.convoyValue) > 0))) continue;
+    if (!corporationID || taken.has(commanderID) || (!isSuperHauler(commanderID) && !operation.deal)) continue;
     const character = readCharacter(commanderID);
     if (!positive(character.stationID || character.structureID)) continue;
     // Unseen, the haul goes on paper (quiet travel); an escort would keep it live.
@@ -908,7 +917,7 @@ function formBotFleets() {
     if (operation.kind === "mine" && MINING_STAGES_TO_JOIN.has(operation.stage)) {
       fleetType = "mining";
       place = positive(operation.homeStationID);
-    } else if (operation.kind === "combat" && operation.mode === "security" && !operation.miningEscortForCharacterID &&
+    } else if (supportsCombatFleet(operation) && operation.mode === "security" && !operation.miningEscortForCharacterID &&
         !operation.defensiveTargetID && COMBAT_STAGES_TO_JOIN.has(operation.stage)) {
       fleetType = "combat";
       place = positive(operation.targetSystemID);
@@ -967,6 +976,7 @@ function formBotFleets() {
 function commanderScore(bot) {
   const character = readCharacter(bot.characterID);
   const typeID = positive(character.shipTypeID);
+  if ([42244, 28606, 28352].includes(typeID)) return 1_000_000;
   const fitting = deps.fitting();
   return (Number(fitting.getTypeAttributeValue(typeID, "fleetHangarCapacity")) || 0) * 10 +
     (Number(fitting.getTypeAttributeValue(typeID, "generalMiningHoldCapacity", "specialOreHoldCapacity")) || 0);
@@ -1104,6 +1114,26 @@ function maintainBotFleets() {
     }
     try { ensureFleetGuard(entry, fleet, guardBudget); } catch (error) { warn(`guard check for ${entry.name} failed: ${error.message}`); }
     const work = operations.getOperation(entry.commanderID);
+    if (entry.fleetType === "combat" && work?.kind === "combat" && !supportsCombatFleet(work)) {
+      disbandBotFleet(entry, "the current anomaly is suitable for a solo pilot");
+      continue;
+    }
+    if (entry.fleetType === "mining" && work?.kind === "mine") {
+      const current = readCharacter(entry.commanderID);
+      const station = positive(current.stationID || current.structureID);
+      if (station && ![42244, 28606, 28352].includes(Number(current.shipTypeID)) &&
+          operations.listActiveOperations().some(candidate => {
+            if (candidate.kind !== "mine" || candidate.status !== "active" ||
+                candidate.corporationID !== entry.corporationID || candidate.homeStationID !== work.homeStationID) return false;
+            const pilot = getBot(candidate.characterID);
+            const character = readCharacter(candidate.characterID);
+            return Number(character.shipTypeID) === 42244 && availableForFleet(pilot) &&
+              positive(character.stationID || character.structureID) === station;
+          })) {
+        disbandBotFleet(entry, "a Porpoise is ready to command at the mining base");
+        continue;
+      }
+    }
     const working = work && BOT_FLEET_COMMANDER_WORK[entry.fleetType]?.has(work.kind) && ["active", "holding"].includes(work.status);
     entry.workMissingSinceMs = working ? 0 : entry.workMissingSinceMs || now;
     const online = isConnected(entry.commanderID);
@@ -1201,6 +1231,11 @@ function reconcile() {
       warn(`bot fleet upkeep failed: ${error.stack || error.message}`);
     }
     const next = new Map();
+    for (const [commanderID, entry] of humanMiningGuards) {
+      if (fleetOfCommander(commanderID)?.fleetID !== entry.fleetID || !getDoctrine(commanderID)?.active) {
+        humanMiningGuards.delete(commanderID);
+      }
+    }
     let anyActive = false;
     for (const doctrine of doctrines.values()) {
       if (!doctrine.active) continue;
@@ -1425,6 +1460,24 @@ function deliverToCommander(bot, commander, cargoFilter) {
   if (!hangar.fleetAccess) return { moved: 0, reason: "no-access" };
   const session = deps.space().getActorSession(bot);
   const botShipID = positive(session.shipID);
+  const broker = getInvBroker();
+  const commanderSession = commander && commander.session && typeof commander.session.sendNotification === "function"
+    ? commander.session
+    : null;
+  const commanderAlreadySubscribed = Boolean(
+    commanderSession &&
+    typeof broker._getSessionBoundShipServiceInventoryScopes === "function" &&
+    broker._getSessionBoundShipServiceInventoryScopes(commanderSession).some(
+      (scope) => positive(scope.inventoryID) === positive(commander.shipID) && positive(scope.flagID) === FLEET_HANGAR_FLAG,
+    ),
+  );
+  const itemStore = deps.itemStore();
+  const beforeFleetHangar = commanderSession && !commanderAlreadySubscribed
+    ? new Map(
+      itemStore.listContainerItems(null, positive(commander.shipID), FLEET_HANGAR_FLAG)
+        .map((entry) => [Number(entry.itemID), { ...entry }]),
+    )
+    : null;
   let free = hangar.free;
   let moved = 0;
   let error = "";
@@ -1434,8 +1487,8 @@ function deliverToCommander(bot, commander, cargoFilter) {
     const quantity = volume > 0 ? Math.min(units, Math.floor((free + 1e-9) / volume)) : units;
     if (quantity <= 0) break;
     try {
-      withBoundShip(session, commander.shipID, (broker) =>
-        broker.Handle_Add([Number(item.itemID), botShipID], session, { flag: FLEET_HANGAR_FLAG, qty: quantity }));
+      withBoundShip(session, commander.shipID, (activeBroker) =>
+        activeBroker.Handle_Add([Number(item.itemID), botShipID], session, { flag: FLEET_HANGAR_FLAG, qty: quantity }));
       moved += quantity;
       free -= quantity * volume;
     } catch (cause) {
@@ -1443,24 +1496,59 @@ function deliverToCommander(bot, commander, cargoFilter) {
       break;
     }
   }
+  if (moved > 0 && commanderSession && beforeFleetHangar) {
+    try {
+      const syncFn = deps.characters().syncInventoryItemForSession;
+      if (typeof syncFn === "function") {
+        for (const current of itemStore.listContainerItems(null, positive(commander.shipID), FLEET_HANGAR_FLAG)) {
+          const prev = beforeFleetHangar.get(Number(current.itemID));
+          const curQty = Number(current.stacksize ?? current.quantity) || 0;
+          const prevQty = prev ? (Number(prev.stacksize ?? prev.quantity) || 0) : 0;
+          if (!prev || curQty !== prevQty) {
+            syncFn(
+              commanderSession,
+              current,
+              prev || {
+                locationID: botShipID,
+                flagID: itemStore.ITEM_FLAGS.CARGO_HOLD,
+                ownerID: positive(bot.characterID),
+                stacksize: 0,
+                quantity: 0,
+              },
+              { emitCfgLocation: true },
+            );
+          }
+        }
+      }
+    } catch (_) { /* live sync is best-effort */ }
+  }
   return { moved, reason: moved ? "" : error || "full", error };
 }
 
-let invBroker = null;
+let fallbackInvBroker = null;
+function getInvBroker() {
+  try {
+    const live = require("../serviceManager").lookup("invbroker");
+    if (live) return live;
+  } catch (_) { /* fall back outside server runtime */ }
+  if (!fallbackInvBroker) fallbackInvBroker = new (require("../inventory/invBrokerService"))();
+  return fallbackInvBroker;
+}
+
 function withBoundShip(session, shipID, action) {
-  if (!invBroker) invBroker = new (require("../inventory/invBrokerService"))();
+  const broker = getInvBroker();
   const previous = session.currentBoundObjectID;
   let boundID = null;
   try {
-    const bound = invBroker.Handle_GetInventoryFromId([positive(shipID)], session, null);
+    const bound = broker.Handle_GetInventoryFromId([positive(shipID)], session, null);
     boundID = bound && bound.value && Array.isArray(bound.value.value) ? bound.value.value[0] : null;
     if (!boundID) throw new Error("FLEET_HANGAR_BIND_FAILED");
     session.currentBoundObjectID = boundID;
-    return action(invBroker);
+    return action(broker);
   } finally {
     session.currentBoundObjectID = previous;
-    if (boundID && typeof invBroker._unbindInventoryObject === "function") {
-      try { invBroker._unbindInventoryObject(boundID, session); } catch {}
+    if (boundID && typeof broker._unbindInventoryObject === "function") {
+      try { broker._unbindInventoryObject(boundID, session); } catch {}
     }
   }
 }
@@ -1765,12 +1853,12 @@ async function advanceFleetDuty(operation, bot, kit) {
 
   // 5. Work the grid.
   const context = { operation, bot, kit, attached, state, commander, fcEntity, distance, fleet };
+  if (fleetType === "mining") return await workMining(context);
   if (operation.fitWaivedForType === fleetType) {
     keepNear(bot, attached, commander.shipID, FOLLOW_RANGE[fleetType]);
     await setStageDurable(operation, "following", `Following the FC without a ${describe(fleetType)} ship.`, kit);
     return { delayMs: STEP_MS };
   }
-  if (fleetType === "mining") return await workMining(context);
   if (fleetType === "hauling") return await workHauling(context);
   if (fleetType === "ore-hauling") return await workOreHauling(context);
   return await workCombat(context, fleetType === "escort");
@@ -1997,12 +2085,81 @@ async function handOverWhileDocked(operation, bot, commander, kit) {
 
 async function workMining(context) {
   const { operation, bot, kit, attached, commander } = context;
+  const { scene, entity, session } = attached;
+  const foreman = require("./playerBotPorpoiseRuntime");
+  if (foreman.isPorpoise(bot)) {
+    const rorqualPresent = memberIDs(context.fleet).some(id => positive(readCharacter(id).shipTypeID) === 28352);
+    foreman.serviceFleetBursts(attached, !rorqualPresent);
+  }
+  const threat = visibleEntities(attached).find(target => deps.combatPolicy().isPirateNpc(target) &&
+    isAlive(target) && distanceBetween(context.fcEntity, target) <= ESCORT_GUARD_RADIUS_METERS);
+  const drones = controlledDrones(scene, entity.itemID);
+  if (threat) {
+    stopLasers(bot);
+    noteIncomingThreat(bot.characterID, threat.itemID);
+    callHumanMiningGuard(context);
+    const miners = drones.filter(drone => droneGroup(drone) === MINING_DRONE_GROUP);
+    if (miners.length) {
+      deps.droneRuntime().commandReturnBay(session, miners.map(drone => Number(drone.itemID)));
+      return { delayMs: STEP_MS };
+    }
+    if (droneStacks(bot, entity.itemID, false).length || drones.length) return await workCombat(context, true);
+    return { delayMs: STEP_MS };
+  }
+  const combatDrones = drones.filter(drone => !NON_COMBAT_DRONE_GROUPS.has(droneGroup(drone)));
+  if (combatDrones.length) {
+    deps.droneRuntime().commandReturnBay(session, combatDrones.map(drone => Number(drone.itemID)));
+    return { delayMs: STEP_MS };
+  }
+  if (operation.fitWaivedForType === "mining") {
+    keepNear(bot, attached, commander.shipID, FOLLOW_RANGE.mining);
+    return { delayMs: STEP_MS };
+  }
   const inventory = deps.inventory();
   const cargo = inventory.getCargoCapacity(bot);
   const full = cargo.capacity > 0 && cargo.used >= cargo.capacity * UNLOAD_AT_FILL;
+  if (full && !operation.unloading) {
+    try {
+      const spaceRuntime = require("../../space/runtime");
+      const mining = require("../mining/miningIndustry");
+      const InSpaceCompressionMgrService = require("../mining/inSpaceCompressionMgrService");
+      const fleetID = positive(context.fleet && context.fleet.fleetID);
+      const fleetRuntime = require("../fleets/fleetRuntime");
+      const candidates = [entity, ...visibleEntities(attached)];
+      const facilities = [];
+      for (const candidate of candidates) {
+        if (!candidate || !(Number(candidate.itemID) > 0)) continue;
+        const lists = typeof spaceRuntime.resolveCompressionFacilityTypelistsForEntity === "function"
+          ? spaceRuntime.resolveCompressionFacilityTypelistsForEntity(candidate)
+          : null;
+        if (!Array.isArray(lists) || !lists.length) continue;
+        const ownerCharID = positive(candidate.characterID ?? candidate.pilotCharacterID);
+        if (Number(candidate.itemID) !== Number(entity.itemID)) {
+          const candFleet = ownerCharID ? fleetRuntime.getFleetForCharacter(ownerCharID) : null;
+          if (!fleetID || !candFleet || positive(candFleet.fleetID) !== fleetID) continue;
+          const maxRange = typeof spaceRuntime.resolveCompressionFacilityRangeMeters === "function"
+            ? Number(spaceRuntime.resolveCompressionFacilityRangeMeters(candidate)) || 200_000
+            : 200_000;
+          if (distanceBetween(entity, candidate) > maxRange) continue;
+        }
+        facilities.push(candidate);
+      }
+      if (facilities.length) {
+        const svc = new InSpaceCompressionMgrService();
+        const holdItems = deps.itemStore().listContainerItems(bot.characterID, entity.itemID) || [];
+        for (const item of holdItems) {
+          if (!item || !mining.isCompressibleType(item.typeID) || mining.isCompressedType(item.typeID)) continue;
+          for (const facility of facilities) {
+            try {
+              if (svc.Handle_CompressItemInSpace([Number(item.itemID), Number(facility.itemID)], session)) break;
+            } catch (_) { /* try next facility */ }
+          }
+        }
+      }
+    } catch (_) { /* compression is optional */ }
+  }
   if (full || operation.unloading) return await unloadOre(context, cargo);
 
-  const { scene, entity, session } = attached;
   const operations = deps.operations();
   const lasers = typeof operations.getMiningModules === "function" ? operations.getMiningModules(bot) : [];
   let rockID = 0;
@@ -2051,6 +2208,31 @@ async function workMining(context) {
   }
   await setStageDurable(operation, "mining", `Mining on the FC's grid; hold ${Math.round(cargo.used).toLocaleString("en-US")}/${Math.round(cargo.capacity).toLocaleString("en-US")} m³.`, kit);
   return { delayMs: STEP_MS };
+}
+
+function callHumanMiningGuard({ commander, fleet }) {
+  if (!commander.session || commander.isBot || !fleet) return;
+  let entry = humanMiningGuards.get(commander.characterID);
+  if (!entry || entry.fleetID !== fleet.fleetID) {
+    entry = { fleetID: fleet.fleetID, commanderID: commander.characterID,
+      corporationID: positive(readCharacter(commander.characterID).corporationID), name: "the player's mining fleet", guardIDs: [] };
+    humanMiningGuards.set(commander.characterID, entry);
+  }
+  entry.guardIDs = entry.guardIDs.filter(id => fleet.members.has(id) && positive(readCharacter(id).shipTypeID) !== 670);
+  if (entry.guardIDs.length || Date.now() < (entry.nextGuardRequest || 0)) return;
+  entry.nextGuardRequest = Date.now() + GUARD_RETRY_MS;
+  const doctrine = doctrines.get(commander.characterID);
+  const existing = doctrine && selectedBots(doctrine, fleet).map(getBot)
+    .find(bot => bot?.specialty === "security" && bot.status !== "paused" && !bot.autonomyPaused && shipFitsJob(bot, "escort").ok);
+  if (existing) {
+    entry.guardIDs.push(existing.characterID);
+    wake(existing.characterID);
+    return;
+  }
+  const guard = guardRecruit(entry.corporationID, commander.systemID, new Set(memberIDs(fleet)), true);
+  if (!guard || !inviteGuard(entry, fleet, null, guard, commander.session)) return;
+  if (doctrine?.botIDs && !doctrine.botIDs.includes(guard.bot.characterID)) doctrine.botIDs.push(guard.bot.characterID);
+  reconcileBot(guard.bot.characterID, doctrine);
 }
 
 function activeLaserTarget(entity, lasers) {
@@ -2618,6 +2800,48 @@ function droneControlRange(ranges = null) {
   return (ranges && ranges.droneControlRange) || DRONE_CONTROL_RANGE_METERS;
 }
 
+async function recoverEscortWreck(context) {
+  const { operation, attached, fcEntity, bot, kit } = context;
+  const pending = operation.escortWrecks;
+  if (!pending?.length) return false;
+  const { scene, entity, session } = attached;
+  const rights = require("../../space/runtime/inventoryLootRights");
+  const eligible = new Map(pending.filter(record => record.until > Date.now()).map(record => [record.targetID, record]));
+  const source = item => Number(item.launcherID || item.sourceEntityID);
+  const wreck = visibleEntities(attached).find(item => (item.kind === "wreck" || item.nativeNpcWreck === true) &&
+    eligible.has(source(item)) && distanceBetween(fcEntity, item) <= ESCORT_GUARD_RADIUS_METERS &&
+    rights.sessionHasInventoryLootRight(session, item));
+  if (!wreck) return false;
+  const ready = eligible.get(source(wreck));
+  if (distanceBetween(entity, wreck) > 2_000) {
+    keepNear(bot, attached, wreck.itemID, 1_000);
+    return true;
+  }
+  if (!ready.looted) {
+    const result = deps.inventory().loadFromContainer(bot, wreck.itemID);
+    if (result.moved) kit.record(operation, `Recovered ${result.moved} unit(s) from escort wreck ${wreck.itemID}.`);
+    if (result.moved && result.remaining) return true;
+    ready.looted = true;
+  }
+  const salvager = shipItems(bot).items.find(item => deps.fitting().isFittedModuleItem(item) &&
+    deps.fitting().isEffectivelyOnlineModule(item) &&
+    require("../../space/runtime/moduleActivationEffectRecord").resolveDefaultActivationEffect(item.typeID)?.name === "salvaging");
+  if (salvager && require("../../space/modules/salvagerRuntime").isSalvageableTarget(wreck)) {
+    if (!scene.getTargetsForEntity(entity).map(Number).includes(Number(wreck.itemID))) {
+      deps.space().lockTarget(bot, wreck.itemID);
+    } else if (!entity.activeModuleEffects?.has(salvager.itemID)) {
+      try {
+        new (require("../dogma/dogmaService"))().Handle_Activate([salvager.itemID, "salvaging", wreck.itemID, 1000], session);
+      } catch { /* The native salvager may still be busy or out of range. */ }
+    }
+    await saveFleetKit(kit, operation);
+    return true;
+  }
+  operation.escortWrecks = pending.filter(record => record !== ready);
+  await saveFleetKit(kit, operation);
+  return true;
+}
+
 async function workCombat(context, escort) {
   const { operation, bot, kit, attached, commander, state } = context;
   const { scene, entity, session } = attached;
@@ -2625,6 +2849,7 @@ async function workCombat(context, escort) {
   const target = chooseTarget(context, escort);
   const combatDrones = () => controlledDrones(scene, shipID).filter((drone) => !NON_COMBAT_DRONE_GROUPS.has(droneGroup(drone)));
   if (!target) {
+    if (operation.fleetType === "escort" && await recoverEscortWreck(context)) return { delayMs: STEP_MS };
     const out = combatDrones();
     if (out.length) {
       if (!operation.idleSinceMs) {
@@ -2644,6 +2869,12 @@ async function workCombat(context, escort) {
     await saveFleetKit(kit, operation);
   }
   const targetID = positive(target.itemID);
+  if (operation.fleetType === "escort" && deps.combatPolicy().isPirateNpc(target) &&
+      !operation.escortWrecks?.some(record => record.targetID === targetID && record.until > Date.now())) {
+    operation.escortWrecks = [...(operation.escortWrecks || []).filter(record => record.until > Date.now()),
+      { targetID, until: Date.now() + 120_000 }].slice(-8);
+    await saveFleetKit(kit, operation);
+  }
   // The shared combat step leads, as on patrols: it locks, loads the charge
   // that reaches, brings offline guns online, fires guns and launchers, runs
   // tackle and propulsion, launches drones and flies the fit's role. A guard
@@ -2750,7 +2981,7 @@ function fireWeapons(bot, attached, targetID, mode = null) {
   const lockOnly = { lockTarget: (who, id) => deps.space().lockTarget(who, id) };
   const resolvedMode = mode || (target && target.session ? "war" : "security");
   const volley = target ? fitDoctrines()?.engageCombatStep(bot, { session: attached.session, scene: attached.scene, entity: attached.entity, target, space: lockOnly, noManeuver: true, mode: resolvedMode }) : null;
-  if (volley && (volley.firing > 0 || volley.locked === false)) return volley.firing;
+  if (volley) return volley.firing;
   const { entity, session } = attached;
   const shipID = positive(entity.itemID);
   const items = listItemsAtLocation(deps.itemStore(), bot.characterID, shipID);

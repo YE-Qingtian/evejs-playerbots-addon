@@ -304,7 +304,18 @@ function createPlayerBotAddonApiRuntime(options = {}) {
     }
     if (request.method === "GET" && url.pathname === "/v1/dashboard/summary") {
       const summaryStartedAt = performance.now();
-      const summary = dashboard.getSnapshot();
+      const snapshot = dashboard.getSnapshot();
+      const summary = Array.isArray(snapshot?.corporations) ? {
+        ...snapshot,
+        corporations: snapshot.corporations.map(corporation => {
+          if (corporation.walletBalance != null) return corporation;
+          try {
+            const walletBalance = corporation.balance ?? require("../corporation/corpWalletState")
+              .getCorporationWalletBalance(corporation.corporationID, 1000);
+            return { ...corporation, walletBalance };
+          } catch (_) { return corporation; }
+        }),
+      } : snapshot;
       telemetry.recordWork("dashboard.snapshot", performance.now() - summaryStartedAt);
       if (cycle && summary && typeof summary === "object") {
         sendJson(response, 200, {
@@ -542,6 +553,46 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       });
       logger.info(`[PlayerBotsAddon] Dashboard reputation order ${String(body.action).slice(0, 12)} corp=${Number(body.corporationID) || 0} target=${Number(body.targetCorporationID) || 0}: ${String(result.message || "").slice(0, 160)}`);
       sendJson(response, result.success ? 200 : 400, result);
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/starter-orcas") {
+      const starterOrca = require("./playerBotStarterOrcaRuntime");
+      sendJson(response, 200, starterOrca.getStarterOrcaStatus());
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/v1/dashboard/starter-orcas") {
+      const body = await readBody(request);
+      const starterOrca = require("./playerBotStarterOrcaRuntime");
+      const result = starterOrca.grantStarterOrcasForAllBotCorporations(body || {});
+      if (typeof dashboard.invalidate === "function") dashboard.invalidate();
+      logger.info(`[PlayerBotsAddon] Starter Orcas: total=${result.totalCorporations} granted=${result.granted} already=${result.alreadyGranted} failed=${result.failed}`);
+      sendJson(response, 200, result);
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/manufacturing") {
+      sendJson(response, 200, dashboard.getManufacturingJobs());
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/industry") {
+      const startedAt = performance.now();
+      const data = dashboard.getIndustryOverview({
+        offset: url.searchParams.get("offset"),
+        limit: url.searchParams.get("limit"),
+      });
+      telemetry.recordWork("dashboard.industry", performance.now() - startedAt);
+      sendJson(response, 200, data);
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/market") {
+      const startedAt = performance.now();
+      const data = require("./playerBotMarketDashboardRuntime").getMarketPage({
+        view: url.searchParams.get("view"),
+        search: url.searchParams.get("search"),
+        offset: url.searchParams.get("offset"),
+        limit: url.searchParams.get("limit"),
+      });
+      telemetry.recordWork("dashboard.market", performance.now() - startedAt);
+      sendJson(response, 200, data);
       return;
     }
     if (request.method === "GET" && url.pathname === "/v1/dashboard/operations") {
@@ -1130,6 +1181,7 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       });
       logger.info(`[PlayerBotsAddon] Internal API listening on ${host}:${server.address().port}`);
       telemetry.start();
+      try { require("./playerBotAutoAcceptContracts").start(); } catch (_) { /* best-effort in unit tests */ }
       // Re-issue saved corporation recall and work orders once the world has
       // settled after a restart.
       if (!restoreTimer && options.restoreStandingOrders !== false) {
@@ -1152,6 +1204,7 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       eventLoopDelay.disable();
       clearInterval(loadSampleTimer);
       telemetry.stop();
+      require("./playerBotAutoAcceptContracts").stop();
       if (!server || !server.listening) return;
       const current = server;
       server = null;

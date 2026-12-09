@@ -24,9 +24,34 @@ function isPlayerbotJitaSale(session, solarSystemID) {
   return isPlayerbotActor(session) && Number(solarSystemID) === JITA_SOLAR_SYSTEM_ID;
 }
 
+function canUseMarket(session, solarSystemID, regionID) {
+  if (!isPlayerbotActor(session)) return true;
+  const region = require("./playerBotRegionPolicy");
+  return region.isSystemAllowed(solarSystemID) && region.isRegionAllowed(regionID);
+}
+
+function needsCorporationOrder(session) {
+  return isPlayerbotActor(session) && require("./playerBotVillagerEconomyRuntime").enabled();
+}
+
+function canSubmitOrder(session, owner, durationDays, isSell = false) {
+  if (!needsCorporationOrder(session)) return true;
+  if (!owner.isCorp) return durationDays === 0 && !isSell;
+  if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(owner.id)) {
+    if (!isSell && durationDays === 0 && String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_BUY_INPUTS || "0").trim() === "1") {
+      return true;
+    }
+    return Boolean(isSell && durationDays === 1 && session && session._villagerLootSortingOrder === true);
+  }
+  return true;
+}
+
 module.exports = {
   JITA_SOLAR_SYSTEM_ID,
   isPlayerbotActor,
   isPlayerbotSelfTrade,
   isPlayerbotJitaSale,
+  canUseMarket,
+  needsCorporationOrder,
+  canSubmitOrder,
 };

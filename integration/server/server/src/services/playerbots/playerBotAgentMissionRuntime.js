@@ -46,21 +46,36 @@ function getAgentsNear(systemID) {
   if (nearbyAgents.has(systemID)) return nearbyAgents.get(systemID);
   const agents = require("../agent/agentAuthority");
   const world = require("../../space/worldData");
+  let regionPolicy = null;
+  try {
+    const policy = require("./playerBotRegionPolicy");
+    if (policy.isConvergenceActiveForWorld(world) && policy.isSystemAllowed(systemID, world)) {
+      regionPolicy = policy;
+    }
+  } catch (_) {
+    regionPolicy = null;
+  }
   const seen = new Set([systemID]);
   const queue = [[systemID, 0]];
   const result = [];
   for (let i = 0; i < queue.length && i < 48; i++) {
     const [id, hops] = queue[i];
-    if (!(Number(world.getSolarSystemByID(id)?.security) >= 0.45)) continue;
-    for (const agent of agents.listAgentsBySolarSystemID(id)) {
-      const kind = kindOfAgent(agent);
-      if (kind) result.push({ agent, kind });
+    if (regionPolicy && !regionPolicy.isSystemAllowed(id, world)) continue;
+    const sec = Number(world.getSolarSystemByID(id)?.security);
+    if (sec >= 0.45) {
+      for (const agent of agents.listAgentsBySolarSystemID(id)) {
+        const kind = kindOfAgent(agent);
+        if (kind) result.push({ agent, kind });
+      }
+    } else if (!regionPolicy) {
+      continue;
     }
     if (hops < 5) {
       for (const gate of world.getStargatesForSystem(id)) {
         const next = Number(gate.destinationSolarSystemID ||
           world.getStargateByID(gate.destinationID || gate.destinationGateID)?.solarSystemID);
         if (!next || seen.has(next)) continue;
+        if (regionPolicy && !regionPolicy.isSystemAllowed(next, world)) continue;
         seen.add(next);
         queue.push([next, hops + 1]);
       }
@@ -121,6 +136,10 @@ function maxLevelFor(bot, character, kind) {
 
 // options.anyJob: a pilot of any job may take a mission its ship can run
 // (the director's job of last resort).
+function missionKindEnabled(kind) {
+  return kind !== "mining" || process.env.EVEJS_PLAYER_BOTS_MINING_AGENT_MISSIONS_ENABLED !== "0";
+}
+
 function getPlan(bot, character, operations, requestedKind = null, options = {}) {
   if (!bot || !character?.shipID || Number(character.shipTypeID) === 670) return null;
   const now = Date.now();
@@ -130,7 +149,7 @@ function getPlan(bot, character, operations, requestedKind = null, options = {})
     bot.specialty === "trade" ? (id % 2 ? ["transport", "mining"] : ["mining", "transport"]) :
     bot.specialty === "industry" ? ["mining", "transport"] :
       options.anyJob === true ? ["security", "mining", "transport"] : [];
-  const kinds = requestedKind ? [requestedKind] : choices;
+  const kinds = (requestedKind ? [requestedKind] : choices).filter(missionKindEnabled);
   if (!kinds.length || (!requestedKind && process.env.EVEJS_PLAYER_BOTS_AGENT_MISSIONS_ENABLED === "0")) return null;
   setBounded(recentAttempts, id, now + SEARCH_COOLDOWN + id % 10_000);
   const systemID = Number(character.solarSystemID);
@@ -141,7 +160,11 @@ function getPlan(bot, character, operations, requestedKind = null, options = {})
   const missionState = require("../agent/missionRuntimeState");
   const saved = missionState.getCharacterStateSnapshot(id)?.missionsByAgentID || {};
   for (const kind of kinds) {
-    if (kind !== "transport" && !operations.hasRoleShipFit(bot, kind === "mining" ? "mining" : "security")) continue;
+    if (kind === "transport") {
+      if (!operations.hasRoleShipFit(bot, "trade") && !operations.hasRoleShipFit(bot, "logistics")) continue;
+    } else if (!operations.hasRoleShipFit(bot, kind === "mining" ? "mining" : "security")) {
+      continue;
+    }
     const maxLevel = maxLevelFor(bot, character, kind);
     let transportFreeCargo = Infinity;
     let transportInventory = null;
@@ -195,8 +218,13 @@ function currentContext(attached, instanceID, characterID) {
 
 function safeRoute(space, bot, systemID) {
   const route = space.previewSystemRoute(bot, systemID);
-  return route?.success && route.hops <= MAX_TRAVEL_JUMPS &&
-    !route.risk?.lowsecSystemIDs?.length && !route.risk?.nullsecSystemIDs?.length;
+  if (!route?.success || route.hops > MAX_TRAVEL_JUMPS) return false;
+  try {
+    const regionPolicy = require("./playerBotRegionPolicy");
+    if (!regionPolicy.isSystemAllowed(systemID)) return false;
+    if (regionPolicy.isRouteWhitelisted(route.systemIDs)) return true;
+  } catch (_) { /* fall through */ }
+  return !route.risk?.lowsecSystemIDs?.length && !route.risk?.nullsecSystemIDs?.length;
 }
 
 function findRoomTarget(context, ship, operation, distanceTo) {
@@ -516,9 +544,15 @@ async function advance(operation, bot, kit) {
       share = 0;
     }
     operation.corpShare = share;
-    return await finishMissionKit(operation ? kit : kit, operation, `${operation.missionTitle} turned in. Native net wallet reward ${operation.proceeds.toFixed(2)} ISK; corporation contribution ${Number(share || 0).toFixed(2)} ISK.`);
+    return await finishMissionKit(kit, operation, `${operation.missionTitle} turned in. Native net wallet reward ${operation.proceeds.toFixed(2)} ISK; corporation contribution ${Number(share || 0).toFixed(2)} ISK.`);
   }
 
+  if (!missionKindEnabled(operation.missionKind) && operation.stage !== "withdraw") {
+    const reason = "Mining agent missions are disabled; the pilot is returning to its agent.";
+    if (operation.stage === "agent") return await finishMissionKit(kit, operation, "Mining agent missions are disabled.");
+    operation.withdrawReason = reason;
+    return await setStageDurable(operation, kit, "withdraw", reason);
+  }
   let record = native.getMissionRecord(id, operation.agentID);
   if (operation.stage === "agent") {
     const travel = await kit.travelToStation(operation, bot, Number(agent.stationID));
@@ -768,4 +802,47 @@ function warpMission(session, agentID) {
   }, ["dungeon", 0, 0, false, 0], session);
 }
 
-module.exports = { getPlan, supportsMission, advance, warpMission, rewardFromJournal, _testing: { maxLevelFor, simulateSecuritySite } };
+function updateTargetProgress(operation, target, now) {
+  const targetID = Number(target?.itemID) || 0;
+  const condition = target?.conditionState || {};
+  const damage = 1 - (Number(condition.shieldCharge ?? 1) || 0) +
+    (Number(condition.armorDamage) || 0) + (Number(condition.damage) || 0);
+  if (targetID !== operation.targetID && (targetID || operation.targetID)) {
+    operation.targetID = targetID;
+    operation.targetDamagePeak = damage;
+    operation.lastProgressAt = now;
+    operation.roomQuietSince = now;
+    return true;
+  }
+  if (!targetID || damage <= (Number(operation.targetDamagePeak) || 0) + 0.005 ||
+      now - operation.lastProgressAt < 15_000) return false;
+  operation.targetDamagePeak = damage;
+  operation.lastProgressAt = now;
+  return true;
+}
+
+function findMissionWarpTackler(context, ship, operation, distanceTo) {
+  if (!context.tracked) return null;
+  const sources = new Set();
+  for (const effect of ship.hostileModuleState?.incomingEffects?.values() || []) {
+    if (effect?.family === "scram" || effect?.family === "disrupt") sources.add(Number(effect.sourceBallID));
+  }
+  if (!sources.size) return null;
+  const room = findRoomTarget(context, ship, operation, distanceTo);
+  if (room && room.target && sources.has(Number(room.target.itemID))) return room.target;
+  return (context.local || []).find((entity) =>
+    entity && !entity.session && sources.has(Number(entity.itemID)) &&
+    Number(entity.dungeonSiteInstanceID) === Number(operation.instanceID) &&
+    context.visibility?.canEntitiesInteractLocally?.(ship, entity) !== false,
+  ) || null;
+}
+
+module.exports = {
+  missionKindEnabled,
+  getPlan,
+  supportsMission,
+  advance,
+  warpMission,
+  rewardFromJournal,
+  _testing: { updateTargetProgress, findMissionWarpTackler, maxLevelFor, simulateSecuritySite },
+};

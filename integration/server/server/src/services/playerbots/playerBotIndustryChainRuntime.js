@@ -47,8 +47,9 @@ const FLAG_CORP_HANGAR_1 = 115;
 const REPLAN_MS = 30 * 60_000;
 const IDLE_REPLAN_MS = 10 * 60_000;
 const UNBUILDABLE_MS = 24 * 60 * 60_000;
+const SKILL_UNBUILDABLE_MS = 15 * 60_000;
 const MAX_JOBS_PER_PLAN = 60;
-const MAX_TARGETS = 6;
+const MAX_TARGETS = 16;
 const DOCTRINE_SHARE = 0.2;
 const PROFIT_SAMPLE = 20;
 const MIN_MARGIN = 0.12;
@@ -59,7 +60,7 @@ const WAIT_MS = 60_000;
 const PRICE_CACHE_MS = 15 * 60_000;
 const TARGET_ME = 10;
 const RESEARCH_LEVELS_PER_JOB = 5;
-const BUILDER_ROLES = 1024n | 134217728n; // Factory Manager | Account take (master wallet)
+const BUILDER_ROLES = 1024n | 134217728n | 1125899906842624n | 2251799813685248n;
 
 const lazy = (path) => { let cached; return () => (cached ||= require(path)); };
 const deps = {
@@ -111,7 +112,27 @@ function speed() {
 }
 
 function enabled() {
-  return String(process.env.EVEJS_PLAYER_BOTS_INDUSTRY_CHAINS || "1").trim() !== "0";
+  return String(process.env.EVEJS_PLAYER_BOTS_INDUSTRY_CHAINS ?? "1").trim() !== "0";
+}
+
+const MINERAL_RESERVE_BASELINE = Object.freeze({
+  34: 1_000_000,    // Tritanium
+  35: 1_000_000,    // Pyerite
+  36: 1_000_000,    // Mexallon
+  37: 10_000,       // Isogen
+  38: 10_000,       // Nocxium
+  39: 10_000,       // Zydrine
+  40: 10_000,       // Megacyte
+  11399: 10_000,    // Morphite
+});
+
+function mineralReserveMultiplier() {
+  try {
+    const value = Number(require("./playerBotConfigurationRuntime").getSettings().mineralReserveMultiplier);
+    return Number.isFinite(value) && value >= 1 ? Math.min(20, Math.trunc(value)) : 1;
+  } catch (_) {
+    return 1;
+  }
 }
 
 // ---------------------------------------------------------------- storage
@@ -136,6 +157,12 @@ function savePlan(plan) {
   if (result && result.success === false) {
     require("../../utils/logger").warn(`[PlayerBots] Industry plan for ${plan.corporationID} was not saved: ${result.errorMsg || "write failed"}`);
   }
+}
+
+function reserveShipKit(plan, kit, needs) {
+  kit.reservedAt = Date.now();
+  kit.reservedNeeds = needs;
+  savePlan(plan);
 }
 
 function getPlan(corporationID) {
@@ -469,11 +496,15 @@ function queueOnlyCorp(corporationID) {
 }
 
 function canBuild(corporationID) {
-  return isBotRun(corporationID) || queueOnlyCorp(corporationID);
+  return isBotRun(corporationID) || queueOnlyCorp(corporationID) ||
+    Boolean(require("./playerBotIndustryStock").isPlayerCorpAutoSupply?.(corporationID));
 }
 
 function headquarters(corporationID) {
   try {
+    if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corporationID)) {
+      return positive(require("./playerBotCorpCommands").getHeadquarters(corporationID)?.stationID);
+    }
     const depot = deps.deposit().resolveDepot(corporationID);
     return depot ? positive(depot.stationID) : 0;
   } catch (_) {
@@ -521,7 +552,9 @@ function units(item) {
 
 function corpStock(corporationID, officeID) {
   const stock = {};
-  for (const item of corpItems(corporationID, officeID)) {
+  const flagID = require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corporationID)
+    ? FLAG_CORP_HANGAR_1 + INDUSTRY_DIVISION - 1 : null;
+  for (const item of corpItems(corporationID, officeID, flagID)) {
     if (item.singleton && isBlueprintItem(item)) continue;
     stock[String(item.typeID)] = (stock[String(item.typeID)] || 0) + units(item);
   }
@@ -558,22 +591,33 @@ function ensureBuilderRoles(bot) {
   const corporationID = positive(bot.corporationID);
   const characterID = positive(bot.characterID);
   if (!corporationID || !characterID || !canBuild(corporationID)) return false;
+  if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corporationID) &&
+      String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_HANGAR_ROLES || "0").trim() !== "1") {
+    // The native quote checks persisted player-granted factory, wallet and
+    // hangar access for the selected division.
+    return true;
+  }
   try { deps.hangars().grantHangarRoles(corporationID, characterID); } catch (_) { /* next pass */ }
   const runtime = deps.corpRuntime();
   const member = runtime.getCorporationMember(corporationID, characterID);
   if (!member) return false;
-  const fields = ["roles", "rolesAtHQ", "rolesAtBase", "rolesAtOther"];
+  const locations = ["rolesAtHQ", "rolesAtBase", "rolesAtOther"];
   const mask = (value) => { try { return BigInt(String(value ?? "0")); } catch (_) { return 0n; } };
-  if (fields.some((field) => (mask(member[field]) & BUILDER_ROLES) !== BUILDER_ROLES)) {
+  if ((mask(member.roles) & BUILDER_ROLES) !== BUILDER_ROLES ||
+      locations.some(field => (mask(member[field]) & BUILDER_ROLES) !== 0n)) {
     runtime.updateCorporationRuntime(corporationID, (corporation) => {
       const row = corporation.members && corporation.members[String(characterID)];
-      if (row) for (const field of fields) row[field] = (mask(row[field]) | BUILDER_ROLES).toString();
+      if (row) {
+        row.roles = (mask(row.roles) | BUILDER_ROLES).toString();
+        for (const field of locations) row[field] = (mask(row[field]) & ~BUILDER_ROLES).toString();
+      }
       return corporation;
     });
     try { runtime.syncMemberStateToCharacterRecord(corporationID, characterID); } catch (_) { /* runtime record wins */ }
+    deps.bots().forgetBotCorporationRoleState?.(characterID);
   }
   const session = deps.space().getActorSession(bot);
-  for (const field of ["corprole", "rolesAtAll", "rolesAtHQ", "rolesAtBase", "rolesAtOther"]) {
+  for (const field of ["corprole", "rolesAtAll"]) {
     if (session[field] === undefined) continue;
     const merged = mask(session[field]) | BUILDER_ROLES;
     session[field] = typeof session[field] === "bigint" ? merged : merged.toString();
@@ -716,7 +760,64 @@ function profitTarget(graph, budget, isBuildable) {
 
 function buildableFor(plan) {
   const now = Date.now();
-  return (producer) => !(Number(plan.unbuildable && plan.unbuildable[String(producer.productTypeID)]) > now);
+  return (producer) => {
+    const ban = plan.unbuildable?.[producer.productTypeID];
+    return !(Number(ban?.until ?? ban) > now);
+  };
+}
+
+function estimatedBuildCost(graph, target, unitsNeeded, buildable, blueprintME) {
+  const graphRuntime = deps.graph();
+  const root = graph.producers.get(target.typeID);
+  if (!root || !buildable(root)) return null;
+  const recipe = graphRuntime.expand(graph, target.typeID, unitsNeeded, { buildable, blueprintME });
+  const inputs = costOf(recipe.raw) + costOf(recipe.buy);
+  if (!(inputs > 0) || !recipe.jobs.length) return null;
+  const last = recipe.jobs.find(job => job.productTypeID === target.typeID && job.activity !== "invention");
+  return inputs * 1.03 / ((last?.runs || 1) * root.outputPerRun);
+}
+
+function economySettings() {
+  try { return require("./playerBotConfigurationRuntime").getSettings(); } catch (_) { return {}; }
+}
+
+function blueprintPurchaseDecision(corporationID, blueprintTypeID, bpoPrice, options = {}) {
+  const cfg = economySettings();
+  const tier = bpoPrice <= (cfg.corpBpoCheapMaxMillions ?? 2) * 1e6 ? "cheap"
+    : bpoPrice <= (cfg.corpBpoMidMaxMillions ?? 50) * 1e6 ? "mid" : "expensive";
+  if (options.reason === "queue" || require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corporationID)) {
+    return { allowed: true, tier, reason: "exempt", partnerHasBpo: Boolean(options.partnerHasBpo) };
+  }
+  const balance = Number(options.balance ?? corpBalance(corporationID)) || 0;
+  const minReserve = (cfg.corpMinOperatingReserveMillions ?? 20) * 1e6;
+  const midReserve = (cfg.corpBpoMidReserveMillions ?? 100) * 1e6;
+  const expensiveReserve = (cfg.corpBpoExpensiveReserveMillions ?? 300) * 1e6;
+  const partnerHasBpo = Boolean(options.partnerHasBpo ??
+    require("./playerBotTradeDealsRuntime").hasNearbyBlueprintSupplier(corporationID, blueprintTypeID));
+  const preferPartner = partnerHasBpo && (cfg.tradeDealPreferPartnerOverBpo ?? true);
+  let allowed = balance - bpoPrice >= minReserve;
+  if (tier === "mid") {
+    const reserve = preferPartner ? Math.max(midReserve * 2.5, 250_000_000) : midReserve;
+    allowed &&= balance - bpoPrice >= reserve && bpoPrice <= balance * (preferPartner ? 0.10 : 0.15);
+  } else if (tier === "expensive") {
+    allowed &&= balance - bpoPrice >= expensiveReserve && bpoPrice <= balance * 0.10 &&
+      (!preferPartner || balance >= 1_000_000_000);
+  }
+  return { allowed, tier, reason: allowed ? "within spending limits" :
+    preferPartner && tier !== "cheap" ? "prefer nearby supplier" : "blueprint spending limit", partnerHasBpo };
+}
+
+function canProcure(corporationID, job, item, cost) {
+  const balance = corpBalance(corporationID);
+  const policy = require("./playerBotVillagerEconomyRuntime");
+  if (job?.reason === "queue") {
+    const reserve = policy.enabled() ? require("./playerBotVillagerStockPolicy").RESERVE : 0;
+    return balance - cost >= reserve;
+  }
+  if (policy.isPlayerManaged(corporationID)) return balance >= cost;
+  const reserve = (economySettings().corpMinOperatingReserveMillions ?? 20) * 1e6;
+  return balance - cost >= reserve &&
+    (!item.blueprint || blueprintPurchaseDecision(corporationID, item.typeID, cost, { balance }).allowed);
 }
 
 // (Re)plan a corporation. Keeps jobs in progress; rebuilds the queue.
@@ -726,7 +827,14 @@ function planCorporation(corporationID, options = {}) {
   // Corporations without a headquarters office are rechecked every 10 minutes.
   if (!options.force && Number(memory.noPlan.get(corp) || 0) > Date.now()) return null;
   const botRun = isBotRun(corp);
-  const hubStationID = botRun || queueOnlyCorp(corp) ? hubFor(corp) : 0;
+  const playerAutoSupply = Boolean(require("./playerBotIndustryStock").isPlayerCorpAutoSupply?.(corp));
+  const playerIndustryStation = (queueOnlyCorp(corp) || playerAutoSupply ||
+    require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corp))
+    ? positive(require("./playerBotLootSortingRuntime").playerIndustryStationID())
+    : 0;
+  const hubStationID = playerIndustryStation && officeLocationID(corp, playerIndustryStation)
+    ? playerIndustryStation
+    : (botRun || queueOnlyCorp(corp) || playerAutoSupply ? (hubFor(corp) || headquarters(corp)) : 0);
   const officeID = hubStationID ? officeLocationID(corp, hubStationID) : 0;
   // The engineering complex has no corporation office yet: a builder goes
   // there and opens it (playerBotCorpHangarRuntime.ensureOffice).
@@ -744,62 +852,239 @@ function planCorporation(corporationID, options = {}) {
     memory.replanSoon.delete(corp);
     options = { ...options, force: true };
   }
+  let graph;
+  let members = options.members;
+  const now = Date.now();
+  const unbuildable = {};
+  const clearedSkillBans = new Set();
+  for (const [typeID, ban] of Object.entries(previous?.unbuildable || {})) {
+    const until = Number(ban?.until ?? ban);
+    // Older plans only saved a timestamp. Treat those bans as potentially
+    // skill-related when the blueprint actually has manufacturing requirements.
+    let qualified = false;
+    if (until > now && ban?.skill !== false) {
+      graph ||= deps.graph().getServerGraph();
+      const producer = graph.producers.get(Number(typeID));
+      if (producer?.activity === "manufacturing") {
+        members ||= corpMembers(corp);
+        qualified = members.some(bot => {
+          if (bot.specialty !== "industry" || bot.paused || bot.status === "paused" || bot.autonomyPaused) return false;
+          const check = characterMeetsJobSkills(bot.characterID, producer);
+          return check.ok && check.hasRequirements;
+        });
+      }
+    }
+    if (qualified || (ban?.skill && until <= now)) clearedSkillBans.add(typeID);
+    else if (until > now) unbuildable[typeID] = ban;
+  }
+  graph ||= deps.graph().getServerGraph();
   if (previous && !options.force) {
     const age = Date.now() - (Date.parse(previous.plannedAt || 0) || 0);
     const queued = (previous.jobs || []).some((job) => job.status === "queued");
-    if (age < (queued ? REPLAN_MS : IDLE_REPLAN_MS)) return previous;
+    const needsShipKitPlan = (botRun || playerAutoSupply) && require("./playerBotShipKitRuntime").enabled() &&
+      (!Array.isArray(previous.shipKits) || previous.shipKits.some(kit =>
+        kit.role === "exploration" && !kit.rung.fitCargoPlan?.length));
+    if (!needsShipKitPlan && !clearedSkillBans.size && age < (queued ? REPLAN_MS : IDLE_REPLAN_MS) &&
+        Number(previous.hubStationID) === hubStationID) return previous;
   }
-  const graph = deps.graph().getServerGraph();
+  const demand = require("./playerBotProductionDemand");
+  const policy = require("./playerBotVillagerEconomyRuntime");
+  const villager = policy.enabled() && (botRun || playerAutoSupply);
+  const activeQueue = getQueue(corp).filter((entry) => entry && entry.status !== "done");
+  const activeQueueIDs = new Set(activeQueue.map((entry) => Number(entry.id)));
+  const activeQueueTypes = new Set(activeQueue.map((entry) => Number(entry.typeID)));
   const plan = {
     corporationID: corp,
     hubStationID,
     officeID,
     plannedAt: new Date().toISOString(),
-    unbuildable: Object.fromEntries(Object.entries((previous && previous.unbuildable) || {})
-      .filter(([, until]) => Number(until) > Date.now())),
+    unbuildable,
     dropped: Object.fromEntries(Object.entries((previous && previous.dropped) || {})
-      .filter(([, until]) => Number(until) > Date.now())),
-    jobs: ((previous && previous.jobs) || []).filter((job) =>
-      ["claimed", "running"].includes(job.status) || (job.industryJobID && job.status === "queued")),
+      .filter(([typeID, until]) => Number(until) > now && !clearedSkillBans.has(typeID))),
+    jobs: ((previous && previous.jobs) || []).filter((job) => {
+      if (job.industryJobID && job.status === "queued") return true;
+      if (job.status === "running") return true;
+      const keepStatus = job.status === "claimed" ||
+        ((job.marketPurchase || (villager && job.haulerProcurement)) && job.status === "queued");
+      if (!keepStatus) return false;
+      if (job.reason === "queue") {
+        const qid = Number(job.queueID) || 0;
+        const ttype = Number(job.targetTypeID || job.target) || 0;
+        if ((qid > 0 && !activeQueueIDs.has(qid)) || (ttype > 0 && !activeQueueTypes.has(ttype))) {
+          return false;
+        }
+      }
+      return true;
+    }),
     targets: [],
     raw: {},
     buy: {},
     history: (previous && previous.history) || [],
     sold: (previous && previous.sold) || [],
     nextJobID: Number(previous && previous.nextJobID) || 1,
+    ...(villager ? { restockMarkup: {}, decisions: [], reserve: {} } : {}),
   };
-  const isBuildable = buildableFor(plan);
-  const stock = corpStock(corp, officeID);
+  const permitted = buildableFor(plan);
+  const activities = villager
+    ? require("../industry/industryStaticData").getFacilityPayloadByID(hubStationID)?.activities || {} : null;
+  const isBuildable = (producer) => permitted(producer) && (!villager ||
+    (producer.activity === "manufacturing" && Boolean(activities[producer.activityID])));
+  const held = corpStock(corp, officeID);
+  let stock = { ...held };
   try {
-    for (const order of deps.economy().listOpenOrdersForOwner(corp)) {
-      if (order.bid || positive(order.station_id) !== hubStationID) continue;
-      stock[String(order.type_id)] = (stock[String(order.type_id)] || 0) + Number(order.vol_remaining || 0);
+    const orders = deps.economy().listOpenOrdersForOwner(corp).filter(order => positive(order.station_id) === hubStationID);
+    if (villager) {
+      const cycles = require("./playerBotIndustryCycleRuntime").listActiveCycleRecords().filter(row =>
+        Number(row.assetOwnerID) === corp && Number(row.stationID) === hubStationID);
+      const shipments = (deps.operations().listActiveOperationRecords?.() || []).filter(row =>
+        row.corporationID === corp && !row.saleRoute && row.miningShipment?.destinationStationID === hubStationID)
+        .map(row => row.miningShipment);
+      const jobs = plan.jobs.map(job => job.marketPurchase && job.status === "queued" ? { ...job, status: "claimed" } : job);
+      const coverage = require("./playerBotIndustryStock").committedStock(held, jobs, orders, cycles, shipments);
+      plan.incoming = coverage.incoming;
+      stock = coverage.free;
+      for (const [typeID, quantity] of Object.entries(coverage.incoming)) stock[typeID] = (stock[typeID] || 0) + quantity;
+    } else for (const order of orders) {
+      if (!order.bid) stock[order.type_id] = (stock[order.type_id] || 0) + Number(order.vol_remaining || 0);
     }
   } catch (_) { /* market unavailable: plan from hangar stock */ }
-  const members = options.members || corpMembers(corp);
+  members ||= corpMembers(corp);
   // The corporation's own build queue comes first.
-  const queued = queueTargets(corp, stock);
-  // A player corporation builds its queue only.
-  // Combat ships for the headquarters stock (playerBotCorpShipStockRuntime)
-  // come right after the queue: built where the corporation can, bought
-  // (or hauled in by its freighters) where it cannot.
+  const queued = queueTargets(corp, villager || policy.isPlayerManaged(corp) ? held : stock);
+  // A player corporation with auto-supply enabled plans doctrine/replenishment
+  // targets after its manual build queue, matching bot-run corporations.
   let shipStock = [];
-  try { shipStock = botRun ? require("./playerBotCorpShipStockRuntime").stockTargets(corp, members) : []; } catch (_) { shipStock = []; }
-  const targets = botRun ? [...queued, ...shipStock, ...doctrineTargets(corp, members, stock)] : [...queued];
+  if (botRun && !villager) {
+    try { shipStock = require("./playerBotCorpShipStockRuntime").stockTargets(corp, members); } catch (_) { /* no stock targets */ }
+  }
+  const targets = botRun ? [...queued, ...(villager ? (options.productionTargets || [
+    ...require("./playerBotStructureRuntime").operatingStockTargets(corp), ...demand.corporationTargets(members)])
+    : [...shipStock, ...doctrineTargets(corp, members, stock)])] : [...queued];
+  if (!botRun && playerAutoSupply) {
+    targets.push(...(options.productionTargets || demand.corporationTargets(members)));
+  }
+  if (villager && (botRun || playerAutoSupply) && !options.productionTargets) {
+    const kits = require("./playerBotShipKitRuntime");
+    plan.shipKits = kits.planKits(plan, previous, members);
+    const kitTargets = kits.stockTargets(plan, members);
+    for (const { typeID } of kitTargets) {
+      const reserved = kits.reservedStock(plan, hubStationID, typeID);
+      if (reserved) stock[typeID] = Math.max(0, (stock[typeID] || 0) - reserved);
+    }
+    const byType = new Map(kitTargets.map(target => [target.typeID, target]));
+    for (let index = targets.length - 1; index >= queued.length; index--) {
+      const kitTarget = byType.get(targets[index].typeID);
+      if (!kitTarget) continue;
+      kitTarget.units = Math.max(kitTarget.units, targets[index].units);
+      targets.splice(index, 1);
+    }
+    targets.splice(queued.length, 0, ...kitTargets);
+  }
+  const deals = require("./playerBotTradeDealsRuntime");
+  const tradeDemand = new Map();
+  for (const order of deals.openSellerOrdersFor(corp)) {
+    const root = graph.producers.get(order.typeID);
+    if (!root || !isBuildable(root)) continue;
+    tradeDemand.set(order.typeID, (tradeDemand.get(order.typeID) || 0) + order.quantity - order.delivered);
+  }
+  targets.unshift(...Array.from(tradeDemand, ([typeID, units]) => ({ typeID, units, reason: "trade-deal" })));
+  if (villager) {
+    for (const target of targets) plan.reserve[target.typeID] = Math.max(plan.reserve[target.typeID] || 0, target.units);
+    for (const job of plan.jobs) {
+      const markup = previous?.restockMarkup?.[job.target];
+      if (markup !== undefined) plan.restockMarkup[job.target] = markup;
+    }
+  }
   const budget = corpBalance(corp) * CORP_BUDGET_SHARE;
-  const profit = botRun ? profitTarget(graph, budget, isBuildable) : null;
+  const profit = botRun && !villager ? profitTarget(graph, budget, isBuildable) : null;
   if (profit) targets.push(profit);
   // The brain's hourly industry pass reads these: what the corporation still
   // needs, and a priced shortlist of products for when it needs nothing.
   plan.needs = targets.filter((target) => target.reason === "doctrine").slice(0, 8).map((target) => ({ typeID: target.typeID, units: target.units }));
   plan.shortlist = botRun ? (memory.lastShortlist || []).slice(0, 8) : [];
   const meByType = blueprintMEs(corp, officeID);
-  for (const target of targets.filter((entry) => !(Number(plan.dropped[String(entry.typeID)]) > Date.now())).slice(0, Math.max(MAX_TARGETS, queued.length + Math.min(shipStock.length, 12) + 2))) {
-    const expanded = deps.graph().expand(graph, target.typeID, target.units, {
+  const blueprintME = (blueprintTypeID) => meByType.get(positive(blueprintTypeID)) || 0;
+  const copyRuns = new Map();
+  for (const item of corpItems(corp, officeID)) {
+    if (!isBlueprintItem(item)) continue;
+    const state = deps.industry().getBlueprintState(item.itemID, item);
+    if (!state?.original && !state?.jobID && Number(state?.runsRemaining) > 0) {
+      copyRuns.set(item.typeID, (copyRuns.get(item.typeID) || 0) + Number(state.runsRemaining));
+    }
+  }
+  const autonomous = botRun && !policy.isPlayerManaged(corp);
+  const operatingReserve = autonomous ? (economySettings().corpMinOperatingReserveMillions ?? 20) * 1e6 : 0;
+  const eligible = targets.filter(entry => (entry.reason === "trade-deal" || !(Number(plan.dropped[String(entry.typeID)]) > Date.now())) &&
+    (!villager || entry.reason === "queue" || entry.units > (stock[entry.typeID] || 0)));
+  const purchaseReservations = new Map();
+  for (const job of plan.jobs) {
+    if (!job.marketPurchase) continue;
+    const key = `${job.productTypeID}:${job.marketPurchase.stationID}:${job.marketPurchase.price}`;
+    purchaseReservations.set(key, (purchaseReservations.get(key) || 0) + job.units);
+  }
+  let budgetLeft = Math.min(budget, Math.max(0, corpBalance(corp) - operatingReserve));
+  for (const target of eligible.slice(0, Math.max(MAX_TARGETS, queued.length + 2))) {
+    let remaining = target.units;
+    const shortage = Math.max(0, remaining - (stock[target.typeID] || 0));
+    const root = graph.producers.get(target.typeID);
+    const restrained = autonomous && target.reason !== "queue" && shortage > 0 && root?.blueprintTypeID &&
+      !meByType.has(root.blueprintTypeID) && !blueprintPurchaseDecision(corp, root.blueprintTypeID,
+        priceOf(root.blueprintTypeID)).allowed;
+    if (restrained && target.reason !== "trade-deal" &&
+        deals.orderFromPartnerWithBlueprint(corp, target.typeID, shortage, { blueprintTypeID: root.blueprintTypeID })?.success) {
+      note(plan, `Delegated production of ${typeLabel(target.typeID)} to a trade partner.`);
+      continue;
+    }
+    if ((villager || restrained) && target.reason !== "queue" &&
+        (target.reason !== "trade-deal" || restrained)) {
+      const markup = plan.restockMarkup?.[target.typeID] ?? previous?.restockMarkup?.[target.typeID] ??
+        demand.lockMarkup(previous?.jobs?.filter(job => !["done", "bought", "failed"].includes(job.status)).length);
+      const unitCost = restrained ? null : estimatedBuildCost(graph, target, shortage, isBuildable, blueprintME);
+      if (plan.restockMarkup) plan.restockMarkup[target.typeID] = markup;
+      const byQuote = new Map();
+      for (const offer of shortage > 0 ? demand.landedOffers(corp, hubStationID, target.typeID, shortage, options.market) : []) {
+        const key = `${target.typeID}:${offer.stationID}:${offer.price}`;
+        const prior = byQuote.get(key);
+        byQuote.set(key, { ...offer, key, quantity: (prior?.quantity || 0) + offer.quantity });
+      }
+      const offers = [...byQuote.values()].map(offer => ({
+        ...offer, quantity: Math.max(0, offer.quantity - (purchaseReservations.get(offer.key) || 0)),
+      }));
+      const quote = demand.chooseSupply(shortage, unitCost, markup, offers);
+      let buying = 0;
+      for (const lot of quote.buy) {
+        if (plan.jobs.length >= MAX_JOBS_PER_PLAN) break;
+        const quantity = Math.min(lot.quantity, Math.floor(budgetLeft / (restrained ? lot.deliveredUnit : lot.price)));
+        if (!quantity) continue;
+        purchaseReservations.set(lot.key, (purchaseReservations.get(lot.key) || 0) + quantity);
+        budgetLeft -= quantity * (restrained ? lot.deliveredUnit : lot.price);
+        buying += quantity;
+        plan.jobs.push({ id: plan.nextJobID++, target: target.typeID, productTypeID: target.typeID,
+          reason: target.reason, activity: "purchase", buyInstead: true, marketPurchase: { ...lot, quantity, markup },
+          units: quantity, runs: 1, status: "queued" });
+      }
+      remaining -= buying;
+      plan.decisions?.push({ typeID: target.typeID, markup, unitCost, quantity: shortage, buy: buying,
+        build: unitCost === null ? 0 : shortage - buying });
+      if (restrained) continue;
+    }
+    const expanded = deps.graph().expand(graph, target.typeID, remaining, {
       stock,
       consumeStock: true,
       buildable: isBuildable,
-      blueprintME: (blueprintTypeID) => meByType.get(positive(blueprintTypeID)) || 0,
+      blueprintME,
+      existingCopiesOnly: villager,
+      takeCopyRuns(typeID, wanted) {
+        const available = copyRuns.get(typeID) || 0;
+        const used = Math.min(available, wanted);
+        copyRuns.set(typeID, available - used);
+        return used;
+      },
+      blueprintRuns(typeID) {
+        const available = copyRuns.get(typeID) || 0;
+        copyRuns.delete(typeID);
+        return available;
+      },
     });
     // Nothing left to build: done when the hangar covers it, otherwise it is
     // waiting on something the corporation cannot build here (bought instead).
@@ -814,10 +1099,19 @@ function planCorporation(corporationID, options = {}) {
     plan.targets.push({ ...target, jobs: expanded.jobs.length });
     for (const job of expanded.jobs) {
       if (plan.jobs.length >= MAX_JOBS_PER_PLAN) break;
+      if (villager && plan.jobs.some(entry => entry.haulerProcurement &&
+        entry.productTypeID === job.productTypeID && entry.target === target.typeID && entry.activity === job.activity)) continue;
       plan.jobs.push({ ...job, id: plan.nextJobID++, target: target.typeID, reason: target.reason, status: "queued" });
     }
     for (const [typeID, quantity] of Object.entries(expanded.raw)) plan.raw[typeID] = (plan.raw[typeID] || 0) + quantity;
     for (const [typeID, quantity] of Object.entries(expanded.buy)) plan.buy[typeID] = (plan.buy[typeID] || 0) + quantity;
+  }
+  if (villager) {
+    for (const decision of previous?.decisions || []) {
+      if (plan.restockMarkup[decision.typeID] !== undefined && !plan.decisions.some(row => row.typeID === decision.typeID)) {
+        plan.decisions.push(decision);
+      }
+    }
   }
   memory.demand.delete(corp);
   if (memory.prices.size > 10_000) memory.prices.clear();
@@ -888,8 +1182,8 @@ function hasWork(corporationID) {
     return false;
   }
   const now = Date.now();
-  return Boolean(plan && (plan.needsOffice || plan.jobs.some((job) =>
-    job.status === "queued" ||
+  return Boolean(plan && (plan.needsOffice || plan.jobs.some(job =>
+    (!job.haulerProcurement && job.status === "queued" && Number(job.retryAt || 0) <= now) ||
     (job.status === "running" && job.industryJobID && Number(job.deliveryRetryAt || 0) <= now))));
 }
 
@@ -902,55 +1196,70 @@ function characterMeetsJobSkills(characterID, job) {
     blueprint = (staticData.getBlueprintByTypeID || staticData.getBlueprintDefinitionByTypeID)
       .call(staticData, job.blueprintTypeID);
   } catch (_) { /* Static data can be absent in an isolated runtime. */ }
-  const skills = (blueprint && blueprint.activities && blueprint.activities[job.activity] && blueprint.activities[job.activity].skills) || [];
+  const skills = blueprint?.activities?.[job.activity]?.skills || [];
   if (!skills.length) return { ok: true, missing: [] };
   const skillMap = deps.skillState().getCharacterSkillMap(characterID);
   const missing = skills.filter(({ typeID, level }) => {
-    const record = skillMap && skillMap.get ? skillMap.get(typeID) : skillMap && skillMap[typeID];
-    return (Number(record && (record.trainedSkillLevel ?? record.skillLevel)) || 0) < level;
+    const record = skillMap?.get ? skillMap.get(typeID) : skillMap?.[typeID];
+    return (Number(record?.trainedSkillLevel ?? record?.skillLevel) || 0) < level;
   });
-  return { ok: missing.length === 0, missing };
+  return { ok: missing.length === 0, missing, hasRequirements: true };
 }
 
-function claimJob(plan, characterID) {
+function findClaimableJob(plan, characterID, haulOnly, recordSkills = false) {
   const closed = (job) => ["done", "bought", "failed"].includes(job.status);
   const pending = new Set(plan.jobs.filter((job) => !closed(job))
     .map((job) => job.productTypeID));
   for (const job of plan.jobs) {
-    if (job.status !== "queued" || job.industryJobID) continue;
+    if (job.status !== "queued" || job.industryJobID || Number(job.retryAt || 0) > Date.now()) continue;
+    if (Boolean(job.haulerProcurement) !== haulOnly) continue;
     // Inputs another open job makes must be finished first.
     const blocked = (job.materials || []).some((material) => pending.has(material.typeID) &&
       plan.jobs.some((other) => other !== job && other.productTypeID === material.typeID && !closed(other)));
     if (blocked) continue;
     if (job.activity === "manufacturing" && plan.jobs.some((other) => !closed(other) &&
         other.activity === "invention" && other.productTypeID === job.blueprintTypeID)) continue;
-    const check = characterMeetsJobSkills(characterID, job);
-    if (!check.ok) {
-      job.missingSkills = check.missing;
-      continue;
+    if (!haulOnly) {
+      const check = characterMeetsJobSkills(characterID, job);
+      if (!check.ok) {
+        if (recordSkills) job.missingSkills = check.missing;
+        continue;
+      }
     }
-    delete job.missingSkills;
-    job.status = "claimed";
-    job.claimedBy = positive(characterID);
-    job.claimedAt = Date.now();
-    savePlan(plan);
     return job;
   }
   return null;
 }
 
+function claimJob(plan, characterID, haulOnly = false) {
+  const job = findClaimableJob(plan, characterID, haulOnly, true);
+  if (!job) return null;
+  if (!haulOnly) delete job.missingSkills;
+  job.status = "claimed";
+  job.claimedBy = positive(characterID);
+  job.claimedAt = Date.now();
+  savePlan(plan);
+  return job;
+}
+
 function releaseJob(plan, job, status, message) {
   job.status = status;
   job.error = message ? String(message).slice(0, 240) : null;
-  if (status === "queued") job.claimedBy = null;
+  if (status === "queued") {
+    job.claimedBy = null;
+    const isHandoff = message && /awaiting a corporation trader|delivered the order/i.test(message);
+    if (message && !isHandoff && !(Number(job.retryAt || 0) > Date.now())) {
+      job.retryAt = Date.now() + 10 * 60_000;
+    }
+  }
   note(plan, `Job ${job.id} (${job.activity} ${job.productTypeID}x${job.runs}) ${status}${message ? `: ${message}` : ""}.`);
   savePlan(plan);
 }
 
-// Give up building an item for a day; the plan buys it instead.
-function markUnbuildable(plan, job, reason) {
+// Buy the item while production is blocked.
+function markUnbuildable(plan, job, reason, duration = UNBUILDABLE_MS) {
   plan.unbuildable ||= {};
-  const until = Date.now() + UNBUILDABLE_MS;
+  const ban = { until: Date.now() + duration, skill: duration === SKILL_UNBUILDABLE_MS };
   // Research and copies are optional: skip them and build unresearched.
   if (job.science) {
     releaseJob(plan, job, "done", `skipped (${reason})`);
@@ -960,13 +1269,13 @@ function markUnbuildable(plan, job, reason) {
   if (job.activity === "invention") {
     for (const other of plan.jobs) {
       if (other.blueprintTypeID !== job.productTypeID || other.status !== "queued") continue;
-      plan.unbuildable[String(other.productTypeID)] = until;
+      plan.unbuildable[String(other.productTypeID)] = ban;
       other.buyInstead = true;
     }
     releaseJob(plan, job, "done", `cannot invent here (${reason}); buying the product instead`);
     return;
   }
-  plan.unbuildable[String(job.productTypeID)] = until;
+  plan.unbuildable[String(job.productTypeID)] = ban;
   job.buyInstead = true;
   releaseJob(plan, job, "queued", `cannot be built here (${reason}); buying it instead`);
 }
@@ -996,11 +1305,15 @@ function industryUnits(plan, typeID) {
 function gather(plan, bot, typeID, wanted, receipt) {
   let missing = wanted - industryUnits(plan, typeID);
   if (missing <= 0) return 0;
-  const sources = [
+  const playerManaged = require("./playerBotVillagerEconomyRuntime").isPlayerManaged(plan.corporationID);
+  const sources = playerManaged
+    ? corpItems(plan.corporationID, plan.officeID).filter(item => [115, 116, 119].includes(Number(item.flagID)))
+    : [
     ...corpItems(plan.corporationID, plan.officeID).filter((item) => Number(item.flagID) !== FLAG_CORP_HANGAR_1 + INDUSTRY_DIVISION - 1),
     ...deps.itemStore().listCharacterItems(bot.characterID, { locationID: plan.hubStationID, flagID: deps.itemStore().ITEM_FLAGS.HANGAR }),
-  ].filter((item) => positive(item.typeID) === positive(typeID) && !(item.singleton && isBlueprintItem(item)));
+  ];
   for (const item of sources) {
+    if (positive(item.typeID) !== positive(typeID) || (item.singleton && isBlueprintItem(item))) continue;
     if (missing <= 0) break;
     const take = Math.min(missing, units(item));
     if (moveToIndustry(plan, item, take, `${receipt}:${typeID}`)) missing -= take;
@@ -1010,6 +1323,7 @@ function gather(plan, bot, typeID, wanted, receipt) {
 
 // Blueprints the builder bought land in its own hangar: file them with the corp.
 function adoptPersonalBlueprints(plan, bot, blueprintTypeID, receipt) {
+  if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(plan.corporationID)) return;
   const items = deps.itemStore().listCharacterItems(bot.characterID, { locationID: plan.hubStationID, flagID: deps.itemStore().ITEM_FLAGS.HANGAR })
     .filter((item) => positive(item.typeID) === positive(blueprintTypeID));
   for (const item of items) moveToIndustry(plan, item, null, `adopt:${receipt}`);
@@ -1017,7 +1331,9 @@ function adoptPersonalBlueprints(plan, bot, blueprintTypeID, receipt) {
 
 // Corporation blueprints of a type at headquarters, best first.
 function corpBlueprints(plan, blueprintTypeID) {
-  return corpItems(plan.corporationID, plan.officeID)
+  const flagID = require("./playerBotVillagerEconomyRuntime").isPlayerManaged(plan.corporationID)
+    ? FLAG_CORP_HANGAR_1 + INDUSTRY_DIVISION - 1 : null;
+  return corpItems(plan.corporationID, plan.officeID, flagID)
     .filter((item) => positive(item.typeID) === positive(blueprintTypeID))
     .map((item) => ({ item, state: deps.industry().getBlueprintState(item.itemID, item) || {} }))
     .filter((entry) => !entry.state.jobID && (entry.state.original === true || Number(entry.state.runsRemaining) > 0 || entry.state.relic === true))
@@ -1052,7 +1368,7 @@ function personalBalance(bot) {
 }
 
 // Buy at the bot's current station, up to the market limits per call.
-async function buyHere(bot, typeID, quantity) {
+async function buyHere(bot, typeID, quantity, checkLot) {
   const trade = deps.trade();
   let bought = 0;
   let spent = 0;
@@ -1062,9 +1378,11 @@ async function buyHere(bot, typeID, quantity) {
     const ask = quote && quote.success && quote.bestAsk;
     if (!ask) break;
     const price = Number(ask.price);
-    const batch = Math.max(1, Math.min(remaining, Number(ask.quantity) || remaining, 100_000,
+    const batch = Math.max(1, Math.min(remaining, Number(ask.quantity) || remaining, trade.MAX_TRADE_QUANTITY || 1_000_000_000,
       Math.floor(900_000_000 / Math.max(0.01, price))));
-    const result = await trade.buy(bot.characterName, typeID, batch, Math.round(price * 1.02 * 100) / 100);
+    const limit = Math.round(price * 1.02 * 100) / 100;
+    if (!checkLot(batch * limit)) break;
+    const result = await trade.buy(bot.characterName, typeID, batch, limit);
     if (!result || !result.success || !result.bought) break;
     bought += result.bought;
     spent += Number(result.spent) || 0;
@@ -1086,7 +1404,7 @@ function buildRequest(plan, bot, job, blueprint) {
   const locations = industry.resolveFacilityLocations(plan.hubStationID, plan.corporationID, blueprint, session) || [];
   const location = locations.find((entry) => Number(entry && entry.flagID) === flagID &&
     positive(entry && entry.ownerID) === plan.corporationID && entry.canTake !== false);
-  if (!location) return { success: false, message: `no access to corporation hangar ${INDUSTRY_DIVISION} at ${plan.hubStationID}` };
+  if (!location) return { success: false, accessDenied: true, message: `no access to corporation hangar ${INDUSTRY_DIVISION} at ${plan.hubStationID}` };
   const request = {
     blueprintID: Number(blueprint.itemID),
     blueprintTypeID: Number(blueprint.typeID),
@@ -1173,8 +1491,9 @@ async function prepareBlueprint(plan, bot, job, operation, kit) {
   }
   if (owned.length) {
     const best = owned[0];
-    // Full science: research an original before building with it.
-    if (job.activity === "manufacturing" && best.state.original === true &&
+    // Full science: research an original before building with it (skip at 1x real-time speed so manufacturing isn't blocked for days).
+    if (job.activity === "manufacturing" && best.state.original === true && speed() > 1 &&
+        require("../industry/industryStaticData").getFacilityPayloadByID(plan.hubStationID)?.activities?.[4] &&
         (Number(best.state.materialEfficiency) || 0) < TARGET_ME && !job.researchQueued && source.kind === "market") {
       job.researchQueued = true;
       const levels = Math.min(RESEARCH_LEVELS_PER_JOB, TARGET_ME - (Number(best.state.materialEfficiency) || 0));
@@ -1186,6 +1505,12 @@ async function prepareBlueprint(plan, bot, job, operation, kit) {
     }
     moveToIndustry(plan, best.item, null, `bp:${job.id}`);
     return { blueprint: industry.getBlueprintByItemID(best.item.itemID) || best.item };
+  }
+  if (require("./playerBotVillagerEconomyRuntime").enabled() &&
+      plan.jobs.some(entry => entry !== job && entry.blueprintTypeID === blueprintTypeID && entry.status === "running")) {
+    job.retryAt = Date.now() + STEP_MS;
+    releaseJob(plan, job, "queued", "waiting for the corporation blueprint already in use");
+    return { requeued: "waiting for the existing blueprint" };
   }
   if (source.kind === "invention") return { requeued: "waiting for invention" };
   return { missing: [{ typeID: blueprintTypeID, quantity: 1, blueprint: true }] };
@@ -1226,7 +1551,13 @@ async function advance(operation, bot, kit) {
     return { delayMs: 5_000 };
   }
 
-  if (operation.stage === "procure") return procure(operation, bot, kit, plan);
+  if (operation.stage === "corporate-procure") return advanceCorporatePurchase(operation, bot, kit, plan);
+  if (operation.stage === "procure") {
+    if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(plan.corporationID)) {
+      return startProcure(operation, kit, operation.procure || []);
+    }
+    return procure(operation, bot, kit, plan);
+  }
 
   if (operation.stage === "to-hub") {
     const step = await kit.travelToStation(operation, bot, plan.hubStationID);
@@ -1243,6 +1574,12 @@ async function advance(operation, bot, kit) {
   }
 
   if (operation.stage === "claim") {
+    if (operation.haulOnly) {
+      const shipment = claimJob(plan, bot.characterID, true);
+      if (!shipment) return kit.finish(operation, "No corporation procurement shipment is waiting.");
+      operation.chainJobID = shipment.id;
+      return startProcure(operation, kit, shipment.haulerProcurement.map(item => ({ ...item })));
+    }
     adoptOrphanedJobs(operation, plan, bot);
     const soonest = serviceRunningJobs(operation, bot, kit, plan);
     const shiftOver = Number(operation.jobsDone || 0) >= JOBS_PER_OPERATION;
@@ -1260,6 +1597,9 @@ async function advance(operation, bot, kit) {
   }
 
   if (operation.stage === "buy-instead") {
+    if (job.marketPurchase) return startProcure(operation, kit, [{
+      typeID: job.productTypeID, quantity: job.marketPurchase.quantity, lot: job.marketPurchase,
+    }]);
     const missing = gather(plan, bot, job.productTypeID, Math.max(1, Number(job.units) || job.runs * (Number(job.outputPerRun) || 1)), `buy:${job.id}`);
     if (missing > 0) return startProcure(operation, kit, [{ typeID: job.productTypeID, quantity: missing }]);
     releaseJob(plan, job, "bought", "bought instead of built");
@@ -1290,10 +1630,29 @@ async function install(operation, bot, kit, plan, job, blueprint) {
   if (job.activity === "invention" && !job.sourceIsRelic && Number(state.runsRemaining) > 0) {
     job.runs = Math.max(1, Math.min(job.runs, Number(state.runsRemaining)));
   }
+  if (job.activity === "manufacturing" && state.original === false &&
+      Number(state.runsRemaining) > 0 && job.runs > state.runsRemaining) {
+    const total = job.runs;
+    const originalMaterials = job.materials || [];
+    job.runs = Number(state.runsRemaining);
+    const remainder = { ...job, id: plan.nextJobID++, runs: total - job.runs, status: "queued", claimedBy: null };
+    const portion = (runs) => originalMaterials.map(material => ({
+      ...material, quantity: Math.ceil(material.quantity * runs / total),
+    }));
+    job.materials = portion(job.runs);
+    remainder.materials = portion(remainder.runs);
+    plan.jobs.splice(plan.jobs.indexOf(job) + 1, 0, remainder);
+    savePlan(plan);
+  }
   const built = buildRequest(plan, bot, job, blueprint);
   if (!built.success) {
     const codes = built.codes || [];
     kit.record(operation, `Job ${job.id} could not be quoted: ${built.message}.`);
+    if ((built.accessDenied || codes.some((code) => ROLE_CODES.has(code))) &&
+        require("./playerBotVillagerEconomyRuntime").isPlayerManaged(plan.corporationID)) {
+      releaseJob(plan, job, "queued", built.message);
+      return kit.finish(operation, "The queued job needs corporation industry permissions.");
+    }
     if (codes.includes(31)) {
       operation.slotsFullUntil = Date.now() + WAIT_MS * 5;
       releaseJob(plan, job, "queued", "job slots are full");
@@ -1315,14 +1674,18 @@ async function install(operation, bot, kit, plan, job, blueprint) {
       operation.slotsFullUntil = Date.now() + WAIT_MS * 10;
     } else {
       job.failures = Number(job.failures || 0) + 1;
-      if (job.failures >= 3 || codes.some((code) => UNBUILDABLE_CODES.has(code) || code === 39 || code === 5)) {
-        markUnbuildable(plan, job, built.message);
+      const hardFailure = codes.some((code) => UNBUILDABLE_CODES.has(code));
+      const skillFailure = !hardFailure && (codes.includes(39) || codes.includes(5));
+      if (skillFailure || hardFailure || job.failures >= 3) {
+        markUnbuildable(plan, job, built.message, skillFailure ? SKILL_UNBUILDABLE_MS : UNBUILDABLE_MS);
       } else {
         releaseJob(plan, job, "queued", built.message);
       }
     }
     return nextJob(operation, kit, false);
   }
+  job.unpaidInstallFee = Number(built.quote?.totalCost) || 0;
+  if (job.unpaidInstallFee > 0) savePlan(plan);
   let installed;
   try {
     installed = await deps.industry().installIndustryJob(built.session, built.request);
@@ -1335,6 +1698,7 @@ async function install(operation, bot, kit, plan, job, blueprint) {
     releaseJob(plan, job, "queued", "install returned no job");
     return nextJob(operation, kit, false);
   }
+  delete job.unpaidInstallFee;
   job.status = "running";
   job.industryJobID = jobID;
   savePlan(plan);
@@ -1360,7 +1724,7 @@ function serviceRunningJobs(operation, bot, kit, plan) {
       releaseJob(plan, job, "queued", "No industry job was installed");
       continue;
     }
-    const status = Number(industryJob && industryJob.status);
+    const status = Number(industryJob?.status);
     if (status === 102 || status === 103) {
       delete job.industryJobID;
       delete job.deliveryRetryAt;
@@ -1372,15 +1736,13 @@ function serviceRunningJobs(operation, bot, kit, plan) {
       continue;
     }
     keep.push(planJobID);
-    if (!industryJob) {
-      if (Date.now() >= Number(job.deliveryRetryAt || 0)) {
-        deferDelivery(plan, job, "Installed industry job was not found");
-      }
+    const retryAt = Number(job.deliveryRetryAt || 0);
+    if (Date.now() < retryAt) {
+      soonest = Math.min(soonest, retryAt);
       continue;
     }
-    const retryAt = Number(job.deliveryRetryAt || 0);
-    if (retryAt > Date.now()) {
-      soonest = Math.min(soonest, retryAt);
+    if (!industryJob) {
+      deferDelivery(plan, job, "Original industry job could not be read");
       continue;
     }
     if (status === 1) {
@@ -1397,19 +1759,19 @@ function serviceRunningJobs(operation, bot, kit, plan) {
     let message = "Delivery did not complete";
     try {
       const delivered = industry.deliverIndustryJob(deps.space().getActorSession(bot), jobID);
-      if (delivered && delivered.success === true) {
+      if (delivered?.success === true) {
         keep.pop();
         finishJob(operation, kit, plan, job);
         continue;
       }
-      message = (delivered && delivered.errorMsg) || message;
+      message = delivered?.errorMsg || message;
     } catch (error) {
       if (Number(industry.getJobByID(jobID)?.status) === 101) {
         keep.pop();
         finishJob(operation, kit, plan, job);
         continue;
       }
-      message = (deps.space().describeError && deps.space().describeError(error)) || String(error && (error.message || error.errorMsg) || error);
+      message = deps.space().describeError?.(error) || String(error?.message || error?.errorMsg || error);
     }
     deferDelivery(plan, job, message);
   }
@@ -1417,12 +1779,79 @@ function serviceRunningJobs(operation, bot, kit, plan) {
     operation.runningJobs = keep;
     kit.save(operation);
   }
+  deliverOrphanedCorpJobs(operation, bot, kit, plan);
   return soonest;
+}
+
+// Deliver any finished corporation industry jobs that lost their plan.jobs link
+// (or whose installer stopped running), freeing both finished goods and locked BPOs.
+function deliverOrphanedCorpJobs(operation, bot, kit, plan) {
+  const industry = deps.industry();
+  if (typeof industry.listJobsByOwner !== "function") return 0;
+  memory.orphanDeliveryRetry ||= new Map();
+  const activeRunIDs = new Set(
+    (operation.runningJobs || [])
+      .map((planJobID) => plan.jobs.find((entry) => entry.id === planJobID)?.industryJobID)
+      .filter(Boolean)
+      .map(positive),
+  );
+  const now = Date.now();
+  let deliveredCount = 0;
+  let corpJobs = [];
+  try {
+    corpJobs = industry.listJobsByOwner(plan.corporationID, false) || [];
+  } catch (_) {
+    return 0;
+  }
+  for (const industryJob of corpJobs) {
+    const jobID = positive(industryJob?.jobID);
+    if (!jobID || activeRunIDs.has(jobID)) continue;
+    const rawStatus = Number(industryJob.status);
+    if (rawStatus >= 100 || rawStatus === 2) continue;
+    if (now < Number(memory.orphanDeliveryRetry.get(jobID) || 0)) continue;
+    const liveStatus = typeof industry.getJobStatus === "function" ? Number(industry.getJobStatus(industryJob)) : rawStatus;
+    if (liveStatus === 2 || liveStatus >= 100) continue;
+    if (liveStatus === 1) {
+      const start = filetimeToMs(industryJob.startDate);
+      const end = filetimeToMs(industryJob.endDate);
+      const fastEnd = start + Math.max(0, end - start) / speed();
+      if (now < fastEnd) continue;
+      try { industry.markIndustryJobReady(jobID); } catch (_) { /* deliver will validate */ }
+    }
+    const tryDeliver = (pilot) => {
+      try {
+        const res = industry.deliverIndustryJob(deps.space().getActorSession(pilot), jobID);
+        return res?.success === true;
+      } catch (_) {
+        return Number(industry.getJobByID?.(jobID)?.status) === 101;
+      }
+    };
+    let ok = tryDeliver(bot);
+    if (!ok && positive(industryJob.installerID) && positive(industryJob.installerID) !== positive(bot.characterID)) {
+      const installerBot = deps.bots().getBotByCharacterID?.(positive(industryJob.installerID));
+      if (installerBot) ok = tryDeliver(installerBot);
+    }
+    if (ok) {
+      memory.orphanDeliveryRetry.delete(jobID);
+      deliveredCount += 1;
+      const matched = (plan.jobs || []).find((entry) => positive(entry.industryJobID) === jobID && entry.status !== "done");
+      if (matched) {
+        finishJob(operation, kit, plan, matched);
+      } else {
+        memory.demand.delete(plan.corporationID);
+        operation.jobsDone = Number(operation.jobsDone || 0) + 1;
+        kit.record(operation, `Delivered orphaned corporation job ${jobID} (${industryJob.productTypeID} x${industryJob.runs}).`);
+      }
+    } else {
+      memory.orphanDeliveryRetry.set(jobID, now + 10 * 60_000);
+    }
+  }
+  return deliveredCount;
 }
 
 function deferDelivery(plan, job, message) {
   job.deliveryRetryAt = Date.now() + 10 * 60_000;
-  releaseJob(plan, job, "running", `Delivery of original job ${job.industryJobID}: ${String(message).slice(0, 120)}`);
+  releaseJob(plan, job, "running", `Delivery of original job ${job.industryJobID}: ${message}`);
 }
 
 // Jobs left behind by a builder whose shift ended: running ones are looked
@@ -1468,12 +1897,225 @@ function nextJob(operation, kit, done = true) {
 // ---------------------------------------------------------------- procurement
 
 function startProcure(operation, kit, items) {
-  operation.procure = items.map((item) => ({ typeID: positive(item.typeID), quantity: Math.ceil(item.quantity), blueprint: item.blueprint === true }));
-  operation.stage = "procure";
+  if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(operation.corporationID) &&
+      String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_BUY_INPUTS || "0").trim() !== "1") {
+    const plan = getPlan(operation.corporationID);
+    const job = plan?.jobs.find((entry) => entry.id === operation.chainJobID && entry.status === "claimed");
+    const missing = items.filter((item) => item.quantity > 0).map((item) => `${item.quantity}x${item.typeID}`).join(", ");
+    const message = missing ? `The corporation's Industry division needs ${missing} from the player.`
+      : "The corporation's Industry division needs player-provided inputs.";
+    if (job) releaseJob(plan, job, "queued", message);
+    return kit.finish(operation, message);
+  }
+  operation.procure = items.map((item) => ({ typeID: positive(item.typeID), quantity: Math.ceil(item.quantity),
+    blueprint: item.blueprint === true, ...(item.lot ? { lot: item.lot } : {}) }));
+  const allowPlayerCorpBuy = String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_BUY_INPUTS || "0").trim() === "1";
+  const stock = require("./playerBotIndustryStock");
+  const corpSupplyManaged = stock.isSupplyManaged ? stock.isSupplyManaged(operation.corporationID) : stock.isAutonomous(operation.corporationID);
+  operation.stage = (items.some(item => item.lot) || corpSupplyManaged ||
+    (allowPlayerCorpBuy && queueOnlyCorp(operation.corporationID))) ? "corporate-procure" : "procure";
   operation.procureStationID = null;
   kit.record(operation, `Buying ${operation.procure.map((item) => `${item.quantity}x${item.typeID}`).join(", ")}.`);
   kit.save(operation);
   return { delayMs: STEP_MS };
+}
+
+async function advanceCorporatePurchase(operation, bot, kit, plan) {
+  const save = kit.saveDurable || kit.save;
+  const item = operation.procure?.[0];
+  const job = plan.jobs.find(entry => entry.id === operation.chainJobID);
+  const pending = operation.purchaseCycle?.corporateProcurement;
+  if (job?.status === "queued" && pending &&
+      Number(operation.purchaseCycle.assetOwnerID) === plan.corporationID &&
+      Number(pending.typeID) === Number(item?.typeID) &&
+      (job.blueprintTypeID === item.typeID || job.productTypeID === item.typeID ||
+        (job.materials || []).some(row => row.typeID === item.typeID))) {
+    job.status = "claimed";
+    job.claimedBy = bot.characterID;
+    job.claimedAt = Date.now();
+    savePlan(plan);
+    await save(operation);
+  }
+  if (job?.status !== "claimed" || Number(job.claimedBy) !== Number(bot.characterID)) {
+    const cycle = operation.purchaseCycle;
+    if (pending?.phase === "deliver" && !pending.pending && Number(pending.remainingUnits) > 0 &&
+        Number(cycle.assetOwnerID) === Number(operation.corporationID)) {
+      const result = await require("./playerBotCorporateProcurement").advance(cycle, bot, {
+        travel: (_cycle, pilot, station) => kit.travelToStation(operation, pilot, station),
+        record: (_cycle, message) => kit.record(operation, message),
+        save: () => save(operation),
+        block: (_cycle, status, message) => kit.block(operation, status, message),
+      });
+      if (cycle.corporateProcurement) return result;
+      delete operation.purchaseCycle;
+      return kit.finish(operation, "Delivered the existing corporation cargo after its production job was replanned.");
+    }
+    const inFlight = Boolean(operation.purchaseCycle?.corporateProcurement?.pending ||
+      Number(operation.purchaseCycle?.corporateProcurement?.remainingUnits) > 0);
+    if (!inFlight) {
+      return kit.finish(operation, "The corporation procurement job was released or replanned; freeing pilot for new work.");
+    }
+    return kit.block(operation, "review", "The corporation purchase no longer has a claimed production job for this pilot.");
+  }
+  if (!item) {
+    if (operation.haulOnly) {
+      delete job.haulerProcurement;
+      releaseJob(plan, job, job.buyInstead ? "bought" : "queued", "corporation hauler delivered the order");
+      return kit.finish(operation, "Delivered the corporation procurement shipment to headquarters.");
+    }
+    if (job.buyInstead) {
+      releaseJob(plan, job, "bought", "corporation order received");
+      return nextJob(operation, kit);
+    }
+    operation.stage = "prepare";
+    await save(operation);
+    return { delayMs: STEP_MS };
+  }
+  const retryLater = (message) => {
+    delete job.unpaidPurchase;
+    delete job.awaitingBlueprint;
+    if (job.marketPurchase) {
+      releaseJob(plan, job, "failed", message);
+      memory.replanSoon ||= new Set();
+      memory.replanSoon.add(plan.corporationID);
+    } else {
+      job.retryAt = Date.now() + WAIT_MS;
+      releaseJob(plan, job, "queued", message);
+    }
+    return kit.finish(operation, message);
+  };
+  const procurement = require("./playerBotCorporateProcurement");
+  if (!operation.purchaseCycle) {
+    if (item.blueprint && corpBlueprints(plan, item.typeID).length) {
+      operation.procure.shift();
+      await save(operation);
+      return { delayMs: STEP_MS };
+    }
+    if (item.blueprint && plan.jobs.some(entry => entry !== job && entry.status === "claimed" && entry.awaitingBlueprint === item.typeID)) {
+      return retryLater("Another builder is receiving this blueprint.");
+    }
+    const playerMaterials = !item.blueprint && require("./playerBotVillagerEconomyRuntime").isPlayerManaged(plan.corporationID);
+    let internal = null;
+    if (playerMaterials) {
+      if (plan.jobs.some(other => other !== job && other.status === "claimed" && other.transferTypeID === item.typeID)) {
+        return retryLater("A corporation hauler is already moving this material.");
+      }
+      const offices = deps.corpRuntime().getCorporationOffices(plan.corporationID) || [];
+      for (const office of Object.values(offices)) {
+        if (office.impounded || Number(office.stationID) === plan.hubStationID) continue;
+        const officeID = deps.hangars().officeLocationID(office);
+        const quantity = corpItems(plan.corporationID, officeID)
+          .filter(row => [115,116,117,119].includes(Number(row.flagID)) && Number(row.typeID) === item.typeID)
+          .reduce((sum, row) => sum + units(row), 0);
+        if (quantity > 0) { internal = { stationID: Number(office.stationID), officeID, quantity }; break; }
+      }
+    }
+    const offers = internal ? [internal] : item.lot ? [item.lot] : require("./playerBotProductionDemand").landedOffers(
+      plan.corporationID, plan.hubStationID, item.typeID, item.quantity,
+    ).sort((a, b) => a.deliveredUnit - b.deliveredUnit);
+    const lot = offers[0];
+    if (!lot) return retryLater(`No deliverable offer for ${item.typeID}.`);
+    if (!internal && !operation.haulOnly && lot.stationID !== plan.hubStationID && !isProcurementHauler(bot)) {
+      try { require("./playerBotOperationRuntime").boardBestOwnedHaulerShip(bot); } catch (_) { /* keep current ship */ }
+    }
+    if (!operation.haulOnly && lot.stationID !== plan.hubStationID && (internal || !isProcurementHauler(bot))) {
+      job.haulerProcurement = operation.procure.map(entry => ({ ...entry }));
+      releaseJob(plan, job, "queued", "awaiting a corporation trader with a hauler");
+      const flushed = require("../../gameStore").flushTablesSync([TABLE]);
+      if (!flushed.success) throw new Error(flushed.errorMsg || "Could not persist the hauler handoff.");
+      const message = "Deferred the off-site procurement to a corporation trader with a hauler.";
+      if (!(operation.runningJobs || []).length) return kit.finish(operation, message);
+      kit.record(operation, message);
+      return nextJob(operation, kit, false);
+    }
+    let desiredQty = item.quantity;
+    if (!item.blueprint) {
+      let jobsRequired = 0;
+      for (const entry of plan.jobs || []) {
+        if (entry.status !== "queued" && entry.status !== "claimed") continue;
+        for (const mat of entry.materials || []) {
+          if (Number(mat.typeID) === Number(item.typeID)) {
+            jobsRequired += Math.max(0, Number(mat.quantity) || 0);
+          }
+        }
+      }
+      const baseFloor = require("./playerBotVillagerEconomyRuntime").enabled()
+        ? (MINERAL_RESERVE_BASELINE[Number(item.typeID)] || 0)
+        : 0;
+      const mult = MINERAL_RESERVE_BASELINE[Number(item.typeID)] ? mineralReserveMultiplier() : 1;
+      const totalRequired = Math.max(Number(plan.reserve?.[item.typeID]) || 0, Math.max(baseFloor, jobsRequired) * mult);
+      const corpShortage = Math.max(0, Math.ceil(totalRequired) - industryUnits(plan, item.typeID));
+      desiredQty = Math.max(desiredQty, corpShortage);
+    }
+    const unitVolume = Number(require("../inventory/itemStore").getPackagedVolumeForType(item.typeID)) || 0;
+    const cargoCap = lot.stationID !== plan.hubStationID && unitVolume > 0
+      ? Math.max(1, Math.floor(require("./playerBotInventoryRuntime").getCargoBayCapacity(bot) / unitVolume))
+      : Infinity;
+    const count = Math.min(internal ? item.quantity : desiredQty, lot.quantity, cargoCap);
+    if (internal) job.transferTypeID = item.typeID;
+    if (item.blueprint) job.awaitingBlueprint = item.typeID;
+    operation.purchaseSequence = (Number(operation.purchaseSequence) || 0) + 1;
+    operation.purchaseCycle = {
+      cycleID: `${operation.operationID}:${operation.purchaseSequence}`,
+      stationID: plan.hubStationID, assetOwnerID: plan.corporationID,
+      hangarDivision: INDUSTRY_DIVISION, walletDivision: WALLET_DIVISION,
+      materialRequirements: { [item.typeID]: industryUnits(plan, item.typeID) + count },
+      bought: 0,
+      corporateProcurement: { sourceStationID: lot.stationID, typeID: item.typeID,
+        ...(internal ? { phase: "load", corporateDelivery: true, internalOfficeID: internal.officeID,
+          remainingUnits: count, sourceStock: {} } : { phase: "buy", maxPrice: lot.maxPrice ?? lot.price }), trip: 1 },
+    };
+    savePlan(plan);
+    await save(operation);
+  }
+  const cycle = operation.purchaseCycle;
+  const result = cycle.corporateProcurement ? await procurement.advance(cycle, bot, {
+    balance: () => corpBalance(plan.corporationID),
+    transactions: () => deps.corpWallet().getCorporationMarketTransactions(plan.corporationID, { accountKey: 1000 }),
+    tradeOptions: () => ({ corporationID: plan.corporationID, hangarDivision: INDUSTRY_DIVISION, walletDivision: WALLET_DIVISION }),
+    count: (_cycle, typeID) => industryUnits(plan, typeID),
+    checkLot: (_cycle, order, quantity, price) => {
+      if (price > order.maxPrice) return false;
+      return canProcure(plan.corporationID, job, item, quantity * price);
+    },
+    travel: (_cycle, pilot, station) => kit.travelToStation(operation, pilot, station),
+    applyPurchase: (_cycle, _typeID, quantity) => { cycle.bought += quantity; },
+    record: (_cycle, message) => kit.record(operation, message),
+    save: async () => {
+      job.unpaidPurchase = Number(cycle.corporateProcurement?.pending?.quotedCost) || 0;
+      savePlan(plan);
+      if (job.unpaidPurchase) {
+        const flushed = require("../../gameStore").flushTablesSync([TABLE]);
+        if (!flushed.success) throw new Error(flushed.errorMsg || "Could not persist the purchase commitment.");
+      }
+      await save(operation);
+    },
+    block: (_cycle, status, message) => {
+      if (cycle.corporateProcurement) return kit.block(operation, status, message);
+      delete operation.purchaseCycle;
+      return retryLater(message);
+    },
+  }) : { delayMs: STEP_MS };
+  if (cycle.corporateProcurement || !operation.purchaseCycle) return result;
+  delete operation.purchaseCycle;
+  delete job.transferTypeID;
+  delete job.unpaidPurchase;
+  delete job.awaitingBlueprint;
+  if (operation.haulOnly && !job.marketPurchase && cycle.bought < item.quantity) item.quantity -= cycle.bought;
+  else operation.procure.shift();
+  if (operation.haulOnly && job.haulerProcurement) {
+    job.haulerProcurement = operation.procure.map(entry => ({ ...entry }));
+  }
+  if (job.marketPurchase && cycle.bought < item.quantity) {
+    memory.replanSoon ||= new Set();
+    memory.replanSoon.add(plan.corporationID);
+    delete job.haulerProcurement;
+    releaseJob(plan, job, "bought", `received ${cycle.bought} units; remaining demand will be replanned`);
+    return operation.haulOnly ? kit.finish(operation, "Delivered a partial corporation shipment; the rest will be replanned.") : nextJob(operation, kit);
+  }
+  savePlan(plan);
+  await save(operation);
+  return result;
 }
 
 async function procure(operation, bot, kit, plan) {
@@ -1536,10 +2178,14 @@ async function procure(operation, bot, kit, plan) {
   }
 
   const estimate = items.reduce((sum, item) => sum + priceOf(item.typeID) * item.quantity, 0) * 1.1;
-  if (personalBalance(bot) < estimate) await advanceFunds(plan, bot, estimate, kit, operation);
+  if (personalBalance(bot) < estimate && canProcure(plan.corporationID, job, {}, estimate) &&
+      items.every(item => !item.blueprint || canProcure(plan.corporationID, job, item, priceOf(item.typeID) * item.quantity))) {
+    await advanceFunds(plan, bot, estimate, kit, operation);
+  }
   let progress = false;
   for (const item of items) {
-    const { bought } = await buyHere(bot, item.typeID, item.quantity);
+    const { bought } = await buyHere(bot, item.typeID, item.quantity,
+      cost => canProcure(plan.corporationID, job, item, cost));
     if (bought > 0) progress = true;
     item.quantity -= bought;
   }
@@ -1565,10 +2211,11 @@ async function procure(operation, bot, kit, plan) {
       operation.procureFailures = 0;
       if (job) {
         if (job.buyInstead) {
-          // Neither buildable nor for sale: drop the whole target for a day.
-          plan.dropped = { ...(plan.dropped || {}), [String(job.target)]: Date.now() + UNBUILDABLE_MS };
+          const ban = plan.unbuildable?.[job.productTypeID];
+          const until = ban?.skill ? ban.until : Date.now() + UNBUILDABLE_MS;
+          plan.dropped = { ...(plan.dropped || {}), [String(job.target)]: until };
           for (const other of plan.jobs) if (other.target === job.target && other.status === "queued") other.status = "failed";
-          releaseJob(plan, job, "failed", `nobody sells ${job.productTypeID}; target ${job.target} dropped for a day`);
+          releaseJob(plan, job, "failed", `nobody sells ${job.productTypeID}; target ${job.target} dropped until ${new Date(until).toISOString()}`);
         } else if (unbought.some((item) => item.blueprint)) {
           markUnbuildable(plan, job, `no seller for blueprint ${unbought.find((item) => item.blueprint).typeID}`);
         } else {
@@ -1598,30 +2245,48 @@ async function procure(operation, bot, kit, plan) {
 
 async function sellFinished(operation, bot, kit, plan) {
   const character = readCharacter(bot.characterID);
-  if (positive(character.stationID || character.structureID) === plan.hubStationID && isBotRun(plan.corporationID)) {
+  const policy = require("./playerBotVillagerEconomyRuntime");
+  const villager = policy.enabled();
+  if (positive(character.stationID || character.structureID) === plan.hubStationID &&
+      !policy.isPlayerManaged(plan.corporationID) && isBotRun(plan.corporationID)) {
     const done = new Map();
     for (const target of plan.targets || []) {
       const open = plan.jobs.some((job) => job.target === target.typeID && job.status !== "done" && job.status !== "bought");
       if (!open) done.set(target.typeID, target);
     }
     let listed = 0;
+    const tradeTypes = new Set(require("./playerBotTradeDealsRuntime").openSellerOrdersFor(plan.corporationID)
+      .map(order => order.typeID));
     for (const [typeID, target] of done) {
       // Queued builds and the ship stock stay in the corporation hangar for its members.
       if (target.reason === "queue" || target.reason === "stock") continue;
+      if (tradeTypes.has(typeID)) continue;
       if (target.reason === "doctrine" && (target.listed || 0) >= 1) continue;
       const stacks = corpItems(plan.corporationID, plan.officeID, FLAG_CORP_HANGAR_1 + INDUSTRY_DIVISION - 1)
         .filter((item) => positive(item.typeID) === positive(typeID) && !(item.singleton && isBlueprintItem(item)));
+      const required = (plan.jobs || []).filter(job => ["queued", "claimed"].includes(job.status) && !job.industryJobID)
+        .flatMap(job => job.materials || []).filter(material => material.typeID === typeID)
+        .reduce((total, material) => total + Number(material.quantity), 0);
+      const baseFloor = MINERAL_RESERVE_BASELINE[Number(typeID)] || 0;
+      const reserveMult = baseFloor ? mineralReserveMultiplier() : 1;
+      const protectedUnits = Math.max(1, Number(plan.reserve?.[typeID]) || 0, Math.max(baseFloor, required) * reserveMult);
+      const totalUnits = stacks.reduce((sum, item) => sum + units(item), 0);
+      let sellable = villager
+        ? (protectedUnits > 0 && totalUnits < Math.ceil(protectedUnits * 1.2) ? 0 : Math.max(0, totalUnits - protectedUnits))
+        : Infinity;
       for (const stack of stacks) {
+        if (!sellable) break;
         const reference = priceOf(typeID);
         const unitCost = Number(target.unitCost) || reference * 0.8;
         const price = target.reason === "doctrine"
           ? Math.max(0.01, Math.round(Math.max(unitCost * 1.05, reference * 0.85) * 100) / 100)
           : Math.max(0.01, Math.round(Math.max(unitCost * 1.1, reference * 0.97) * 100) / 100);
-        const quantity = target.reason === "doctrine" ? units(stack) : units(stack);
+        const quantity = Math.min(units(stack), sellable);
         const result = await deps.trade().listSellOrder(bot.characterName, stack.itemID, quantity, price, 90, {
           corporationID: plan.corporationID, hangarDivision: INDUSTRY_DIVISION, walletDivision: WALLET_DIVISION,
         }).catch((error) => ({ success: false, message: String(error && error.message || error) }));
         if (result && result.success) {
+          sellable -= Number(result.listed || 0) + Number(result.sold || 0);
           listed += 1;
           target.listed = (target.listed || 0) + 1;
           plan.sold = [...(plan.sold || []), { at: new Date().toISOString(), typeID, quantity, price }].slice(-50);
@@ -1642,9 +2307,11 @@ async function sellFinished(operation, bot, kit, plan) {
 function finishedForSale(corporationID) {
   const plan = getPlan(positive(corporationID));
   if (!plan || !plan.officeID || !isBotRun(plan.corporationID) || plan.hubStationID === headquarters(plan.corporationID)) return [];
+  const tradeTypes = new Set(require("./playerBotTradeDealsRuntime").openSellerOrdersFor(plan.corporationID)
+    .map(order => order.typeID));
   const out = [];
   for (const target of plan.targets || []) {
-    if (["queue", "stock", "doctrine"].includes(target.reason)) continue;
+    if (tradeTypes.has(target.typeID) || ["queue", "stock", "doctrine"].includes(target.reason)) continue;
     if (plan.jobs.some((job) => job.target === target.typeID && job.status !== "done" && job.status !== "bought")) continue;
     for (const stack of corpItems(plan.corporationID, plan.officeID, FLAG_CORP_HANGAR_1 + INDUSTRY_DIVISION - 1)) {
       if (positive(stack.typeID) !== positive(target.typeID) || (stack.singleton && isBlueprintItem(stack))) continue;
@@ -1658,14 +2325,55 @@ function finishedForSale(corporationID) {
 
 // Industry pilots build whenever their corp has work; other pilots help when
 // there is more queued work than builders (about one per three open jobs).
+function isProcurementHauler(bot) {
+  const typeID = positive(readCharacter(bot.characterID)?.shipTypeID);
+  return require("./playerBotTransportHulls").HAULER_TYPE_IDS.includes(typeID);
+}
+
+function shouldAssignHauler(bot) {
+  const allowPlayerBuy = String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_BUY_INPUTS || "0").trim() === "1";
+  const stock = require("./playerBotIndustryStock");
+  const corpSupplyManaged = stock.isSupplyManaged ? stock.isSupplyManaged(bot?.corporationID) : stock.isAutonomous(bot?.corporationID);
+  if (bot?.specialty !== "trade" || (!corpSupplyManaged && !(allowPlayerBuy && queueOnlyCorp(bot.corporationID))) ||
+      !isProcurementHauler(bot)) return false;
+  return getPlan(bot.corporationID)?.jobs.some(job => job.status === "queued" &&
+    job.haulerProcurement && Number(job.retryAt || 0) <= Date.now()) === true;
+}
+
+const EMPTY_INDUSTRY_SHIFT_COOLDOWN_MS = 10 * 60_000;
+
 function shouldAssign(bot, options = {}) {
   if (!enabled() || !bot) return false;
   if (bot.specialty !== "industry" && options.anySpecialty !== true && !queueOnlyCorp(bot.corporationID)) return false;
   const corporationID = positive(bot.corporationID);
   if (!(corporationID > 0 && canBuild(corporationID) && hasWork(corporationID))) return false;
-  if (bot.specialty === "industry") return true;
+  try {
+    const ops = deps.operations();
+    const lastOp = typeof ops.peekOperation === "function" ? ops.peekOperation(bot.characterID) : ops.getOperation?.(bot.characterID);
+    if (lastOp && lastOp.kind === "industry-chain" && lastOp.status === "completed" &&
+        Number(lastOp.jobsDone || 0) === 0 &&
+        Date.now() - (Date.parse(lastOp.completedAt || lastOp.updatedAt || "") || 0) < EMPTY_INDUSTRY_SHIFT_COOLDOWN_MS) {
+      return false;
+    }
+  } catch (_) { /* ignore */ }
+  if (require("./playerBotVillagerEconomyRuntime").enabled() &&
+      require("./playerBotPorpoiseRuntime").isPorpoise(bot)) {
+    const operations = deps.operations();
+    const availableBuilder = corpMembers(corporationID).some(peer => peer.specialty === "industry" &&
+      peer.status !== "paused" && !peer.autonomyPaused && isProcurementHauler(peer) &&
+      !["active", "holding", "review"].includes(operations.getOperation(peer.characterID)?.status));
+    if (availableBuilder) return false;
+  }
   const plan = getPlan(corporationID);
-  const queued = (plan && plan.jobs || []).filter((job) => job.status === "queued").length;
+  const now = Date.now();
+  const queued = (plan && plan.jobs || []).filter((job) =>
+    job.status === "queued" && !job.haulerProcurement && Number(job.retryAt || 0) <= now).length;
+  if (bot.specialty === "industry") {
+    const canService = plan?.needsOffice || plan?.jobs.some(job => job.industryJobID &&
+      ((job.status === "running" && Number(job.deliveryRetryAt || 0) <= now) || job.status === "queued"));
+    return activeBuilders(corporationID) < Math.max(1, Math.min(2, Math.ceil(queued / 4))) &&
+      Boolean(canService || (plan && findClaimableJob(plan, bot.characterID, false)));
+  }
   return activeBuilders(corporationID) < Math.ceil(queued / 3);
 }
 
@@ -1740,6 +2448,7 @@ function overview(corporationID) {
     name: label(job.productTypeID || job.typeID), runs: Number(job.runs) || 0, units: Number(job.units || job.quantity) || 0,
     target: positive(job.target), targetName: job.target ? label(job.target) : "", reason: job.reason || "",
     builderID: positive(job.claimedBy || job.characterID), message: String(job.message || "").slice(0, 160),
+    markup: job.marketPurchase?.markup ?? plan.restockMarkup?.[job.target] ?? null,
   }));
   const counts = {};
   for (const job of jobs) counts[job.status] = (counts[job.status] || 0) + 1;
@@ -1747,12 +2456,28 @@ function overview(corporationID) {
     .sort((a, b) => b.quantity - a.quantity).slice(0, 60);
   let botRun = false;
   try { botRun = isBotRun(id); } catch (_) { botRun = false; }
+  const policy = require("./playerBotVillagerEconomyRuntime");
+  let warehouse;
+  if (policy.enabled()) {
+    const storage = botRun ? corpStock(id, plan?.officeID || officeLocationID(id, headquarters(id))) : {};
+    const incoming = plan?.incoming || {};
+    const reserve = plan?.reserve || {};
+    const types = Object.keys({ ...storage, ...incoming, ...reserve });
+    warehouse = { playerManaged: policy.isPlayerManaged(id), committedISK: botRun ? policy.unpaidCommitments(id) : 0,
+      stock: types.map(typeID => ({ typeID: Number(typeID), name: label(typeID), held: storage[typeID] || 0,
+        target: reserve[typeID] || 0, incoming: incoming[typeID] || 0,
+        shortage: Math.max(0, (reserve[typeID] || 0) - (storage[typeID] || 0) - (incoming[typeID] || 0)) }))
+        .sort((a, b) => b.shortage - a.shortage || a.name.localeCompare(b.name)).slice(0, 100),
+    };
+  }
   return {
     enabled: enabled(),
     botRun,
     hubStationID: positive(plan && plan.hubStationID),
     plannedAt: plan ? plan.plannedAt : null,
     targets: ((plan && plan.targets) || []).map((target) => ({ ...target, name: label(target.typeID) })),
+    decisions: (plan?.decisions || []).map(row => ({ ...row, name: label(row.typeID) })),
+    warehouse,
     jobs,
     counts,
     raw: listOf(plan && plan.raw),
@@ -1801,15 +2526,18 @@ module.exports = {
   describe,
   ensureBuilderRoles,
   getPlan,
+  reserveShipKit,
   hasWork,
   planCorporation,
   rawDemand,
   finishedForSale,
   hubFor,
   shouldAssign,
+  shouldAssignHauler,
   speed,
   wantsDelivery,
   _testing: {
+    blueprintPurchaseDecision,
     claimJob,
     serviceRunningJobs,
     priceOf,

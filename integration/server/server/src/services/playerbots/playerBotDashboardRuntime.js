@@ -1237,6 +1237,46 @@ function createPlayerBotDashboardRuntime(options = {}) {
     return operations.listOperations().find((operation) => String(operation.operationID || "") === String(operationID || "")) || null;
   }
 
+  function getManufacturingJobs() {
+    const { INDUSTRY_ACTIVITY, INDUSTRY_JOBS_TABLE, INDUSTRY_STATUS } = require("../industry/industryConstants");
+    const { getJobStatus } = require("../industry/industryRuntimeState");
+    const result = require("../../gameStore").read(INDUSTRY_JOBS_TABLE, "/");
+    if (!result.success) throw new Error("Unable to read installed industry jobs.");
+    const jobs = [];
+    for (const job of Object.values(result.data?.jobs || {})) {
+      if (job.installationPending || Number(job.activityID) !== INDUSTRY_ACTIVITY.MANUFACTURING ||
+          Number(job.status) >= INDUSTRY_STATUS.COMPLETED) continue;
+      const status = getJobStatus(job);
+      const event = { [INDUSTRY_STATUS.INSTALLED]: "Manufacturing", [INDUSTRY_STATUS.PAUSED]: "Paused",
+        [INDUSTRY_STATUS.READY]: "Awaiting delivery" }[status];
+      if (!event) continue;
+      const installer = dashboardCharacter(job.installerID);
+      const corpID = Number(job.ownerID) === Number(job.installerID) ? installer.corporationID : job.ownerID;
+      const corp = corpID ? corporations.getCorporationRecord(corpID) : null;
+      jobs.push({ jobID: job.jobID, blueprint: typeName(job.blueprintTypeID), runs: job.runs, event,
+        facility: stationName(job.facilityID) || structureName(job.facilityID) || String(job.facilityID),
+        system: systemInfo(job.solarSystemID).name, pilot: installer.characterName || String(job.installerID),
+        corporation: corp?.corporationName || String(corpID || "—"),
+        start: Number(job.startDate) / 10000 - 11644473600000, end: Number(job.endDate) / 10000 - 11644473600000 });
+    }
+    return { jobs: jobs.sort((a, b) => a.end - b.end || a.jobID - b.jobID) };
+  }
+
+  function getIndustryOverview(query = {}) {
+    const data = operations.getDashboardIndustrySnapshot(query);
+    const labels = (page) => ({
+      ...page,
+      rows: page.rows.map(row => ({
+        ...row,
+        productName: typeName(row.productTypeID),
+        facilityName: stationName(row.stationID) || structureName(row.stationID) || systemInfo(row.systemID).name,
+        corporationName: corporationLabel(row.corporationID).name,
+        stageLabel: activityState.stageLabel(row.stage),
+      })),
+    });
+    return { ...data, active: labels(data.active), review: labels(data.review), recent: labels(data.recent) };
+  }
+
   function setCorporationPriorities(corporationID, priorityIDs) {
     const result = corporationPriorities.setCorporationPriorities(corporationID, priorityIDs);
     if (result.success) {
@@ -1340,7 +1380,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
     };
   }
 
-  return Object.freeze({ getSnapshot: refresh, getKillboardSnapshot, listBots, getActivity, getBotDetail, getCorporationDetail, getOperations, getOperationHistoryPage, getOperationDetails, setCorporationPriorities, invalidate() { snapshot = null; snapshotAtMs = 0; } });
+  return Object.freeze({ getSnapshot: refresh, getKillboardSnapshot, listBots, getActivity, getBotDetail, getCorporationDetail, getOperations, getOperationHistoryPage, getOperationDetails, getIndustryOverview, getManufacturingJobs, setCorporationPriorities, invalidate() { snapshot = null; snapshotAtMs = 0; } });
 }
 
 module.exports = { createPlayerBotDashboardRuntime, MAX_PAGE_SIZE };

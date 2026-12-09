@@ -205,13 +205,27 @@ function buildCombatFitSnapshot(bot, entity, state = {}) {
     const type = require("../inventory/itemTypeRegistry").resolveItemByTypeID(Number(typeID)) || {};
     return total + Math.max(0, Number(type.volume) || 0) * Math.max(0, Number(count) || 0);
   }, 0);
-  const requiredDroneBandwidth = [...requiredDroneTypes].reduce((total, [typeID, count]) =>
-    total + Math.max(0, Number(fitting.getTypeAttributeValue(typeID, "droneBandwidthUsed", "droneBandwidth")) || 0) * Math.max(0, Number(count) || 0), 0);
+  const droneRequirements = [...requiredDroneTypes].map(([typeID, quantity]) => ({
+    units: Math.max(0, Number(quantity) || 0),
+    bandwidth: Math.max(0, Number(fitting.getTypeAttributeValue(typeID, "droneBandwidthUsed", "droneBandwidth")) || 0),
+  }));
+  let requiredFlightSize = droneRequirements.reduce((total, entry) => total + entry.units, 0);
+  if (state.allowReserveDrones === true && requiredFlightSize > 0) {
+    requiredFlightSize = Math.max(1, Math.min(requiredFlightSize, maxActiveDrones));
+    droneRequirements.sort((left, right) => left.bandwidth - right.bandwidth);
+  }
+  let slots = requiredFlightSize;
+  let requiredDroneBandwidth = 0;
+  for (const { units, bandwidth } of droneRequirements) {
+    const active = Math.min(slots, units);
+    requiredDroneBandwidth += active * bandwidth;
+    slots -= active;
+  }
   const droneCounts = new Map();
   for (const drone of availableDrones) droneCounts.set(Number(drone.typeID), (droneCounts.get(Number(drone.typeID)) || 0) + itemUnits(drone));
   const droneSetReady = [...requiredDroneTypes].every(([typeID, count]) => (droneCounts.get(Number(typeID)) || 0) >= Number(count));
   fit.droneSetReady = droneSetReady;
-  fit.requiredDrones = [...requiredDroneTypes.values()].reduce((total, count) => total + Number(count || 0), 0);
+  fit.requiredDrones = requiredFlightSize;
   fit.droneCapacityReady = (!requiredDroneVolume || droneCapacity >= requiredDroneVolume) &&
     (!requiredDroneBandwidth || availableBandwidth >= requiredDroneBandwidth) &&
     (!fit.requiredDrones || maxActiveDrones >= fit.requiredDrones);
@@ -229,4 +243,90 @@ function buildCombatFitSnapshot(bot, entity, state = {}) {
   return { success: true, fit };
 }
 
-module.exports = { buildCombatFitSnapshot };
+
+const pveFits = new WeakMap();
+const moduleClassByType = new Map();
+
+const PVE_MODULE_EFFECTS = new Map([
+  ["modulebonusafterburner", "propulsion"],
+  ["modulebonusmicrowarpdrive", "propulsion"],
+  ["shieldboosting", "shieldRepair"],
+  ["armorrepair", "armorRepair"],
+  ["shieldhardening", "hardener"],
+  ["modifyactiveshieldresonancepostpercent", "hardener"],
+  ["modifyactivearmorresonancepostpercent", "hardener"],
+  ["adaptivearmorhardener", "hardener"],
+  ["dronerangebonusadd", "droneControl"],
+]);
+
+function classifyPveModule(module) {
+  const typeID = Number(module.typeID);
+  if (moduleClassByType.has(typeID)) return moduleClassByType.get(typeID);
+  let classification = null;
+  const effects = fitting.getTypeEffectRecords(typeID) || [];
+  if (effects.some((effect) => /^(turret|launcher)Fitted$/i.test(effect.name))) {
+    classification = { group: "weapons" };
+  } else {
+    for (const effect of effects) {
+      const group = PVE_MODULE_EFFECTS.get(String(effect.name).toLowerCase());
+      if (!group || (group !== "droneControl" && Number(effect.effectCategoryID) !== 1)) continue;
+      classification = { group, effectName: effect.name };
+      break;
+    }
+    // Armor and shield hardeners are grouped by Dogma in the SDE even when
+    // individual damage types have different activation-effect names.
+    if (!classification && [77, 328, 1150].includes(Number(module.groupID))) {
+      const effect = effects.find((entry) => Number(entry.effectCategoryID) === 1 && Number(entry.durationAttributeID) > 0);
+      if (effect) classification = { group: "hardener", effectName: effect.name };
+    }
+  }
+  moduleClassByType.set(typeID, classification);
+  return classification;
+}
+
+function getPveFit(bot, shipID) {
+  if (!(Number(shipID) > 0)) return null;
+  const snapshot = require("../../_secondary/fitting/fittingRuntime").getShipFittingSnapshot(bot.characterID, shipID, {
+    assumeActiveShipModules: true,
+    reason: "playerbot.pve-fit",
+  });
+  if (!snapshot?.shipAttributes) return null;
+  // The core snapshot object identifies a particular ship and fitting revision.
+  // A refit, online-state change, or skill change invalidates it at the source.
+  if (pveFits.has(snapshot)) return pveFits.get(snapshot);
+  const modules = (snapshot.fittedItems || [])
+    .filter((module) => fitting.isFittedModuleItem(module) && fitting.isEffectivelyOnlineModule(module));
+  const groups = { weapons: [], propulsion: [], hardener: [], shieldRepair: [], armorRepair: [], droneControl: [] };
+  for (const module of modules) {
+    const entry = classifyPveModule(module);
+    if (entry) groups[entry.group].push({ module, effectName: entry.effectName });
+  }
+  const fit = {
+    shipID: Number(shipID),
+    fitRevision: snapshot.version,
+    modules,
+    groups,
+    lockRange: attributeValue(snapshot.shipAttributes, "maxTargetRange"),
+    droneControlRange: attributeValue(snapshot.shipAttributes, "droneControlDistance"),
+    maxActiveDrones: attributeValue(snapshot.shipAttributes, "maxActiveDrones"),
+    droneBandwidth: attributeValue(snapshot.shipAttributes, "droneBandwidth"),
+    weaponSnapshots: new Map(),
+    snapshot,
+  };
+  pveFits.set(snapshot, fit);
+  return fit;
+}
+
+function getPveWeaponSnapshot(fit, module, chargeTypeID) {
+  const key = Number(module.itemID);
+  const cached = fit.weaponSnapshots.get(key);
+  if (cached?.chargeTypeID === chargeTypeID) return cached.weapon;
+  const { characterID, shipItem, fittedItems, skillMap } = fit.snapshot;
+  const weapon = require("../../space/combat/weaponDogma").buildWeaponModuleSnapshot({
+    characterID, shipItem, fittedItems, skillMap, moduleItem: module,
+    chargeItem: { typeID: chargeTypeID, quantity: 1 },
+  });
+  fit.weaponSnapshots.set(key, { chargeTypeID, weapon });
+  return weapon;
+}
+module.exports = { getPveFit, getPveWeaponSnapshot, buildCombatFitSnapshot };

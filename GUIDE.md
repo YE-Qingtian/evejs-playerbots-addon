@@ -1805,8 +1805,12 @@ With no configured incidents, disabled local defense does not dispatch responder
 
 ### Planetary export recovery
 
-Automatic PI export creates a durable collection operation only after the bot
-reaches the colony system and confirms cargo space for the selected commodities.
+Existing Planetary pilots become Trade pilots and retain their accounts,
+corporations and colonies. Automatic exports dispatch at most one collection
+operation per pilot in a rolling 24-hour window when the batch fits and occupies
+at least 20 m³. Existing launch containers take priority over new exports.
+The operation launches cargo after the bot reaches the colony system and
+confirms it has room to collect the selected commodities.
 The server saves an attempt key before calling the normal PlanetMgr launch and
 wallet authorities. Retries first check the persisted launch receipt, then
 reuse its launch and physical container. They do not create a second launch or
@@ -1818,6 +1822,13 @@ the operation stays in `review` rather than repeating an uncertain export.
 Use `/playerbots op status <bot>` to inspect an export or collection operation
 and `/playerbots tasks` to inspect queued PI policy work. Do not remove or move
 a launch container while its owner has an active PI collection operation.
+
+To refresh the finite Jita PI fallback, run
+`python tools/playerbots/stock-pi-from-snapshot.py <market.sqlite> <TQ-orders.csv.bz2>`
+to preview the lots. Add `--apply` while the market daemon is stopped, or use a
+copied database. The tool uses the lowest Jita asking price and caps each lot at
+its visible depth and the tier limit. It takes a newer snapshot to replenish
+stock, and the tool edits only the Jita PI seed rows and its snapshot marker.
 Some legacy operations in `review` have no durable attempt receipt and remain
 there until their launch, wallet, and source-stock evidence can be reconciled.
 The current code has one narrowly-scoped recovery for the known

@@ -4,7 +4,6 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
-  PI_COLLECTION_COHORT_SIZE,
   PI_SETUP_COHORT_SIZE,
   isPiWorkCohort,
   chooseHeadquartersAssignment,
@@ -16,23 +15,20 @@ const { generateHeadquartersName, FICTIONAL_CITIES, STATION_NAMES } = require(".
 const { shouldPrioritizeStructureBaseWork, isOperationalHeadquarters } = require("../integration/server/server/src/services/playerbots/playerBotStructureWorkPolicy");
 const { getCorporationHeadquartersStructure, getHQHaulDepot, prepareCorporationDeposit } = require("../integration/server/server/src/services/playerbots/playerBotStructurePriorityRuntime");
 
-test("PI cohorts are stable and cover only the configured fraction", () => {
+test("the colony setup cohort is stable and covers only the configured fraction", () => {
   const bots = Array.from({ length: 1_000 }, (_, index) => ({ characterID: index + 1 }));
-  const collectionBots = bots.filter((bot) => isPiWorkCohort(bot, PI_COLLECTION_COHORT_SIZE));
   const setupBots = bots.filter((bot) => isPiWorkCohort(bot, PI_SETUP_COHORT_SIZE));
 
-  assert.equal(collectionBots.length, 1_000 / PI_COLLECTION_COHORT_SIZE);
   assert.equal(setupBots.length, 1_000 / PI_SETUP_COHORT_SIZE);
-  assert.ok(collectionBots.every((bot) => bot.characterID % PI_COLLECTION_COHORT_SIZE === 0));
   assert.ok(setupBots.every((bot) => bot.characterID % PI_SETUP_COHORT_SIZE === 0));
-  assert.equal(isPiWorkCohort({ characterID: 8 }, PI_COLLECTION_COHORT_SIZE), true);
+  assert.equal(isPiWorkCohort({ characterID: 20 }, PI_SETUP_COHORT_SIZE), true);
   assert.equal(isPiWorkCohort({ characterID: 0 }, 0), false);
-  assert.equal(isPiWorkCohort({ characterID: 9 }, PI_COLLECTION_COHORT_SIZE), false);
+  assert.equal(isPiWorkCohort({ characterID: 9 }, PI_SETUP_COHORT_SIZE), false);
 });
 
 test("PI cohorts reject missing, invalid, and nonpositive character IDs", () => {
   for (const bot of [null, {}, { characterID: 0 }, { characterID: -8 }, { characterID: "nope" }]) {
-    assert.equal(isPiWorkCohort(bot, PI_COLLECTION_COHORT_SIZE), false);
+    assert.equal(isPiWorkCohort(bot, PI_SETUP_COHORT_SIZE), false);
   }
 });
 
@@ -161,7 +157,7 @@ test("structure upkeep is assigned before the caretaker's HQ mining loop", () =>
   const fs = require("node:fs");
   const source = fs.readFileSync(require.resolve(
     "../integration/server/server/src/services/playerbots/playerBotDirectorRuntime.js"), "utf8");
-  const start = source.indexOf("let assignment = escortAssignment || (coreInstallPlan");
+  const start = source.indexOf("let assignment = escortAssignment || securityWork || (coreInstallPlan");
   const chain = source.slice(start, source.indexOf(";", start));
   assert.ok(start > 0);
   assert.ok(chain.indexOf("structureMaintenanceAssignment") < chain.indexOf("localHQMiningAssignment"));
@@ -174,16 +170,4 @@ test("structure maintenance keeps every owned structure and only ranks the HQ fi
     "../integration/server/server/src/services/playerbots/playerBotStructureRuntime.js"), "utf8");
   assert.ok(!source.includes(".filter((structure) => isCorporationHeadquartersStructure(structure, corporationID))"));
   assert.ok(source.includes("const headquartersFirst = Number(right.headquarters) - Number(left.headquarters);"));
-});
-
-test("pilots outside the PI cohort still collect their own launches before they decay", () => {
-  const { shouldCollectLaunch, PI_LAUNCH_URGENT_AGE_MS } = require("../integration/server/server/src/services/playerbots/playerBotPiWorkPolicy");
-  const now = Date.parse("2026-11-24T12:00:00Z");
-  const fresh = { createdAt: new Date(now - 60_000).toISOString() };
-  const aging = { createdAt: new Date(now - PI_LAUNCH_URGENT_AGE_MS).toISOString() };
-  assert.equal(shouldCollectLaunch({ characterID: 8 }, fresh, now), true, "cohort pilots collect at once");
-  assert.equal(shouldCollectLaunch({ characterID: 9 }, fresh, now), false, "others leave fresh launches");
-  assert.equal(shouldCollectLaunch({ characterID: 9 }, aging, now), true, "others collect before decay");
-  assert.equal(shouldCollectLaunch({ characterID: 9 }, null, now), false);
-  assert.equal(shouldCollectLaunch({ characterID: 9 }, { createdAt: "not a date" }, now), false);
 });

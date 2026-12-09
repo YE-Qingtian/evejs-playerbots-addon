@@ -79,6 +79,7 @@ const deps = {
   founding: lazy("../corporation/allianceFoundingState"),
   formation: lazy("../corporation/allianceFormationEligibility"),
   images: lazy("../corporation/allianceImageStore"),
+  names: () => require("./playerBotNameLibraryRuntime").getRuntime(),
   corpWallet: lazy("../corporation/corpWalletState"),
   departure: lazy("../corporation/allianceDepartureState"),
   governance: lazy("../corporation/allianceGovernanceState"),
@@ -184,6 +185,22 @@ function nextSciFiName() {
   return null;
 }
 
+function chooseAllianceName(raceID) {
+  const names = deps.names();
+  try {
+    const custom = names.chooseName(raceID || 1, "alliances", deps.corporations());
+    if (custom) {
+      const used = new Set(load().designs.map((design) => String(design.name || "").toLowerCase()));
+      if (!used.has(custom.name.toLowerCase())) return custom;
+      return null;
+    }
+  } catch (error) {
+    names.reportOnce(error);
+    return null;
+  }
+  return nextSciFiName();
+}
+
 // Corporations sharing an enemy, without a grudge between them.
 function karmaCoalitions(corps) {
   const enemies = new Map(); // corporationID -> Set of enemy corporations
@@ -272,7 +289,7 @@ function planFirstAlliance(corps) {
     .sort((left, right) => right.length - left.length)[0];
   const chosen = (sameRace || free).slice().sort(bySize).slice(0, POPULATION_GROUP);
   if (chosen.length < 2) return;
-  const name = nextSciFiName();
+  const name = chooseAllianceName(chosen[0].raceID);
   if (!name) return;
   const design = {
     id: `first-${chosen[0].corporationID}`,
@@ -318,7 +335,7 @@ function planAutomatic(corps) {
     const candidates = free.filter((id) => !corps.get(id).allianceID)
       .sort((left, right) => corps.get(right).members - corps.get(left).members || left - right);
     if (candidates.length < 2) continue;
-    const name = nextSciFiName();
+    const name = chooseAllianceName(corps.get(candidates[0])?.raceID);
     if (!name) return;
     load().designs.push({
       id: `auto-${Date.now().toString(36)}-${candidates[0]}`,
@@ -612,7 +629,7 @@ async function found(design, corps) {
   } catch (error) {
     design.note = `Founding refused: ${String(error && (error.message || error)).slice(0, 160)}`;
     if (/TAKEN/.test(design.note) && design.source !== "dashboard") {
-      const next = nextSciFiName();
+      const next = chooseAllianceName(founder.raceID);
       if (next) Object.assign(design, next.name ? { name: next.name, ticker: next.ticker } : {});
       else design.status = "done-failed";
     }
@@ -734,16 +751,60 @@ function getOverview() {
   let bots = [];
   try { bots = deps.playerBots().listBots(); } catch { bots = []; }
   const corps = botCorporations(bots);
+  const storedDesigns = load().designs;
+  const knownAllianceIDs = new Set(storedDesigns.map((design) => positive(design.allianceID)).filter(Boolean));
+  const membersByAlliance = new Map();
+  for (const bot of bots) {
+    const corpID = positive(bot && bot.corporationID);
+    if (!corpID) continue;
+    const record = corporation(corpID);
+    const allianceID = positive(record && record.allianceID);
+    if (!allianceID || knownAllianceIDs.has(allianceID)) continue;
+    if (!membersByAlliance.has(allianceID)) membersByAlliance.set(allianceID, new Set());
+    membersByAlliance.get(allianceID).add(corpID);
+  }
+  const liveDesigns = [];
+  for (const [allianceID, corpSet] of [...membersByAlliance.entries()].sort((a, b) => a[0] - b[0])) {
+    let alliance = null;
+    try { alliance = deps.corporations().getAllianceRecord(allianceID); } catch { alliance = null; }
+    if (!alliance || alliance.deleted) continue;
+    const founderCorporationID = positive(alliance.executorCorporationID || alliance.creatorCorpID) || [...corpSet][0] || 0;
+    const extraMembers = Array.isArray(alliance.memberCorporationIDs) ? alliance.memberCorporationIDs
+      : (Array.isArray(alliance.corporations) ? alliance.corporations : []);
+    for (const rawID of extraMembers) {
+      const id = positive(rawID && typeof rawID === "object" ? rawID.corporationID : rawID);
+      if (id) corpSet.add(id);
+    }
+    const memberCorporationIDs = [...corpSet].filter((id) => id && id !== founderCorporationID).sort((a, b) => a - b);
+    liveDesigns.push({
+      id: `ingame-${allianceID}`,
+      source: "in-game",
+      allianceID,
+      name: String(alliance.allianceName || alliance.name || `Alliance ${allianceID}`),
+      ticker: String(alliance.shortName || ""),
+      description: String(alliance.description || ""),
+      founderCorporationID,
+      memberCorporationIDs,
+      founder: describeCorporation(founderCorporationID),
+      members: memberCorporationIDs.map(describeCorporation),
+      status: "formed",
+      note: "Existing in-game alliance.",
+      logo: "",
+    });
+  }
   return {
     mode: allianceMode(),
-    designs: load().designs.map((design) => ({
-      ...design,
-      founder: describeCorporation(design.founderCorporationID),
-      members: design.memberCorporationIDs.map((id) => ({ ...describeCorporation(id), ...applicationOf(design, id) })),
-    })),
+    designs: [
+      ...storedDesigns.map((design) => ({
+        ...design,
+        founder: describeCorporation(design.founderCorporationID),
+        members: design.memberCorporationIDs.map((id) => ({ ...describeCorporation(id), ...applicationOf(design, id) })),
+      })),
+      ...liveDesigns,
+    ],
     corporations: [...corps.values()].map((entry) => describeCorporation(entry.corporationID))
       .sort((left, right) => left.name.localeCompare(right.name)),
-    suggestedNames: SCI_FI_ALLIANCES.filter(([name]) => !load().designs.some((design) => design.name === name))
+    suggestedNames: SCI_FI_ALLIANCES.filter(([name]) => !storedDesigns.some((design) => design.name === name))
       .slice(0, 12).map(([name, ticker]) => ({ name, ticker })),
   };
 }
@@ -775,7 +836,28 @@ function runCommand(body = {}) {
   if (logo && (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(logo) || logo.length > MAX_LOGO_BYTES * 1.4)) {
     return { success: false, message: "The logo must be a PNG under 300 KB." };
   }
-  const existing = action === "update" ? data.designs.find((design) => design.id === String(body.id)) : null;
+  let existing = action === "update" ? data.designs.find((design) => design.id === String(body.id)) : null;
+  if (action === "update" && !existing && String(body.id || "").startsWith("ingame-")) {
+    const adoptedAllianceID = positive(String(body.id).slice(7));
+    let liveAlliance = null;
+    try { liveAlliance = adoptedAllianceID ? deps.corporations().getAllianceRecord(adoptedAllianceID) : null; } catch { liveAlliance = null; }
+    if (liveAlliance && !liveAlliance.deleted) {
+      existing = {
+        id: `ingame-${adoptedAllianceID}`,
+        source: "in-game",
+        allianceID: adoptedAllianceID,
+        name: String(liveAlliance.allianceName || liveAlliance.name || `Alliance ${adoptedAllianceID}`),
+        ticker: String(liveAlliance.shortName || ""),
+        description: String(liveAlliance.description || ""),
+        founderCorporationID: positive(liveAlliance.executorCorporationID || liveAlliance.creatorCorpID),
+        memberCorporationIDs: [],
+        status: "formed",
+        note: "Existing in-game alliance.",
+        createdAt: new Date().toISOString(),
+      };
+      data.designs.push(existing);
+    }
+  }
   if (action === "update" && !existing) return { success: false, message: "No such alliance plan." };
   if (!existing || !existing.allianceID) {
     const formation = deps.formation();

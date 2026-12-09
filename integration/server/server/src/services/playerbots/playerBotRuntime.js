@@ -256,14 +256,14 @@ function loadBotProfiles() {
 }
 
 function ensureBotProfileIndex() {
-  if (!botProfilesByCharacterID) {
-    botProfilesByCharacterID = new Map();
-    for (const record of Object.values(readBots())) {
-      if (record && Number(record.characterID) > 0) {
-        botProfilesByCharacterID.set(Number(record.characterID), Object.freeze({ ...record }));
-      }
+  if (botProfilesByCharacterID) return;
+  const profiles = new Map();
+  for (const record of Object.values(readBots())) {
+    if (record && Number(record.characterID) > 0) {
+      profiles.set(Number(record.characterID), Object.freeze({ ...record }));
     }
   }
+  botProfilesByCharacterID = profiles;
 }
 
 function hasBotProfile(characterID) {
@@ -685,15 +685,48 @@ function createCorporationForSpecialty(specialty, founderID, shardIndex = 0, sel
   if (!result.success) throw new Error(result.errorMsg || "PLAYERBOT_CORP_CREATE_FAILED");
   // New bot corporations get a random emblem from the client's logo library
   // unless EVEJS_PLAYER_BOTS_CORPORATION_EMBLEMS=0.
+  let forgeStationID = 0;
+  try {
+    const regionPolicy = require("./playerBotRegionPolicy");
+    const worldData = require("../../space/worldData");
+    if (regionPolicy.isConvergenceActiveForWorld(worldData)) {
+      const existingStationIDs = [];
+      const corpCommands = require("./playerBotCorpCommands");
+      const bots = listBots();
+      const seenCorps = new Set();
+      for (const bot of bots) {
+        const cid = Number(bot && bot.corporationID) || 0;
+        if (!cid || seenCorps.has(cid)) continue;
+        seenCorps.add(cid);
+        const rec = getCorporationRecord(cid);
+        const saved = typeof corpCommands.getSavedHeadquartersID === "function" ? Number(corpCommands.getSavedHeadquartersID(cid)) || 0 : 0;
+        const stID = saved || Number(rec && rec.stationID) || 0;
+        if (stID) existingStationIDs.push(stID);
+      }
+      const chosen = regionPolicy.chooseNextForgeHqStation(existingStationIDs, worldData);
+      if (chosen && chosen.stationID) forgeStationID = chosen.stationID;
+    }
+  } catch (_) {
+    forgeStationID = 0;
+  }
   const initialized = require("../corporation/corporationRuntimeState").updateCorporationRecord(
     result.data.corporationRecord.corporationID,
     {
       description: specialty.name,
       ...(selectedName ? { tickerName: selectedName.ticker } : {}),
+      ...(forgeStationID ? { stationID: forgeStationID } : {}),
       ...require("./playerBotCorporationEmblemRuntime").emblemForNewCorporation(),
     },
   );
   if (!initialized.success) throw new Error(initialized.errorMsg || "PLAYERBOT_CORP_INITIALIZATION_FAILED");
+  if (forgeStationID) {
+    try {
+      const corpCommands = require("./playerBotCorpCommands");
+      if (typeof corpCommands.setSavedHeadquartersID === "function") {
+        corpCommands.setSavedHeadquartersID(result.data.corporationRecord.corporationID, forgeStationID);
+      }
+    } catch (_) { /* saved HQ optional */ }
+  }
   return initialized.data?.corporationRecord || getCorporationRecord(result.data.corporationRecord.corporationID);
 }
 
@@ -712,6 +745,19 @@ function chooseNewBotIdentity() {
     origin = require("./playerBotOriginRuntime").chooseOrigin(botsPerSystem);
   } catch (_) {
     origin = null;
+  }
+  const stashCatalog = require("./playerBotStashCatalog");
+  if (stashCatalog.isStrictModeEnabled()) {
+    const { validateCharacterName, VALIDATION_CODE } = require("../character/characterNameRuntime");
+    const picked = stashCatalog.pickUnusedPerformer(
+      roster.map((record) => record.characterName),
+      (candidate) => validateCharacterName(candidate) === VALIDATION_CODE.VALID,
+    );
+    if (!picked) {
+      throw new Error("PLAYERBOT_STASH_CATALOG_EXHAUSTED");
+    }
+    if (origin) origin.gender = 0;
+    return { origin, characterName: picked.eveName };
   }
   const raceID = origin ? origin.raceID : 1;
   let characterName;
@@ -1012,7 +1058,10 @@ function resetSeedBatchCounts(context) {
 function seedRoster(requestedTarget = getConfiguredTarget(), maxNewBots = DEFAULT_ROSTER_SEED_BATCH_SIZE) {
   const validation = validateRosterSeedTarget(requestedTarget);
   if (!validation.success) return validation;
-  const target = validation.target;
+  const stashCatalog = require("./playerBotStashCatalog");
+  const target = stashCatalog.isStrictModeEnabled()
+    ? Math.min(validation.target, stashCatalog.getCatalogCount())
+    : validation.target;
   const context = buildRosterSeedContext(target);
   if (context.records.length > target) {
     return { success: false, target, rosterCount: context.records.length, message: `There are already ${context.records.length} playerbots; the roster is never reduced automatically.` };
@@ -1037,7 +1086,10 @@ function seedRoster(requestedTarget = getConfiguredTarget(), maxNewBots = DEFAUL
 async function seedRosterBatch(requestedTarget = getConfiguredTarget(), maxNewBots = DEFAULT_ROSTER_SEED_BATCH_SIZE, options = {}) {
   const validation = validateRosterSeedTarget(requestedTarget);
   if (!validation.success) return validation;
-  const target = validation.target;
+  const stashCatalog = require("./playerBotStashCatalog");
+  const target = stashCatalog.isStrictModeEnabled()
+    ? Math.min(validation.target, stashCatalog.getCatalogCount())
+    : validation.target;
   const startedAt = performance.now();
   let context = null;
   let created = 0;

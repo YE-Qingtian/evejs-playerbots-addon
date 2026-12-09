@@ -223,7 +223,7 @@ test("bots join fleets of their corporation, alliance, allies and other bots onl
   partner = true;
   assert.equal(up.mayAcceptInvite(bot, 12), true, "a trade-deal partner");
   const fleet = fs.readFileSync(path.join(root, "services/fleets/fleetRuntime.js"), "utf8");
-  assert.match(fleet, /mayAcceptInvite\(bot, inviterCharID\) === true/);
+  assert.match(fleet, /mayAcceptInvite\(bot, inviterCharID\) !== true\) return false/);
 });
 
 test("headquarters ship stock: targets, issue to a pilot, and Jump Freighter hauls", () => {

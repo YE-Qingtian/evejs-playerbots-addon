@@ -5132,6 +5132,36 @@ function buildPlayerBuyFillOperationKey({
   ].join(":");
 }
 
+const MINING_SALES_TABLE = "playerBots";
+let miningSalesRepository;
+
+function miningSaleReceipts() {
+  if (!miningSalesRepository) {
+    miningSalesRepository = require("../../gameStore/tableRepository")
+      .createTableRepository("service:playerbots", { strict: true });
+    miningSalesRepository.ensureTable(MINING_SALES_TABLE);
+  }
+  return miningSalesRepository;
+}
+
+function miningSaleReceiptPath(operationID) {
+  return `/_miningSaleReceipts/${operationID}`;
+}
+
+function getBotMiningSaleReceipt(operationID) {
+  return miningSaleReceipts().read(MINING_SALES_TABLE, miningSaleReceiptPath(operationID)).data || null;
+}
+
+function miningSaleLinkPath(operationKey) {
+  return `/_miningSaleLinks/${operationKey}`;
+}
+
+function writeMiningSaleRecord(path, data) {
+  const repo = miningSaleReceipts();
+  requireDurableMarketSagaWrite(repo.write(MINING_SALES_TABLE, path, data), "Recording corporation mining sale");
+  requireDurableMarketSagaWrite(repo.flushTableSync(MINING_SALES_TABLE), "Persisting corporation mining sale");
+}
+
 function persistPlayerBuyFillSaga(escrowRecord, saga) {
   saga.updatedAt = new Date().toISOString();
   requireDurableMarketSagaWrite(
@@ -5510,6 +5540,19 @@ async function executePlayerBuyFillSagaUnlocked(
     );
     persistPlayerBuyFillSaga(escrowRecord, saga);
 
+    const miningOperationID = saga.sellerIsCorp && !saga.sourceOrderID
+      ? miningSaleReceipts().read(MINING_SALES_TABLE, miningSaleLinkPath(saga.operationKey)).data?.operationID
+      : null;
+    if (miningOperationID) {
+      writeMiningSaleRecord(miningSaleReceiptPath(miningOperationID), {
+        orderID: saga.orderID,
+        corporationID: saga.sellerWalletID,
+        itemID: saga.itemLegs[0].sourceItem.itemID,
+        sold: saga.fillableQuantity,
+        proceeds: roundIsk(saga.grossAmount - saga.salesTax),
+      });
+    }
+
     if (fillResponse.state === "filled") {
       requireDurableMarketSagaWrite(
         removeEscrowRecordDurable(saga.orderID),
@@ -5622,6 +5665,8 @@ async function matchBuyOrdersForSeller({
   minimumPrice,
   requestedQuantity,
   sourceItemID,
+  deliverySource = null,
+  miningOperationID = null,
   sourceOrderId,
   targetBuyOrderID = null,
   initialOrderBrokerFee = null,
@@ -5730,6 +5775,7 @@ async function matchBuyOrdersForSeller({
       // demand like a seeded bid: no player can own one, and nobody funded it.
       isSeedBuyOrder = isNpcCorporationID(playerBuyOrder && playerBuyOrder.owner_id);
     }
+    if (deliverySource && isSeedBuyOrder) continue;
     if (!isSeedBuyOrder) {
       buyerEscrowRecord = getEscrowRecord(buyOrder && buyOrder.order_id);
       // The owner lookup above awaited the daemon. Another sale may now own
@@ -5776,6 +5822,12 @@ async function matchBuyOrdersForSeller({
           info: `Market buy order ${normalizeOrderId(buyOrder && buyOrder.order_id)} is missing escrow state.`,
         });
       }
+      if (deliverySource) {
+        const current = findItemById(sourceItemID);
+        if (!current || current.ownerID !== deliverySource.ownerID ||
+            current.locationID !== deliverySource.locationID || current.flagID !== deliverySource.flagID ||
+            Number(escrowRecord.escrowAmount) + 0.01 < orderPrice * availableQuantity) continue;
+      }
       const executionPrice = roundIsk(minimumPrice);
       const grossAmount = computeOrderValue(executionPrice, fillableQuantity);
       const stationMarketOwnerID = getMarketCounterpartyOwnerID(
@@ -5803,6 +5855,9 @@ async function matchBuyOrdersForSeller({
         crossingOrderID,
         crossingAvailableQuantity: crossingRemainingQuantity,
       });
+      if (miningOperationID && deliverySource && resolvedSellerOwner.isCorp) {
+        writeMiningSaleRecord(miningSaleLinkPath(saga.operationKey), { operationID: miningOperationID });
+      }
       if (totalSold === 0 && initialOrderBrokerFee) {
         saga.initialOrderBrokerFee = initialOrderBrokerFee;
       }
@@ -5990,6 +6045,18 @@ async function matchBuyOrdersForSeller({
   };
 }
 
+function ensurePlayerBotMarketRegion(session, stationID, regionID) {
+  if (!playerBotMarketPolicy.canUseMarket(session, getMarketLocationSolarSystemID(stationID), regionID)) {
+    throwWrappedUserError("CustomInfo", { info: "This market is outside the playerbot operating regions." });
+  }
+}
+
+function ensurePlayerBotOrderOwner(session, owner, durationDays, isSell = false) {
+  if (!playerBotMarketPolicy.canSubmitOrder(session, owner, durationDays, isSell)) {
+    throwWrappedUserError("CustomInfo", { info: "Automated orders require an autonomous corporation's wallet. Personal purchases are immediate only." });
+  }
+}
+
 async function executeBuyRequest({
   session,
   characterID,
@@ -6016,6 +6083,7 @@ async function executeBuyRequest({
   const normalizedQuantity = normalizePositiveInteger(requestedQuantity, 0);
   const requestedPrice = roundIsk(maxPrice);
   const normalizedDuration = normalizeInteger(durationDays, 0);
+  ensurePlayerBotOrderOwner(session, payer, normalizedDuration);
   const normalizedMinVolume = Math.max(
     1,
     normalizePositiveInteger(minVolume, 1),
@@ -6027,6 +6095,7 @@ async function executeBuyRequest({
     ? getValidatedStandingOrderPrice(requestedPrice, true)
     : requestedPrice;
   ensureValidMinVolume(normalizedQuantity, normalizedMinVolume);
+  ensurePlayerBotMarketRegion(session, stationID, regionID);
   ensureStructureMarketServiceAccess(session, stationID);
   const marketContext = buildCharacterMarketContext(session, characterID, stationID);
 
@@ -6316,6 +6385,7 @@ async function executeSellEntryUnlocked({
       info: "Sell order request is missing required item details.",
     });
   }
+  ensurePlayerBotMarketRegion(session, stationID, regionID);
   if (playerBotMarketPolicy.isPlayerbotJitaSale(
     session,
     getMarketLocationSolarSystemID(stationID),
@@ -6362,6 +6432,10 @@ async function executeSellEntryUnlocked({
   }
 
   const normalizedDuration = normalizeInteger(durationDays, 0);
+  ensurePlayerBotOrderOwner(session, payer, normalizedDuration, true);
+  if (playerBotMarketPolicy.needsCorporationOrder(session) && !escrowSource.isCorpHangar) {
+    throwWrappedUserError("CustomInfo", { info: "Automated sales require stock in the corporation's hangar." });
+  }
   ensureValidPrice(requestedPrice);
   ensureValidDuration(normalizedDuration);
   const price = normalizedDuration > 0
@@ -6870,6 +6944,7 @@ async function applySellOrderCrossingAfterModify(session, order, newPrice) {
     minimumPrice: roundIsk(newPrice),
     requestedQuantity: remainingVolume,
     sourceOrderId: normalizeOrderId(order && order.order_id),
+    session,
     crossingOrderID: normalizeOrderId(order && order.order_id),
     crossingOrderAvailableQuantity: remainingVolume,
   });
@@ -6888,6 +6963,8 @@ async function applySellOrderCrossingAfterModify(session, order, newPrice) {
     price: roundIsk(newPrice),
   };
 }
+
+const PLAYERBOT_ORDER_MAINTENANCE = Symbol("playerbot order maintenance");
 
 class MarketProxyService extends BaseService {
   constructor() {
@@ -7782,7 +7859,11 @@ class MarketProxyService extends BaseService {
     }
   }
 
-  async Handle_ModifyCharOrder(args, session) {
+  async repricePlayerBotOrder(orderID, price, session) {
+    return this.Handle_ModifyCharOrder([orderID, price], session, PLAYERBOT_ORDER_MAINTENANCE);
+  }
+
+  async Handle_ModifyCharOrder(args, session, internalAuthority) {
     const orderID = normalizeOrderId(args && args[0]);
     const requestedPrice = roundIsk(args && args[1]);
 
@@ -7821,7 +7902,16 @@ class MarketProxyService extends BaseService {
       const typeLabel = getMarketTypeLabel(orderRow && orderRow.type_id);
       ensureStructureMarketServiceAccess(session, stationID);
       const marketContext = buildCharacterMarketContext(session, ownerID, stationID);
-      ensureRemoteOrderModificationAllowed(session, stationID, marketContext);
+      if (internalAuthority === PLAYERBOT_ORDER_MAINTENANCE) {
+        const characterID = getNumericSessionValue(session, ["charid", "characterID"]);
+        const bot = require("../playerbots/playerBotRuntime").getBotByCharacterID(characterID);
+        if (!bot || Number(modifyEscrowRecord?.ownerId) !== characterID ||
+            getMarketLocationSolarSystemID(stationID) === 30000142) {
+          throwWrappedUserError("CustomInfo", { info: "Only a playerbot's own regional orders can be maintained." });
+        }
+      } else {
+        ensureRemoteOrderModificationAllowed(session, stationID, marketContext);
+      }
       const isBuyOrder = normalizeBoolean(orderRow && orderRow.bid);
       const newPrice = getValidatedStandingOrderPrice(requestedPrice, isBuyOrder);
       if (!(remainingVolume > 0) || Math.abs(newPrice - oldPrice) < 0.0001) {
@@ -8028,7 +8118,79 @@ class MarketProxyService extends BaseService {
   }
 }
 
+// The autonomous mining hauler sells from corporation deliveries at the buyer's
+// station. This server-only entry cannot list stock or spend the wallet on bids.
+function canSettleBotMiningDelivery(session) {
+  const authority = getPersistedCorporationAuthority(session);
+  if (!session?._playerBotActor || !authority) return false;
+  if (require("../playerbots/playerBotVillagerEconomyRuntime").isPlayerManaged(authority.corporationID)) return false;
+  const bots = require("../playerbots/playerBotRuntime");
+  const bot = bots.getBotByCharacterID(authority.characterID);
+  return ["trade", "logistics"].includes(bot?.specialty) &&
+    (bots.hasBotProfile(authority.corporation.ceoID) ||
+      corporationAuthorityHasRole(authority, CORP_ROLE_TRADER));
+}
+
+async function settleBotMiningDelivery(session, { itemID, orderID, quantity, price, operationID }) {
+  const characterID = getNumericSessionValue(session, ["charid", "characterID"]);
+  const { getDockedLocationID } = require("../structure/structureLocation");
+  const stationID = getDockedLocationID(session);
+  const station = require("../../space/worldData").getStationByID(stationID) ||
+    ensureStructureMarketServiceAccess(session, stationID);
+  const authority = getPersistedCorporationAuthority(session);
+  if (!canSettleBotMiningDelivery(session) || !station ||
+      playerBotMarketPolicy.isPlayerbotJitaSale(session, station.solarSystemID)) {
+    throw new Error("This pilot cannot sell corporation mining deliveries.");
+  }
+  if (operationID) {
+    const settled = getBotMiningSaleReceipt(operationID);
+    if (settled) {
+      if (settled.corporationID !== authority.corporationID ||
+          settled.orderID !== normalizeOrderId(orderID) || settled.itemID !== itemID) {
+        throw new Error("The mining sale receipt belongs to another shipment.");
+      }
+      return settled;
+    }
+  }
+  const item = findItemById(itemID);
+  const warehouseCargo = require("../playerbots/playerBotVillagerEconomyRuntime").enabled() &&
+    Number(item?.categoryID) !== 6;
+  if (!item || item.ownerID !== authority.corporationID || item.locationID !== stationID ||
+      item.flagID !== ITEM_FLAGS.CORP_DELIVERIES ||
+      (Number(item.groupID) !== 18 && Number(item.categoryID) !== 25 && !warehouseCargo)) {
+    throw new Error("The mining stock is no longer in corporation deliveries at the buyer's station.");
+  }
+  const economy = require("../playerbots/playerBotEconomyRuntime");
+  const regional = require("../playerbots/playerBotRegionalMarketRuntime");
+  const bid = economy.getFundedBuyOrder(orderID, characterID, authority.corporationID);
+  if (!bid || Number(bid.type_id) !== Number(item.typeID) || !regional.canFillAt(bid, stationID) ||
+      Number(bid.price) < price) return { sold: 0, proceeds: 0 };
+  const units = regional.fillQuantity(bid, Math.min(quantity, Number(item.stacksize)));
+  if (!units) return { sold: 0, proceeds: 0 };
+  const marketContext = buildCharacterMarketContext(null, characterID, stationID);
+  const settled = await matchBuyOrdersForSeller({
+    session,
+    sellerCharacterID: characterID,
+    sellerOwner: { isCorp: true, id: authority.corporationID, accountKey: 1000 },
+    regionID: station.regionID || getNumericSessionValue(session, ["regionid", "regionID"]),
+    stationID,
+    solarSystemID: station.solarSystemID,
+    typeID: Number(item.typeID),
+    minimumPrice: Number(bid.price),
+    requestedQuantity: units,
+    sourceItemID: itemID,
+    targetBuyOrderID: orderID,
+    miningOperationID: operationID,
+    deliverySource: { ownerID: item.ownerID, locationID: item.locationID, flagID: item.flagID },
+  });
+  return { sold: settled.soldQuantity,
+    proceeds: roundIsk(settled.totalGross - computeSalesTaxAmount(marketContext, settled.totalGross)) };
+}
+
 module.exports = MarketProxyService;
+module.exports.canSettleBotMiningDelivery = canSettleBotMiningDelivery;
+module.exports.getBotMiningSaleReceipt = getBotMiningSaleReceipt;
+module.exports.settleBotMiningDelivery = settleBotMiningDelivery;
 module.exports.cancelStructureMarketOrdersForServiceLoss =
   cancelStructureMarketOrdersForServiceLoss;
 module.exports.DURABLE_EXPIRY_JOB_TYPE = DURABLE_EXPIRY_JOB_TYPE;

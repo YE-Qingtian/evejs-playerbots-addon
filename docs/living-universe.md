@@ -134,4 +134,3 @@ All at once.
 
 Not built (no game support found): bounties, player-to-player private
 convo invitations from bots (they use local or EVE mail).
-

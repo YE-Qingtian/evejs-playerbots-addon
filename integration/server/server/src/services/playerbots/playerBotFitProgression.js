@@ -36,15 +36,15 @@ const T = Object.freeze({
 
   // Weapons: Missiles
   rocketLauncher: 10629, rapidLightLauncher: 1875, heavyLauncher: 501, cruiseLauncher: 13320, xlCruiseLauncher: 32444,
-  infernoRocket: 2514, novaRocket: 2516, scourgeRocket: 2512, mjolnirRocket: 2510,
-  infernoLightMissile: 211, scourgeLightMissile: 209, novaLightMissile: 213, mjolnirLightMissile: 207,
-  infernoHeavyMissile: 208, scourgeHeavyMissile: 207,
+  infernoRocket: 2514, novaRocket: 2516, scourgeRocket: 266, mjolnirRocket: 2512,
+  infernoLightMissile: 211, scourgeLightMissile: 210, novaLightMissile: 213, mjolnirLightMissile: 212,
+  infernoHeavyMissile: 208, scourgeHeavyMissile: 209,
   infernoCruiseMissile: 204, infernoXlCruiseMissile: 32440,
   // Weapons: Projectile
   autocannon200: 486, autocannon220: 490, artillery650: 492, artillery1200: 497, dual650Repeating: 495, quad800Repeating: 37289,
-  phasedPlasmaS: 184, empS: 182, fusionS: 183,
-  phasedPlasmaM: 192, empM: 190,
-  phasedPlasmaL: 200, empL: 198, phasedPlasmaXL: 17674,
+  phasedPlasmaS: 184, empS: 185, fusionS: 183,
+  phasedPlasmaM: 192, empM: 193,
+  phasedPlasmaL: 200, empL: 201, phasedPlasmaXL: 17674,
   // Weapons: Hybrid
   neutronBlaster: 564, electronBlasterLarge: 571, railgun200: 12344, railgun350: 12354, megaNeutronBlaster: 7783, ionSiegeBlaster: 20450, dual1000Railgun: 20448,
   antimatterS: 222, leadS: 218,
@@ -64,7 +64,7 @@ const T = Object.freeze({
   capRecharger1: 1195, capRecharger2: 2032, capPowerRelay1: 1445,
 
   // Damage & Mining Upgrades
-  dda1: 4403, dda2: 4405,
+  dda1: 4393, dda2: 4405,
   bcs1: 12274, bcs2: 22291,
   gyro1: 520, gyro2: 519,
   magStab1: 9944, magStab2: 10190,
@@ -80,8 +80,8 @@ const T = Object.freeze({
   multiShieldHardener1: 578, multiShieldHardener2: 2281,
   emShieldAmp1: 1808, emShieldAmp2: 2553,
   thermShieldAmp1: 2537, thermShieldAmp2: 2539,
-  kinShieldAmp1: 2541, kinShieldAmp2: 2543,
-  expShieldAmp1: 2549, expShieldAmp2: 2551,
+  kinShieldAmp1: 2545, kinShieldAmp2: 2547,
+  expShieldAmp1: 2529, expShieldAmp2: 2531,
   smallArmorRep1: 523, smallArmorRep2: 1183, mediumArmorRep1: 3528, largeArmorRep1: 3538, capitalArmorRep1: 20701,
   multiEnergized1: 11267, multiEnergized2: 11269,
   multiCoating1: 1304, multiCoating2: 1306,
@@ -580,10 +580,10 @@ const PIRACY_LINES = Object.freeze({
     },
     {
       tier: 4, hull: "Talos", hullTypeID: T.talos, tankProfile: "shield",
-      moduleTypeIDs: [...times(6, T.railgun200), T.mwd50mn, T.disruptor1, T.web1, T.mediumExtender2,
+      moduleTypeIDs: [...times(6, T.electronBlasterLarge), T.mwd50mn, T.disruptor1, T.web1, T.mediumExtender2,
         T.dc2, T.magStab2, T.magStab2],
       droneTypeIDs: [...LIGHT_FLIGHT],
-      fitCargoPlan: stock(T.antimatterM, 3600),
+      fitCargoPlan: stock(T.antimatterL, 3600),
     },
   ],
   laser: [
@@ -616,12 +616,12 @@ const PIRACY_LINES = Object.freeze({
 
 // Mining specialization branches beyond Venture & Procurer.
 const MINING_RUNGS = Object.freeze([
-  { name: "Venture", miningBranch: "starter", miningTier: 1, hullTypeID: T.venture, moduleTypeIDs: [T.miner1, T.miner1, T.ab1mn], droneTypeIDs: [], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 600_000 },
+  { name: "Venture", miningBranch: "starter", miningTier: 1, hullTypeID: T.venture, moduleTypeIDs: [T.miner1, T.miner1, T.ab1mn, T.smallExtender1, T.mlu1], droneTypeIDs: [T.hobgoblin, T.hobgoblin], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 600_000 },
   { name: "Retriever", miningBranch: "yield", miningTier: 2, hullTypeID: T.retriever, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.dc1, T.mlu1, T.mlu1], droneTypeIDs: [T.hobgoblin, T.hobgoblin], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 55_000_000, requiredSkills: [[17940, 1]] },
   { name: "Procurer", miningBranch: "tank", miningTier: 2, hullTypeID: T.procurer, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.mediumExtender2, T.multiShieldHardener1, T.dc1, T.mlu1], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 60_000_000, requiredSkills: [[17940, 1]] },
   { name: "Covetor", miningBranch: "fleet", miningTier: 2, hullTypeID: T.covetor, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.dc1, T.mlu1, T.mlu1], droneTypeIDs: [T.hobgoblin, T.hobgoblin], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 60_000_000, requiredSkills: [[17940, 1]] },
   { name: "Mackinaw", miningBranch: "yield", miningTier: 3, hullTypeID: T.mackinaw, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.mediumExtender2, T.multiShieldHardener2, T.dc2, T.mlu2, T.mlu2], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 360_000_000 },
-  { name: "Skiff", miningBranch: "tank", miningTier: 3, hullTypeID: T.skiff, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.largeExtender2, T.multiShieldHardener2, T.dc2, T.mlu2], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 360_000_000 },
+  { name: "Skiff", miningBranch: "tank", miningTier: 3, hullTypeID: T.skiff, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.mediumExtender2, T.multiShieldHardener2, T.dc2, T.mlu2], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 360_000_000 },
   { name: "Hulk", miningBranch: "fleet", miningTier: 3, hullTypeID: T.hulk, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.mediumExtender2, T.multiShieldHardener2, T.dc2, T.mlu2, T.mlu2], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 380_000_000 },
   { name: "Porpoise", miningBranch: "command", miningTier: 3, hullTypeID: T.porpoise, moduleTypeIDs: [T.ab10mn, T.largeExtender2, T.multiShieldHardener2, T.dc2], droneTypeIDs: [...times(5, T.miningDrone1)], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 220_000_000 },
   { name: "Orca", miningBranch: "command", miningTier: 4, hullTypeID: T.orca, moduleTypeIDs: [T.ab100mn, T.largeExtender2, T.multiShieldHardener2, T.dc2], droneTypeIDs: [...times(5, T.miningDrone1)], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 1_800_000_000 },
@@ -923,11 +923,8 @@ function selectPilotLadder(resolvedLadder, bot, role, currentHullTypeID, options
     if (line.some((r) => Number(r.hullTypeID) === currentHull)) {
       return line.map((r) => (Number(r.hullTypeID) === currentHull ? { ...r, minBalance: currentExisting.minBalance } : r));
     }
-    const existingTier = Number(currentExisting.weaponTier || currentExisting.maxSiteDifficulty) || 1;
-    const ahead = line
-      .filter((r) => (Number(r.weaponTier) || 1) >= existingTier)
-      .map((r, idx) => (idx === 0 && Number(r.weaponTier) === existingTier ? { ...r, minEarnedProfit: 0 } : r));
-    return [currentExisting, ...ahead];
+    const transitionLine = line.map((r, idx) => (idx === 0 ? { ...r, minEarnedProfit: 0 } : r));
+    return [currentExisting, ...transitionLine];
   }
 
   if (role === "mining") {
@@ -945,11 +942,20 @@ function selectPilotLadder(resolvedLadder, bot, role, currentHullTypeID, options
       }
       return r.miningBranch === preferredBranch;
     }).sort((a, b) => (Number(a.miningTier) || 0) - (Number(b.miningTier) || 0))
-      .map((r) => applyBankrollReserve(r, bot, role));
+      .map((r) => {
+        const reviewed = r.miningBranch === "fleet"
+          ? resolvedLadder.find((fit) => fit.hullTypeID === r.hullTypeID && fit.progressionFit)
+          : null;
+        const rung = reviewed ? {
+          ...r, ...reviewed, minBalance: r.minBalance, minEarnedProfit: r.minEarnedProfit,
+          droneDamageTypeByID: buildDroneDamageMap(reviewed.droneTypeIDs || [], []),
+        } : r;
+        return applyBankrollReserve(rung, bot, role);
+      });
 
     if (!line.length) return resolvedLadder.filter((r) => !r.smartAiRung);
     if (currentExisting && !line.some((r) => Number(r.hullTypeID) === currentHull)) {
-      const curTier = Number(currentExisting.miningTier) || (currentHull === T.procurer ? 2 : 1);
+      const curTier = Number(currentExisting.miningTier || currentExisting.tier) || (currentHull === T.procurer ? 2 : 1);
       return [currentExisting, ...line.filter((r) => (Number(r.miningTier) || 1) > curTier)];
     }
     return line;
@@ -1117,6 +1123,7 @@ function substituteUnavailableModule(operation, unavailableTypeID) {
 module.exports = {
   DOCTRINES,
   COMBAT_ROLES,
+  COMBAT_TIERS,
   T,
   MODULE_SUBSTITUTIONS,
   ammunitionTypeIDs,

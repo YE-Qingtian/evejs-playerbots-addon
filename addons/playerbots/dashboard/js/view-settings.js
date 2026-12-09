@@ -9,7 +9,20 @@ import { renderShipFits } from "./ship-fits.js";
 
 export const autoRefresh = false;
 
+export const CORP_ECONOMY_FIELDS = [
+  ["corpMinOperatingReserveMillions", "Minimum operating reserve (M ISK)", null, 0, 10000, 1, "", "stock"],
+  ["corpCashRecoveryThresholdMillions", "Cash recovery threshold (M ISK)", null, 0, 100000, 1, "", "stock"],
+  ["corpInstantSellThresholdMillions", "Instant sell threshold (M ISK)", null, 0, 10000, 1, "", "stock"],
+  ["corpBpoCheapMaxMillions", "Cheap blueprint ceiling (M ISK)", null, 0, 1000, 1, "", "stock"],
+  ["corpBpoMidMaxMillions", "Mid-tier blueprint ceiling (M ISK)", null, 1, 10000, 1, "", "stock"],
+  ["corpBpoMidReserveMillions", "Mid-tier blueprint reserve (M ISK)", null, 0, 100000, 1, "", "stock"],
+  ["corpBpoExpensiveReserveMillions", "Expensive blueprint reserve (M ISK)", null, 0, 1000000, 1, "", "stock"],
+  ["tradeDealMaxJumps", "Nearby partner range (jumps)", null, 1, 40, 1, "", "stock"],
+  ["tradeDealMaxDeals", "Maximum deals per corporation", null, 1, 12, 1, "", "stock"],
+];
+
 const FIELDS = [
+  ...CORP_ECONOMY_FIELDS,
   // [name, label, unit conversion, min, max, step, hint, group]
   ["rosterTarget", "Roster target", null, 30, 25000, 1, "Pilots to create. Seeding stops here.", "population"],
   ["rosterCeiling", "Roster ceiling", null, 30, 25000, 1, "Most pilots this configuration allows.", "population"],
@@ -23,7 +36,9 @@ const FIELDS = [
   ["maxConcurrentWork", "Work slots", null, 1, 25000, 1, "Most pilots running jobs at once; the director works up to this while tick lag allows.", "work"],
   ["maxConcurrentRelocations", "Relocations at once", null, 1, 1000, 1, "", "work"],
   ["maxConcurrentColonySetups", "PI colony setups at once", null, 1, 500, 1, "", "work"],
+  ["mineralReserveMultiplier", "Corp mineral reserve multiplier", null, 1, 20, 1, "Multiplier applied uniformly to every corporation's mineral reserve target (planned job mineral demand × multiplier).", "work"],
   ["homeRangeJumps", "Stay within (jumps of HQ)", null, 0, 30, 1, "Between jobs, bots further than this from their corporation's headquarters fly home first. 0 lets them roam.", "home"],
+  ["securityRangeJumps", "Headquarters security range (jumps)", null, 0, 30, 1, "Maximum patrol distance from headquarters.", "home"],
   ["allianceMode", "Alliance mode (0 off, 1 karma, 2 population)", null, 0, 2, 1, "How bot corporations form alliances besides the ones you set up on the Alliances page: 0 none, 1 corporations with a shared enemy ally, 2 each empire's corporations band together at once.", "home"],
   ["coalitionMaxCorps", "Corporations per news coalition", null, 2, 40, 1, "A coalition in the news becomes a real alliance with up to this many bot corporations; they leave their old alliances one at a time to join it.", "home"],
   ["riskTolerance", "Risk tolerance (0 high-sec, 1 low-sec, 2 null-sec)", null, 0, 2, 1, "How far into dangerous space bots work around their headquarters: 0 keeps miners in high-sec, 1 lets them into low-sec, 2 into null-sec.", "home"],
@@ -93,7 +108,7 @@ const FIELDS = [
 
 // The page's sections, in order.
 // Every on/off setting the page saves and resets.
-const BOOLEAN_KEYS = ["autoworkEnabled", "rosterSeedEnabled", "directorWhileSeeding", "botFleetsEnabled", "gmAssistEnabled", "smartAiEnabled",
+const BOOLEAN_KEYS = ["tradeDealPreferPartnerOverBpo", "autoworkEnabled", "rosterSeedEnabled", "directorWhileSeeding", "botFleetsEnabled", "gmAssistEnabled", "smartAiEnabled",
   "skillInjectorsEnabled", "capitalShipsEnabled", "directorProcessEnabled", "convoysEnabled", "salvageEnabled", "overheatEnabled", "bubblesEnabled"];
 
 const SECTIONS = [
@@ -208,7 +223,7 @@ function pageHtml(effectiveAutowork, roster) {
     ${sectionPanel("shield", "Convoy escorts", "Escorts grow with the value of the cargo.", group("escort"))}
     </div>
     <div class="sec-corps">
-    ${sectionPanel("briefcase", "Ship stock and hiring", "Combat ships kept at headquarters, what hiring bot pilots costs, and how quickly pilots switch to new ship makers.", group("stock"))}
+    ${sectionPanel("briefcase", "Ship stock and hiring", "Combat ships kept at headquarters, what hiring bot pilots costs, and how quickly pilots switch to new ship makers.", (group("stock") + checkHtml("tradeDealPreferPartnerOverBpo", "Prefer partner supply over blueprint purchases")))}
     <div class="panel"><div class="panel-head"><div><h2>${icon("home")}Headquarters</h2><p>Bots live and work around their corporation's headquarters: the HQ set with <code>/bots corp hq set</code>, or the Upwell structure the corporation built as its HQ. Miners work from it (or the nearest belt station), ratters look for sites around it, and pilots fly home between jobs. Traders still follow the markets; corporations without an HQ roam as before.</p></div></div><div class="panel-body"><div class="form-grid">${group("home")}</div></div></div>
     <div class="panel"><div class="panel-head"><div><h2>${icon("fleet")}Bot fleets</h2><p>Bot corporations fly together like players: a miner or ratter leads, and corpmates working the same station or system join its fleet. You can watch these fleets on the Fleets page but not change them.</p></div></div><div class="panel-body"><div class="form-grid">${checkHtml("botFleetsEnabled", "Bot fleets", "Bots form their own mining and combat fleets.")}${group("fleets")}</div></div></div>
     ${Object.hasOwn(saved, "gmAssistEnabled") ? `<div class="panel"><div class="panel-head"><div><h2>${icon("alert")}GM assistance</h2><p>Features that need GM powers. Off: bots earn, buy and train everything like players.</p></div></div><div class="panel-body"><div class="form-grid">${checkHtml("gmAssistEnabled", "GM assistance", "When on, pilots no player can see get the skills and ship their job needs for free (charged at Jita value), lost parts of those fits are restocked into the hangar, and bot industry jobs run 10× faster.")}</div></div></div>` : ""}

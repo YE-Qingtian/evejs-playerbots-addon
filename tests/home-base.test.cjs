@@ -41,7 +41,8 @@ function load(overrides = {}) {
     },
     "./playerBotCorpCommands": {
       getSavedHeadquartersID: () => overrides.savedID || 0,
-      getHeadquarters: () => (overrides.savedID ? { stationID: overrides.savedID, kind: "station" } : { error: "none" }),
+      getHeadquarters: () => (overrides.savedID || overrides.corporateHQ
+        ? { stationID: overrides.savedID || overrides.corporateHQ, kind: "station" } : { error: "none" }),
     },
     "./playerBotSpaceRuntime": {
       findStargateRoute: (from, to) => {
@@ -116,4 +117,12 @@ test("a null-sec HQ without belts or a belt station nearby mines nearby belts an
     { stationID: 60_000_002, miningSystemID: NEAR_SYSTEM, jumps: 0 }, "a station beside belts in range comes first");
   assert.deepEqual(plain(load().runtime.homeMiningPlan({ characterID: 1 })),
     { stationID: HQ, miningSystemID: HQ_SYSTEM, jumps: 0 });
+});
+
+test("ordinary corporation HQ stations anchor mining and security", () => {
+  const { runtime } = load({ noStructure: true, corporateHQ: 60_009_999 });
+  assert.equal(runtime.getHomeBase(CORP).source, "corporation");
+  assert.equal(runtime.homeMiningStation({ characterID: 1, specialty: "mining" }), 60_009_999);
+  assert.equal(runtime.securityHome({ characterID: 1, specialty: "security" }).systemID, NEAR_SYSTEM);
+  assert.equal(runtime.securityRangeJumps(), 2);
 });

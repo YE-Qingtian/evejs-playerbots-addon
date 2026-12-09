@@ -131,7 +131,7 @@ async function draw(fresh = false) {
   const picker = `<select class="field" id="industry-corp" aria-label="Corporation">${list.map((entry) =>
     `<option value="${entry.corporationID}"${entry.corporationID === selected ? " selected" : ""}>${esc(entry.corporationName || entry.corporationID)} (${num(entry.botCount)})</option>`).join("")}</select>`;
   const head = pageHead("briefcase", "Industry", "What a corporation is building, what it still needs, and its build queue.",
-    `<span class="head-actions">${picker}${devToggle(prefs().developer)}</span>`);
+    `<span class="head-actions"><a class="btn" href="#industry/overview">All manufacturing jobs</a>${picker}${devToggle(prefs().developer)}</span>`);
   if (!corp) {
     $("view").innerHTML = `${head}${emptyState("briefcase", "No corporations yet", "Corporations appear once bots join them.")}`;
     return;
@@ -139,8 +139,9 @@ async function draw(fresh = false) {
   const [detail] = await Promise.all([getJSON(`/api/corporation?corporationID=${selected}`), loadCatalog()]);
   const industry = detail.industry || { enabled: false, queue: [], jobs: [], counts: {}, targets: [], raw: [], buy: [], history: [], sold: [] };
   const jobRows = (industry.jobs || []).filter((job) => job.status !== "done" || prefs().developer).slice(0, 80).map((job) =>
-    `<tr><td>${esc(job.name)}</td><td>${esc(job.activity)}</td><td>${num(job.runs)}</td><td>${num(job.units)}</td><td>${esc(STATUS[job.status] || job.status)}</td><td>${esc(job.targetName)}${job.reason ? ` <span class="muted small">(${esc(job.reason)})</span>` : ""}</td></tr>`);
+    `<tr><td>${esc(job.name)}</td><td>${esc(job.activity)}</td><td>${num(job.runs)}</td><td>${num(job.units)}</td><td>${esc(STATUS[job.status] || job.status)}</td><td>${job.markup == null ? "—" : `${Math.round(job.markup * 100)}%`}</td><td>${esc(job.targetName)}${job.reason ? ` <span class="muted small">(${esc(job.reason)})</span>` : ""}</td></tr>`);
   const needs = (rows) => rows.length ? table(["Item", "Quantity"], rows.map((row) => `<tr><td>${esc(row.name)}</td><td>${num(row.quantity)}</td></tr>`)) : `<p class="muted">Nothing.</p>`;
+  const warehouse = industry.warehouse;
   $("view").innerHTML = `${head}
     ${verdictFor(industry, corp)}
     <div class="stats">
@@ -154,11 +155,19 @@ async function draw(fresh = false) {
       ${panel("users", "Needed", "Ships and modules on its pilots' ladders, still to build.", (industry.needs || []).length ? table(["Item", "Units"], industry.needs.map((row) => `<tr><td>${esc(row.name)}</td><td>${num(row.units)}</td></tr>`)) : `<p class="muted">Nothing needed.</p>`)}
       ${panel("target", "Profitable products", "The brain picks from these when nothing is needed.", (industry.shortlist || []).length ? table(["Item", "Margin", "Unit cost"], industry.shortlist.map((row) => `<tr><td>${esc(row.name)}</td><td>${Math.round((row.margin || 0) * 100)}%</td><td>${num(row.unitCost)}</td></tr>`)) : `<p class="muted">Not priced yet.</p>`)}
     </div>` : ""}
+    ${(industry.decisions || []).length ? panel("cargo", "Stock decisions", "",
+      table(["Item", "Allowed markup", "Manufacturing estimate", "Buy", "Build"], industry.decisions.map((row) =>
+        `<tr><td>${esc(row.name)}</td><td>${Math.round(row.markup * 100)}%</td><td>${row.unitCost == null ? "—" : num(Math.round(row.unitCost))}</td><td>${num(row.buy)}</td><td>${num(row.build)}</td></tr>`))) : ""}
+    ${warehouse ? panel("cargo", "Corporation warehouse",
+      warehouse.playerManaged ? "Player-managed" : `${num(warehouse.committedISK)} ISK committed to unpaid work`,
+      warehouse.stock.length ? table(["Item", "On hand", "Target", "Incoming", "Shortage"], warehouse.stock.map(row =>
+        `<tr><td>${esc(row.name)}</td><td>${num(row.held)}</td><td>${num(row.target)}</td><td>${num(row.incoming)}</td><td>${num(row.shortage)}</td></tr>`))
+        : `<p class="muted">${warehouse.playerManaged ? "Inventory is managed by corporation members." : "No stock or pending deliveries."}</p>`) : ""}
     ${panel("target", "Targets", "What the current plan builds and why: queue, doctrine (members' ships) or profit.",
       (industry.targets || []).length ? table(["Item", "Units", "Why", "Jobs"], industry.targets.map((target) =>
         `<tr><td>${esc(target.name)}</td><td>${num(target.units)}</td><td>${esc(target.reason)}</td><td>${num(target.jobs || 0)}</td></tr>`)) : `<p class="muted">No targets.</p>`)}
     ${panel("briefcase", "Jobs", "Deepest first: reactions and components, invention, then the product.",
-      jobRows.length ? table(["Product", "Activity", "Runs", "Units", "State", "For"], jobRows) : `<p class="muted">No open jobs.</p>`)}
+      jobRows.length ? table(["Product", "Activity", "Runs", "Units", "State", "Allowed markup", "For"], jobRows) : `<p class="muted">No open jobs.</p>`)}
     <div class="grid-2 top">
       ${panel("ore", "Raw materials needed", "Miners and PI pilots deliver these to headquarters; builders buy any shortfall.", needs(industry.raw || []))}
       ${panel("cargo", "Bought instead", "What the corporation cannot build here; builders buy it with corp funds.", needs(industry.buy || []))}
@@ -239,6 +248,17 @@ function wire() {
 export async function render(ctx) {
   ctxRef = ctx;
   ctx.setCrumbs([{ label: "Industry", href: "#industry" }]);
+  if (ctx.param === "overview") {
+    const { jobs } = await getJSON("/api/manufacturing");
+    const rows = jobs.map(job => `<tr>${[job.jobID, job.blueprint, job.runs, job.event, job.facility, job.system,
+      job.corporation, job.pilot, new Date(job.start).toLocaleString(), new Date(job.end).toLocaleString()]
+      .map(value => `<td>${esc(String(value))}</td>`).join("")}</tr>`);
+    $("view").innerHTML = pageHead("briefcase", "Manufacturing overview", `${jobs.length} installed jobs`,
+      '<a class="btn" href="#industry">Corporation queues</a>') +
+      (rows.length ? table(["Job", "Blueprint", "Runs", "Event", "Facility", "System", "Corporation", "Installer", "Started", "Ends"], rows)
+        : emptyState("briefcase", "No installed manufacturing jobs", ""));
+    return;
+  }
   if (ctx.param && Number(ctx.param)) selected = Number(ctx.param);
   await draw(ctx.fresh);
 }
