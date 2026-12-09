@@ -1004,7 +1004,8 @@ function hasMiningEscortMembers(operation) {
   return require("./playerBotOperationRecords").listReadOnlyActiveOperations(require("./playerBotOperationRuntime")).some((entry) =>
     entry && entry.kind === "mine" && ["active", "holding"].includes(entry.status) &&
     String(entry.miningEscortGroupKey || "") === groupKey &&
-    ["to-belt", "mining"].includes(entry.stage),
+    (["to-belt", "mining"].includes(entry.stage) ||
+      (entry.stage === "undock" && entry.miningEscortStaging)),
   );
 }
 
@@ -2605,9 +2606,14 @@ async function advanceCombatInner(operation, bot, kit) {
       const sustained = ownStep ? { delayMs: 4_000 } : fitDoctrines()?.engageCombatStep(bot, { session, scene, entity, target, space, mode: operation.mode });
       if (sustained && (assigned || !drones.length)) return { delayMs: sustained.delayMs };
       // [ENGAGEMENT-SEAM:A] Keep the revalidated target for maneuver/cadence.
-      if (pve) {
+      // One confirmed drone is sufficient for mining cover. Keep the target
+      // while following as long as that assignment is within fitted range.
+      const distance = operation.miningEscortGroupKey ? state.distanceTo(target.itemID) : null;
+      const escortAssigned = Number.isFinite(distance) && distance <= Number(fit.droneControlRange) &&
+        drones.some((drone) => Number(drone.targetID) === Number(target.itemID));
+      if (pve || escortAssigned) {
         continuingTarget = target;
-      } else if (assigned) {
+      } else if (assigned && !operation.miningEscortGroupKey) {
         if (!committedRuntime) return { delayMs: 15_000 };
         continuingTarget = target;
       } else {
@@ -2767,7 +2773,7 @@ async function advanceCombatInner(operation, bot, kit) {
         stance: committed ? "committed" : "cautious", lock: false,
         checkEntry: committed && !continuingTarget && !require("./playerBotDefenseAssessment").enabled(scene.systemID),
         rangePolicy: committed || isDefensive ? "control" : "legacy",
-        cadence: { closingMs: 15_000, engagedMs: isDefensive ? 1_000 : 15_000 },
+        cadence: { closingMs: 15_000, engagedMs: isDefensive && !(operation.miningEscortGroupKey && continuingTarget) ? 1_000 : 15_000 },
         beforeEngage() {
           operation.targetID = targetID;
           operation.targetLabel = String(activeTarget.itemName || targetID);

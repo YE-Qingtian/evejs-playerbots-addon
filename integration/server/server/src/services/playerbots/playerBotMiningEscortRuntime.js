@@ -23,8 +23,10 @@ function escortDemand(operation, systemID) {
 function hasEnoughEscorts(operation, systemID, groupKey, active) {
   let total = 0;
   let count = 0;
+  const requiredTier = getRequiredSecurityFitTier(systemID);
   for (const entry of active) {
-    if (entry.miningEscortGroupKey !== groupKey || !isActiveEscort(entry)) continue;
+    if (entry.miningEscortGroupKey !== groupKey || !isActiveEscort(entry, requiredTier) ||
+        entry.escortShipLost || entry.miningEscortDestroyed) continue;
     const ship = readCharacter(entry.characterID).shipTypeID;
     if (Number(ship) === 670) continue;
     total += hullStrength(ship);
@@ -189,7 +191,8 @@ function findPendingMiningEscortRequest(bot, options = {}) {
     ? operationRuntime.listActiveOperationRecords() : operationRuntime.listActiveOperations();
   const recentMiningOperations = activeOperations.filter((miningOperation) => {
     if (miningOperation.kind !== "mine" || !["active", "holding"].includes(miningOperation.status) ||
-        !["to-belt", "mining"].includes(miningOperation.stage) ||
+        (!["to-belt", "mining"].includes(miningOperation.stage) &&
+          !(options.includeStaging && miningOperation.stage === "undock" && miningOperation.miningEscortStaging)) ||
         Number(miningOperation.characterID) === Number(bot.characterID)) return false;
     if (options.includeStaging) return Boolean(miningOperation.beltID);
     if (miningOperation.stage !== "mining" || Number(miningOperation.lastVisiblePirateNpcCount) <= 0) return false;
@@ -310,8 +313,7 @@ function ensureMiningEscort(miner, miningOperation) {
   miningOperation.escortRequiredTier = requiredTier;
 
   const current = getEscortState(miningOperation);
-  if (current.destroyed) return { ...current, changed };
-  if (current.assigned) return { ...current, changed };
+  if (!miningOperation.miningEscortStaging && (current.destroyed || current.assigned)) return { ...current, changed };
 
   const now = Date.now();
   if (Number(miningOperation.escortRetryAfterAtMs) > now) {
@@ -326,7 +328,8 @@ function ensureMiningEscort(miner, miningOperation) {
     .sort((left, right) => Number(right.miningEscortFitTier) - Number(left.miningEscortFitTier) ||
       Number(left.characterID) - Number(right.characterID))[0];
   const bots = require("./playerBotRuntime").listBots();
-  if (existing) {
+  if (existing && (!miningOperation.miningEscortStaging ||
+      hasEnoughEscorts(miningOperation, systemID, groupKey, activeOperations))) {
     const escortBot = bots.find((entry) => Number(entry.characterID) === Number(existing.characterID));
     if (escortBot && !escortShipWasDestroyed(escortBot, existing)) {
       const assignmentChanged = Number(miningOperation.escortCharacterID) !== Number(existing.characterID) ||
@@ -352,8 +355,12 @@ function ensureMiningEscort(miner, miningOperation) {
         require("./playerBotInterruptRuntime").hasPending(bot.characterID) ||
         require("./playerBotInterruptRuntime").isBusy(bot.characterID)) continue;
     const character = readCharacter(bot.characterID);
+    const minerCharacter = readCharacter(miner.characterID);
+    if (Number(bot.corporationID) !== minerCorporationID &&
+        !(Number(character.allianceID) && Number(character.allianceID) === Number(minerCharacter.allianceID))) continue;
+    if (require("./playerBotFleetCommandRuntime").isEnrolledInPersonFleet(bot.characterID)) continue;
     const localSettings = require("./playerBotLocalDefenseConfig").get();
-    if (localSettings.enabled && localDefenseCovers(localSettings, systemID) &&
+    if (!miningOperation.miningEscortStaging && localSettings.enabled && localDefenseCovers(localSettings, systemID) &&
         ((localSettings.responderIDs.length > 0 && !localSettings.responderIDs.includes(Number(bot.characterID))) ||
          !require("./playerBotLocalDefenseAdapter").related(bot.characterID, miner.characterID) ||
          Number(character.solarSystemID) !== systemID)) continue;
@@ -381,6 +388,9 @@ function ensureMiningEscort(miner, miningOperation) {
       continue;
     }
     miningOperation.escortCharacterID = Number(candidate.bot.characterID);
+    if (miningOperation.miningEscortStaging) {
+      miningOperation.escortCharacterIDs = [...new Set([...(miningOperation.escortCharacterIDs || []), Number(candidate.bot.characterID)])];
+    }
     miningOperation.escortCharacterName = candidate.bot.characterName;
     miningOperation.escortFitTier = candidate.fitTier;
     miningOperation.escortRetryAfterAtMs = 0;
@@ -396,8 +406,21 @@ function ensureMiningEscort(miner, miningOperation) {
     shouldLog, reason: lastFailure };
 }
 
+function departureCovered(operation) {
+  const { miningEscortSystemID, miningEscortGroupKey, escortRequiredTier } = operation;
+  const guards = require("./playerBotOperationRuntime").listActiveOperationRecords().filter(entry =>
+    entry.miningEscortGroupKey === miningEscortGroupKey && entry.stage === "engage" &&
+    isActiveEscort(entry, escortRequiredTier));
+  let strength = 0;
+  for (const guard of guards) {
+    const state = getSingleEscortState(operation, guard.characterID);
+    if (state.onGrid && !state.destroyed) strength += hullStrength(readCharacter(guard.characterID).shipTypeID);
+  }
+  return strength >= escortDemand(operation, miningEscortSystemID);
+}
+
 module.exports = {
-  hullStrength, escortDemand, hasEnoughEscorts,
+  departureCovered, hullStrength, escortDemand, hasEnoughEscorts,
   ensureMiningEscort,
   standbyForMining,
   findPendingMiningEscortRequest,

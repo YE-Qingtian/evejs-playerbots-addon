@@ -1453,7 +1453,7 @@ function combatCoolingDown(operation, now = Date.now()) {
 }
 
 function chooseMiningEscortAssignment(bot) {
-  if (!bot || bot.specialty !== "security") return null;
+  if (!bot || !["security", "sovereignty"].includes(bot.specialty)) return null;
   const escortRuntime = require("./playerBotMiningEscortRuntime");
   const fittedRequest = escortRuntime.findPendingMiningEscortRequest(bot, { requireFit: true, includeStaging: true });
   if (fittedRequest) return { kind: "combat", mode: "security", miningEscortForCharacterID: fittedRequest.characterID };

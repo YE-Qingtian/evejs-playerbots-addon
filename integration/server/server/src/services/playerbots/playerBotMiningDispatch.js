@@ -111,7 +111,7 @@ function planTrip(bot, plan, options) {
     }
     const order = operation.miningDispatch;
     if (!order || !(order.eta > now) || operation.incomingThreat || operation.shipLost) continue;
-    const key = order.siteID + ":" + order.oreTypeID;
+    const key = order.siteID + ":" + (order.oreGroupID || order.oreTypeID);
     reserved.set(key, (reserved.get(key) || 0) + order.units);
     if (operation.corporationID === plan.corporationID) {
       for (const [typeID, units] of Object.entries(order.outputs)) add(inbound, typeID, units);
@@ -165,21 +165,37 @@ function planTrip(bot, plan, options) {
   function consider(route, site, rocks) {
     const rate = options.rates[site.kind];
     if (!(rate > 0)) return;
+    const groups = new Map();
     for (const [oreTypeID, quantity] of rocks) {
       const profile = profiles.getReprocessingProfile(oreTypeID);
-      if (!profile || !profile.materials?.some(m => demand[m.materialTypeID]?.need > 0)) continue;
-      const type = registry.resolveItemByTypeID(oreTypeID);
-      const available = quantity - (reserved.get(site.siteID + ":" + oreTypeID) || 0);
-      if (!(type?.volume > 0) || available <= 0) continue;
-      const reprocessing = require("../reprocessing/reprocessingRuntime");
-      const efficiency = options.refiningContext
-        ? reprocessing.getReprocessingYieldForType?.(options.refiningContext, oreTypeID) : null;
-      const fraction = Number.isFinite(efficiency) ? efficiency : 0.5;
-      if (fraction <= 0) continue;
-      const trip = rankTrip({ ...site, ...route, oreTypeID, available, volume: type.volume,
-        portion: Math.max(1, profile.portionSize), travelSeconds: route.hops * 50,
-        tripCost: route.risk * options.hullValue * 0.005,
-        outputs: profile.materials.map(m => ({ typeID: m.materialTypeID, quantity: m.quantity * fraction })),
+      const volume = Number(registry.resolveItemByTypeID(oreTypeID)?.volume);
+      if (!profile || !(quantity > 0) || !(volume > 0) ||
+          !profile.materials?.some(m => demand[m.materialTypeID]?.need > 0)) continue;
+      const key = profile.groupID || oreTypeID;
+      const group = groups.get(key) || [];
+      group.push({ oreTypeID, quantity, volume, profile });
+      groups.set(key, group);
+    }
+    const reprocessing = require("../reprocessing/reprocessingRuntime");
+    for (const [oreGroupID, group] of groups) {
+      const { oreTypeID, volume, profile } = group[0];
+      // Forecast the least productive grade in the family. Actual output can
+      // exceed this when the miner reaches better rocks before filling up.
+      const yields = group.map(row => {
+        const efficiency = options.refiningContext
+          ? reprocessing.getReprocessingYieldForType(options.refiningContext, row.oreTypeID) : 0.5;
+        return Object.fromEntries(row.profile.materials.map(m =>
+          [m.materialTypeID, m.quantity * efficiency / Math.max(1, row.profile.portionSize)]));
+      });
+      const portion = Math.max(1, profile.portionSize);
+      const available = group.reduce((sum, row) => sum + row.quantity, 0) -
+        (reserved.get(site.siteID + ":" + oreGroupID) || 0);
+      const trip = rankTrip({ ...site, ...route, oreTypeID, oreGroupID,
+        oreTypeIDs: group.map(row => row.oreTypeID), available, volume, portion,
+        travelSeconds: route.hops * 50, tripCost: route.risk * options.hullValue * 0.005,
+        outputs: profile.materials.map(m => ({ typeID: m.materialTypeID,
+          quantity: portion * Math.min(...yields.map(yieldByType => yieldByType[m.materialTypeID] || 0)),
+        })),
       }, demand, priceFor, { ...options, rate }, now);
       if (trip && (!best || trip.score > best.score)) best = trip;
     }
@@ -228,7 +244,8 @@ function planTrip(bot, plan, options) {
       moon.ores.map(ore => [ore.typeID, ore.weight]));
   }
   if (!best) return null;
-  const ore = registry.resolveItemByTypeID(best.oreTypeID)?.name || best.oreTypeID;
+  const profile = profiles.getReprocessingProfile(best.oreTypeID);
+  const ore = profile?.groupName || registry.resolveItemByTypeID(best.oreTypeID)?.name || best.oreTypeID;
   const minerals = Object.entries(best.supplies).map(([id, units]) =>
     `${units} ${registry.resolveItemByTypeID(Number(id))?.name || id}`).join(", ");
   const unlocks = jobs.filter(job => (job.materials || []).some(m =>

@@ -1969,6 +1969,32 @@ async function advanceMining(operation, bot) {
       await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
       return { delayMs };
     }
+    if (dispatch && !dispatch.moonFieldID) {
+      const escorts = require("./playerBotMiningEscortRuntime");
+      const systemID = dispatch.systemID;
+      const tier = escorts.getRequiredSecurityFitTier(systemID);
+      if (tier >= 3 || operation.miningEscortStaging) {
+        const firstCheck = !operation.miningEscortStaging;
+        operation.miningEscortStaging ||= Date.now();
+        operation.miningEscortSystemID = systemID;
+        operation.beltID = Number(belt.itemID);
+        operation.miningAnomaly = Boolean(anomaly);
+        operation.miningAnomalyInstanceID = anomaly?.instanceID || null;
+        if (firstCheck) await saveOperationDurable(operation);
+        const guard = escorts.ensureMiningEscort(bot, operation);
+        if (!escorts.departureCovered(operation)) {
+          if (Date.now() - operation.miningEscortStaging > 4 * 60_000) {
+            operation.dangerousBelts = { ...operation.dangerousBelts, [belt.itemID]: Date.now() };
+            operation.noOpportunity = true;
+            return finishDurable(operation, `Mining departure cancelled: no validated escort of sufficient strength reached the belt (tier ${tier}).`);
+          }
+          if (firstCheck || guard.shouldLog) record(operation, `Waiting for validated tier ${tier} escorts to cover the assigned belt before departure.`);
+          if (firstCheck || guard.changed) await saveOperationDurable(operation);
+          return { delayMs: 5_000 };
+        }
+        delete operation.miningEscortStaging;
+      }
+    }
     const simulated = !foreman && !operation.requiredOreTypeID && startSimulatedMiningTrip(operation, bot, belt, moonField);
     if (simulated) return simulated;
     const result = space.undock(bot, { allowOverCapacityDeparture: true });
@@ -1981,9 +2007,11 @@ async function advanceMining(operation, bot) {
     operation.miningAnomalyWaitStartedAt = null;
     operation.miningAnomalyEntryApproved = false;
     operation.miningEscortSystemID = anomaly?.systemID || homeSystemID;
-    operation.miningEscortGroupKey = null;
-    operation.escortCharacterID = null;
-    operation.escortCharacterIDs = [];
+    if (!dispatch) {
+      operation.miningEscortGroupKey = null;
+      operation.escortCharacterID = null;
+      operation.escortCharacterIDs = [];
+    }
     operation.tripStartedAt = Date.now();
     operation.tripSystemID = dispatch?.systemID || anomaly?.systemID ||
       (moonField ? stationSystemID(operation.homeStationID) : miningSystemOf(operation));
@@ -2357,7 +2385,7 @@ async function advanceMining(operation, bot) {
     if (!isCurrent()) return { delayMs: 1000, interrupted: true };
     const miningRead = space.mineNearestAsteroid(bot, miningModules, MINING_APPROACH_METERS,
       operation.homeStationID, { isCurrent, requiredOreTypeID: operation.requiredOreTypeID,
-        yieldKind: operation.miningDispatch?.kind });
+        requiredOreGroupID: operation.miningDispatch?.oreGroupID, yieldKind: operation.miningDispatch?.kind });
     const result = owner ? await interruptions.readUntilInterrupted(owner, miningRead) : await miningRead;
     // Do not write any stale mining snapshot, even if a dependency ignores cancellation.
     if (result.interrupted || !isCurrent()) return { delayMs: 1000, interrupted: true };
@@ -9042,7 +9070,8 @@ function startCombat(botQuery, mode = "security", options = {}) {
     const miningOperation = getOperation(miningEscortForCharacterID);
     if (!miningOperation || miningOperation.kind !== "mine" ||
         !ACTIVE_STATUSES.has(miningOperation.status) ||
-        !["to-belt", "mining"].includes(miningOperation.stage)) {
+        (!["to-belt", "mining"].includes(miningOperation.stage) &&
+          !(miningOperation.stage === "undock" && miningOperation.miningEscortStaging))) {
       return { success: false, message: "The mining operation is no longer active on an asteroid belt." };
     }
     const systemID = normalizePositiveInteger(miningOperation.miningEscortSystemID) || stationSystemID(miningOperation.homeStationID);
