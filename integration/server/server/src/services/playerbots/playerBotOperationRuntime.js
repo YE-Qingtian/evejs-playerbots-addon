@@ -9031,9 +9031,11 @@ function startCombat(botQuery, mode = "security", options = {}) {
   }
   const shipRole = ["war", "nullsec-conflict", "gate-camp"].includes(normalizedMode) ? "security" : normalizedMode;
   const pve = normalizedMode === "security" && !options.miningEscortForCharacterID && !options.defensiveTargetID;
+  const patrolProfile = pve && options.autonomous === true && !hasRoleShipFit(bot, shipRole, { pve })
+    ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot) : null;
   // Job first: board a hangar hull of the size this job wants (a frigate to
   // camp a gate, a cruiser to roam) before checking the fit.
-  if (!normalizePositiveInteger(options.miningEscortForCharacterID) && !normalizePositiveInteger(options.defensiveTargetID)) {
+  if (!patrolProfile && !normalizePositiveInteger(options.miningEscortForCharacterID) && !normalizePositiveInteger(options.defensiveTargetID)) {
     try {
       const swapped = require("./playerBotJobHullRuntime").prepare(bot, normalizedMode, {
         board: (hullItem) => boardShip(bot, hullItem),
@@ -9046,7 +9048,8 @@ function startCombat(botQuery, mode = "security", options = {}) {
   }
   const escortRuntime = require("./playerBotMiningEscortRuntime");
   const escortProfile = options.miningEscortForCharacterID && escortRuntime.getEscortFitProfile(bot, module.exports);
-  const hasCombatFit = options.miningEscortForCharacterID ? Boolean(escortProfile) : hasRoleShipFit(bot, shipRole, { pve });
+  const hasCombatFit = options.miningEscortForCharacterID ? Boolean(escortProfile) :
+    Boolean(patrolProfile) || hasRoleShipFit(bot, shipRole, { pve });
   // The war director deliberately mobilizes any cross-trained pilot whose
   // security fit can participate. Keep specialty-specific patrols restricted
   // to their own role, but do not reject those valid war assignments.
@@ -9059,7 +9062,7 @@ function startCombat(botQuery, mode = "security", options = {}) {
   }
   const combat = require("./playerBotCombatRuntime");
   const hubStationID = hubStationFor(bot);
-  const fitProfile = escortProfile || getRoleShipFitProfile(bot, shipRole, { pve });
+  const fitProfile = escortProfile || patrolProfile || getRoleShipFitProfile(bot, shipRole, { pve });
   let miningEscortTarget = null;
   let escortMiningOperation = null;
   const miningEscortForCharacterID = normalizePositiveInteger(options.miningEscortForCharacterID);
@@ -9082,8 +9085,8 @@ function startCombat(botQuery, mode = "security", options = {}) {
         !(worldData.getAsteroidBeltsForSystem(systemID) || []).some((entry) => Number(entry.itemID) === beltID))) {
       return { success: false, message: "The mining operation has no valid asteroid belt for its security escort." };
     }
-    if (Number(fitProfile && fitProfile.maxSiteDifficulty) < requiredTier) {
-      return { success: false, message: `The fitted security ship is tier ${Number(fitProfile && fitProfile.maxSiteDifficulty) || 0}; belt security ${Number((worldData.getSolarSystemByID(systemID) || {}).security).toFixed(3)} requires tier ${requiredTier}.` };
+    if (escortRuntime.escortContribution(miningOperation, systemID, fitProfile, requiredTier) <= 0) {
+      return { success: false, message: `The live fit cannot safely contribute to tier ${requiredTier} mining cover.` };
     }
     const route = escortRuntime.responseRoute(bot, systemID);
     if (!route || route.success !== true) {
@@ -9226,6 +9229,8 @@ function startCombat(botQuery, mode = "security", options = {}) {
     miningEscortBeltID: miningEscortTarget && miningEscortTarget.beltID || null,
     miningEscortAnomalyInstanceID: escortMiningOperation?.miningAnomalyInstanceID || null,
     miningEscortWeaponFit: Boolean(miningEscortTarget && fitProfile?.pveWeaponFit),
+    miningEscortCapability: miningEscortTarget ? fitProfile.capability || null : null,
+    measuredWeaponPatrol: Boolean(patrolProfile),
     miningEscortRequiredTier: miningEscortTarget && miningEscortTarget.requiredTier || null,
     miningEscortFitTier: miningEscortTarget && miningEscortTarget.fitTier || null,
     targetID: null,
@@ -9248,7 +9253,8 @@ function startCombat(botQuery, mode = "security", options = {}) {
   record(operation, defensiveTargetID
     ? `Responding immediately to legally engageable attacker ${defensiveTargetID}; the live combat fit and opponent strength are rechecked before drones launch.`
     : miningEscortTarget
-    ? `Security escort for mining belt ${miningEscortTarget.beltID} in system ${miningEscortTarget.systemID}; fit tier ${miningEscortTarget.fitTier}, risk requires tier ${miningEscortTarget.requiredTier}.`
+    ? `Security escort for mining belt ${miningEscortTarget.beltID} in system ${miningEscortTarget.systemID}; fit tier ${miningEscortTarget.fitTier}, risk requires tier ${miningEscortTarget.requiredTier}.` +
+      (fitProfile.capability ? ` Dogma fit: ${fitProfile.capability.dps} DPS, ${fitProfile.capability.shieldEhp} shield EHP against the weakest resistance, ${fitProfile.capability.range} m effective range.` : "")
     : target.siteInstanceID
     ? `Preparing to clear combat anomaly ${target.siteLabel} (tier ${target.siteDifficulty}, ${target.siteFactionKey || "unknown NPC faction"}) in system ${operation.targetSystemID}.`
     : `${normalizedMode === "piracy" ? "Piracy" : normalizedMode === "war" ? "War" : normalizedMode === "nullsec-conflict" ? "Null-sec structure conflict" : "Security"} patrol preparing for system ${operation.targetSystemID}${operation.plannedRouteHops ? ` (${operation.plannedRouteHops} jumps)` : ""}.`);

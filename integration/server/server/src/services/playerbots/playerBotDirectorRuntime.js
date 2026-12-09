@@ -1641,11 +1641,13 @@ function chooseStructureMaintenanceAssignment(bot, plan, operations, options = {
 
 function chooseHeadquartersSecurityWork(bot, operations) {
   const home = require("./playerBotHomeBaseRuntime");
-  const returning = home.chooseReturnHome(bot);
-  if (returning) return returning;
   const last = operations.getOperation(bot.characterID);
   const equipped = operations.hasRoleShipFit(bot, "security", { pve: true }) ||
-    operations.hasRoleShipFit(bot, "security");
+    operations.hasRoleShipFit(bot, "security") ||
+    require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot);
+  if (equipped && !combatCoolingDown(last)) return { kind: "combat", mode: "security" };
+  const returning = home.chooseReturnHome(bot);
+  if (returning) return returning;
   if (!upgradeCoolingDown(last)) {
     const upgrade = operations.nextShipUpgrade(bot, "security");
     const balance = Number(getCharacterWallet(bot.characterID)?.balance) || 0;
@@ -1655,13 +1657,6 @@ function chooseHeadquartersSecurityWork(bot, operations) {
       if (fitting) return fitting;
     }
   }
-  const watch = equipped ? require("./playerBotMiningEscortRuntime").standbyForMining(bot, operations) : null;
-  if (watch) {
-    const character = readSharedCharacterRecord(bot.characterID) || {};
-    if (Number(character.stationID || character.structureID) === Number(watch.stationID)) return null;
-    return { kind: "relocate", stationID: watch.stationID, home: true };
-  }
-  if (equipped && !combatCoolingDown(last)) return { kind: "combat", mode: "security" };
   return home.chooseReturnHome(bot, true);
 }
 
@@ -1800,16 +1795,11 @@ function freeCombatShip(bot, role, rung, stationID, character, now = Date.now())
 // pilots do (its hangar, the corporation's stock, GM help or a purchase).
 function chooseIdleSovereigntySecurity(bot, operationRuntime, options = {}) {
   if (!bot || bot.specialty !== "sovereignty") return null;
-  if (operationRuntime.hasRoleShipFit(bot, "security")) {
-    try {
-      const request = require("./playerBotMiningEscortRuntime").findPendingMiningEscortRequest(bot);
-      const profile = operationRuntime.getRoleShipFitProfile(bot, "security");
-      if (request && (Number(profile && profile.maxSiteDifficulty) || 0) >= Number(request.requiredTier)) {
-        return { kind: "combat", mode: "security", miningEscortForCharacterID: request.characterID };
-      }
-    } catch (_) { /* a patrol instead */ }
-    return { kind: "combat", mode: "security" };
-  }
+  const escort = chooseMiningEscortAssignment(bot);
+  if (escort) return escort;
+  if (operationRuntime.hasRoleShipFit(bot, "security", { pve: true }) ||
+      operationRuntime.hasRoleShipFit(bot, "security") ||
+      require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot)) return { kind: "combat", mode: "security" };
   const rearm = chooseRearmAssignment(bot, "security", operationRuntime, options);
   if (rearm && rearm.kind === "combat") return { kind: "combat", mode: "security" };
   return rearm;

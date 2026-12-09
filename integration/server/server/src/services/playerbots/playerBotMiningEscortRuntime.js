@@ -21,18 +21,29 @@ function escortDemand(operation, systemID) {
 }
 
 function hasEnoughEscorts(operation, systemID, groupKey, active) {
-  let total = 0;
-  let count = 0;
   const requiredTier = getRequiredSecurityFitTier(systemID);
+  let coverage = 0;
   for (const entry of active) {
-    if (entry.miningEscortGroupKey !== groupKey || !isActiveEscort(entry, requiredTier) ||
+    if (entry.miningEscortGroupKey !== groupKey || !isActiveEscort(entry) ||
         entry.escortShipLost || entry.miningEscortDestroyed) continue;
     const ship = readCharacter(entry.characterID).shipTypeID;
     if (Number(ship) === 670) continue;
-    total += hullStrength(ship);
-    count += 1;
+    coverage += escortContribution(operation, systemID, entry.miningEscortCapability
+      ? { capability: entry.miningEscortCapability }
+      : { hullTypeID: ship, maxSiteDifficulty: entry.miningEscortFitTier }, requiredTier);
   }
-  return count >= 8 || total >= escortDemand(operation, systemID);
+  return coverage >= 1;
+}
+
+function escortContribution(operation, systemID, profile, tier = getRequiredSecurityFitTier(systemID)) {
+  if (!profile) return 0;
+  const demand = escortDemand(operation, systemID);
+  if (profile.capability) {
+    const baseline = tier >= 5 ? 3 : tier >= 4 ? 2 : 1;
+    return require("./playerBotCombatFitRuntime").beltCombatContribution(profile.capability, tier) *
+      baseline / demand;
+  }
+  return Number(profile.maxSiteDifficulty) >= tier ? hullStrength(profile.hullTypeID) / demand : 0;
 }
 
 function responseRoute(bot, systemID) {
@@ -123,7 +134,8 @@ function getSingleEscortState(miningOperation, characterID) {
     };
   }
   const groupKey = String(miningOperation.miningEscortGroupKey || "");
-  const assigned = isActiveEscort(escortOperation, Number(miningOperation.escortRequiredTier) || 1) &&
+  const assigned = isActiveEscort(escortOperation, escortOperation?.miningEscortCapability
+    ? 1 : Number(miningOperation.escortRequiredTier) || 1) &&
     String(escortOperation.miningEscortGroupKey) === groupKey;
   if (!assigned) {
     return { assigned: false, destroyed: false, onGrid: false, engaging: false, ready: false,
@@ -201,9 +213,11 @@ function findPendingMiningEscortRequest(bot, options = {}) {
   });
   if (!recentMiningOperations.length) return null;
 
+  let profile = null;
   let fitTier = 0;
   if (requireFit) {
-    fitTier = Number(getEscortFitProfile(bot, operationRuntime)?.maxSiteDifficulty) || 0;
+    profile = getEscortFitProfile(bot, operationRuntime);
+    fitTier = Number(profile?.maxSiteDifficulty) || 0;
     if (!fitTier) return null;
   }
 
@@ -219,7 +233,7 @@ function findPendingMiningEscortRequest(bot, options = {}) {
       now - scannedAt >= 0 && now - scannedAt <= MINING_RAT_REQUEST_MAX_AGE_MS;
     if (!threatened && options.includeStaging && !homeSecurityAllowsStaging(bot, systemID,
       Number(miningOperation.corporationID) === Number(bot.corporationID))) continue;
-    if (requireFit && fitTier < requiredTier) continue;
+    if (requireFit && escortContribution(miningOperation, systemID, profile, requiredTier) <= 0) continue;
     const alreadyCovered = hasEnoughEscorts(miningOperation, systemID, groupKey, activeOperations);
     if (alreadyCovered) continue;
     const route = responseRoute(bot, systemID);
@@ -256,7 +270,8 @@ function findPendingMiningEscortRequest(bot, options = {}) {
 function getEscortFitProfile(bot, operations) {
   if (operations.hasRoleShipFit(bot, "security")) return operations.getRoleShipFitProfile(bot, "security");
   const profile = operations.getRoleShipFitProfile(bot, "security", { pve: true });
-  return profile?.pveWeaponFit && operations.hasRoleShipFit(bot, "security", { pve: true }) ? profile : null;
+  if (profile?.pveWeaponFit && operations.hasRoleShipFit(bot, "security", { pve: true })) return profile;
+  return require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot);
 }
 
 function homeSecurityAllowsStaging(bot, systemID, sameCorporation) {
@@ -264,38 +279,6 @@ function homeSecurityAllowsStaging(bot, systemID, sameCorporation) {
   const headquarters = home.securityHome(bot);
   return headquarters && (headquarters.systemID === systemID ||
     sameCorporation && home.jumpsBetween(headquarters.systemID, systemID) <= home.securityRangeJumps());
-}
-
-function standbyForMining(bot, operations) {
-  const home = require("./playerBotHomeBaseRuntime");
-  const base = home.securityHome(bot);
-  if (!base) return null;
-  const corporationID = Number(bot.corporationID);
-  const active = operations.listActiveOperationRecords();
-  const peers = require("./playerBotRuntime").listBots().filter(peer =>
-    Number(peer.corporationID) === corporationID && peer.specialty === "security" &&
-    peer.status !== "paused" && peer.autonomyPaused !== true).sort((a, b) => a.characterID - b.characterID);
-  const stations = new Map();
-  for (const job of active) {
-    if (job.kind !== "mine" || Number(job.corporationID) !== corporationID ||
-        !["to-home", "undock", "to-belt", "mining", "return", "unload"].includes(job.stage)) continue;
-    const systemID = systemIDForStation(job.homeStationID);
-    if (home.jumpsBetween(base.systemID, systemID) > home.securityRangeJumps()) continue;
-    const station = stations.get(systemID) || { stationID: job.homeStationID, systemID, miners: 0 };
-    station.miners += 1;
-    stations.set(systemID, station);
-  }
-  const guards = new Set();
-  const assignmentByGuard = new Map();
-  for (const site of [...stations.values()].sort((a, b) => b.miners - a.miners || a.systemID - b.systemID)) {
-    const tier = getRequiredSecurityFitTier(site.systemID);
-    const guard = peers.find(peer => !guards.has(peer.characterID) &&
-      Number(getEscortFitProfile(peer, operations)?.maxSiteDifficulty) >= tier);
-    if (!guard) continue;
-    guards.add(guard.characterID);
-    assignmentByGuard.set(guard.characterID, site);
-  }
-  return assignmentByGuard.get(bot.characterID) || null;
 }
 
 function ensureMiningEscort(miner, miningOperation) {
@@ -324,7 +307,7 @@ function ensureMiningEscort(miner, miningOperation) {
   const activeByCharacter = new Map(activeOperations.map((entry) => [Number(entry.characterID), entry]));
   const existing = activeOperations
     .filter((entry) => String(entry.miningEscortGroupKey || "") === groupKey &&
-      isActiveEscort(entry, requiredTier))
+      isActiveEscort(entry, entry.miningEscortCapability ? 1 : requiredTier))
     .sort((left, right) => Number(right.miningEscortFitTier) - Number(left.miningEscortFitTier) ||
       Number(left.characterID) - Number(right.characterID))[0];
   const bots = require("./playerBotRuntime").listBots();
@@ -367,14 +350,15 @@ function ensureMiningEscort(miner, miningOperation) {
     if (Number(character.shipTypeID) === 670) continue;
     const profile = getEscortFitProfile(bot, operationRuntime);
     const fitTier = Number(profile && profile.maxSiteDifficulty) || 0;
-    if (fitTier < requiredTier) continue;
+    const contribution = escortContribution(miningOperation, systemID, profile, requiredTier);
+    if (contribution <= 0) continue;
     const route = responseRoute(bot, systemID);
     if (!route || route.success !== true) continue;
-    candidates.push({ bot, fitTier, sameCorporation: Number(bot.corporationID) === minerCorporationID,
+    candidates.push({ bot, fitTier, contribution, sameCorporation: Number(bot.corporationID) === minerCorporationID,
       hops: Number(route.hops) || 0 });
   }
   candidates.sort((left, right) => left.hops - right.hops ||
-    Number(right.sameCorporation) - Number(left.sameCorporation) || right.fitTier - left.fitTier ||
+    Number(right.sameCorporation) - Number(left.sameCorporation) || right.contribution - left.contribution ||
     Number(left.bot.characterID) - Number(right.bot.characterID));
 
   let lastFailure = "No available security pilot has a validated fit for this system's risk tier.";
@@ -407,22 +391,26 @@ function ensureMiningEscort(miner, miningOperation) {
 }
 
 function departureCovered(operation) {
-  const { miningEscortSystemID, miningEscortGroupKey, escortRequiredTier } = operation;
-  const guards = require("./playerBotOperationRuntime").listActiveOperationRecords().filter(entry =>
+  const { miningEscortSystemID, miningEscortGroupKey } = operation;
+  const operations = require("./playerBotOperationRuntime");
+  const guards = operations.listActiveOperationRecords().filter(entry =>
     entry.miningEscortGroupKey === miningEscortGroupKey && entry.stage === "engage" &&
-    isActiveEscort(entry, escortRequiredTier));
-  let strength = 0;
+    isActiveEscort(entry));
+  let coverage = 0;
   for (const guard of guards) {
     const state = getSingleEscortState(operation, guard.characterID);
-    if (state.onGrid && !state.destroyed) strength += hullStrength(readCharacter(guard.characterID).shipTypeID);
+    if (!state.onGrid || state.destroyed) continue;
+    const profile = guard.miningEscortCapability
+      ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile({ characterID: guard.characterID })
+      : { hullTypeID: readCharacter(guard.characterID).shipTypeID, maxSiteDifficulty: guard.miningEscortFitTier };
+    coverage += escortContribution(operation, miningEscortSystemID, profile);
   }
-  return strength >= escortDemand(operation, miningEscortSystemID);
+  return coverage >= 1;
 }
 
 module.exports = {
-  departureCovered, hullStrength, escortDemand, hasEnoughEscorts,
+  departureCovered, hullStrength, escortDemand, hasEnoughEscorts, escortContribution,
   ensureMiningEscort,
-  standbyForMining,
   findPendingMiningEscortRequest,
   getEscortState,
   getMiningEscortGroupKey,

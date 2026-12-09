@@ -58,6 +58,17 @@ function withStubs(stubs, run) {
 
 const supply = withStubs({ "../../utils/logger": {} }, () => require(base + "playerBotSupplyRuntime"));
 
+test("belt cover can combine damage but every escort must meet the tank floor", () => {
+  const { beltCombatContribution } = withStubs({
+    "../fitting/liveFittingState": {}, "../inventory/itemStore": {}, "./playerBotInventoryRuntime": {},
+  }, () => require(base + "playerBotCombatFitRuntime"));
+  const a = beltCombatContribution({ dps: 85, shieldEhp: 9000 }, 4);
+  const b = beltCombatContribution({ dps: 75, shieldEhp: 8000 }, 4);
+  assert.ok(a < 1 && b < 1 && a + b >= 1);
+  assert.equal(beltCombatContribution({ dps: 200, shieldEhp: 2000 }, 4), 0);
+  delete require.cache[require.resolve(base + "playerBotCombatFitRuntime")];
+});
+
 test("engagement radius uses effective gun and missile Dogma ranges and the lock cap", () => {
   const gun = { optimalRange: 10_000, falloff: 6_000 };
   const missile = { maxVelocity: 4_000, flightTimeMs: 8_000 };

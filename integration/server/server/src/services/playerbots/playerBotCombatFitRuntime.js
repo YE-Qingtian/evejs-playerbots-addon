@@ -329,4 +329,58 @@ function getPveWeaponSnapshot(fit, module, chargeTypeID) {
   fit.weaponSnapshots.set(key, { chargeTypeID, weapon });
   return weapon;
 }
-module.exports = { getPveFit, getPveWeaponSnapshot, buildCombatFitSnapshot };
+// Conservative PvE screening for already-fitted weapon ships. The tank
+// floor applies to each escort, while their usable damage can be combined.
+const BELT_REQUIREMENTS = [
+  null, [20, 800], [40, 1600], [75, 3200], [150, 6500], [260, 14000],
+];
+
+function beltCombatContribution(profile, tier) {
+  const [dps, buffer] = BELT_REQUIREMENTS[tier] || BELT_REQUIREMENTS[5];
+  if (!profile || profile.shieldEhp < buffer) return 0;
+  return profile.dps / dps;
+}
+
+function getWeaponPatrolProfile(bot) {
+  const { getCharacterRecord } = require("../character/characterState");
+  const character = getCharacterRecord(bot.characterID);
+  if (!character?.shipID || Number(character.shipTypeID) === 670) return null;
+  const pve = getPveFit(bot, character.shipID);
+  if (!pve?.groups.weapons.length || pve.lockRange < 6_000) return null;
+  const fit = buildCombatFitSnapshot(bot, { itemID: character.shipID, typeID: character.shipTypeID }).fit;
+  if (!fit?.capacitorStable || Object.keys(fit.shieldResistances).length !== 4) return null;
+  const worstResistance = Math.min(...Object.values(fit.shieldResistances));
+  const shieldEhp = Math.round(fit.shieldCapacity / Math.max(0.01, 1 - worstResistance));
+  const usedCargo = new Map();
+  let dps = 0;
+  let range = Infinity;
+  for (const weapon of require("./playerBotSupplyRuntime").readPveAmmo(bot, pve)) {
+    const { typeID, module, loadedQuantity, stacks } = weapon;
+    if (!typeID) continue;
+    const available = stacks.reduce((sum, item) => sum + itemUnits(item), 0);
+    const left = available - (usedCargo.get(typeID) || 0);
+    const required = Math.max(0, Math.min(3, weapon.magazine) - loadedQuantity);
+    if (left < required) continue;
+    const snapshot = getPveWeaponSnapshot(pve, module, typeID);
+    if (!snapshot?.activationEffectName) continue;
+    // Discount nominal missile reach for travel time and use only half
+    // falloff for guns. Final range is capped by the pilot's lock range.
+    const reach = snapshot.approxRange > 0 ? snapshot.approxRange * 0.8
+      : Number(snapshot.optimalRange || 0) + Number(snapshot.falloff || 0) / 2;
+    const measuredRange = Math.min(reach, pve.lockRange * 0.9);
+    if (measuredRange < 3_000) continue;
+    const damage = Object.values(snapshot.rawShotDamage || {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
+    if (!(damage > 0 && snapshot.durationMs > 0)) continue;
+    usedCargo.set(typeID, (usedCargo.get(typeID) || 0) + required);
+    dps += damage * 1000 / snapshot.durationMs;
+    range = Math.min(range, measuredRange);
+  }
+  const capability = { dps: Math.round(dps), shieldEhp, range: Math.round(range) };
+  const maxSiteDifficulty = [5, 4, 3, 2, 1].find(tier => beltCombatContribution(capability, tier) >= 1);
+  if (!maxSiteDifficulty) return null;
+  // Anomaly selection still enforces a site tier and wave limits.
+  return { hullTypeID: Number(character.shipTypeID), maxSiteDifficulty, maxWaveHostiles: maxSiteDifficulty + 4,
+    maxWaveThreatScore: maxSiteDifficulty * 5 + 5, maxSiteWaves: 5, pveWeaponFit: true, capability };
+}
+
+module.exports = { getPveFit, getPveWeaponSnapshot, buildCombatFitSnapshot, getWeaponPatrolProfile, beltCombatContribution };

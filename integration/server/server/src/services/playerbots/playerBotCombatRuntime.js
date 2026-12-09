@@ -1521,7 +1521,8 @@ function choosePveAmmoSource(operation, bot, kit, missing, stationID) {
 // roam to catch, so those earn nothing but can still lose ships.
 const NO_BOUNTY_MODES = new Set(["gate-camp", "war", "nullsec-conflict"]);
 function isSimulatablePatrol(operation) {
-  return ["security", "piracy", "gate-camp", "war", "nullsec-conflict"].includes(operation.mode) && !operation.defensiveTargetID;
+  return ["security", "piracy", "gate-camp", "war", "nullsec-conflict"].includes(operation.mode) &&
+    !operation.defensiveTargetID && !operation.miningEscortGroupKey && !operation.measuredWeaponPatrol;
 }
 
 function cargoCounts(inventory, bot) {
@@ -1992,13 +1993,15 @@ async function advanceCombatInner(operation, bot, kit) {
     if (!operation.miningEscortGroupKey && fleetCommanderShouldWait(bot.characterID, "undock")) return { delayMs: 5_000 };
     const session = space.getActorSession(bot);
     const fitRole = operation.mode === "piracy" ? "piracy" : "security";
-    const pve = combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit === true;
+    const pve = combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit === true || operation.measuredWeaponPatrol === true;
     const operations = require("./playerBotOperationRuntime");
-    const fitProfile = operations.getRoleShipFitProfile(bot, fitRole, { pve });
+    const measured = operation.miningEscortCapability || operation.measuredWeaponPatrol;
+    const fitProfile = measured ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot)
+      : operations.getRoleShipFitProfile(bot, fitRole, { pve });
     if (!fitProfile || Number(session.shipTypeID) !== Number(fitProfile.hullTypeID)) {
       return kit.block(operation, "blocked", `The ${operation.mode} operation requires its current validated combat hull and fit.`);
     }
-    if (!operations.hasRoleShipFit(bot, fitRole, { pve })) {
+    if (!measured && !operations.hasRoleShipFit(bot, fitRole, { pve })) {
       return kit.block(operation, "blocked", `The ${operation.mode} ship needs its complete online combat fit and drone flight before undocking.`);
     }
     if (operation.siteInstanceID && !space.getSpaceState(bot).inSpace) {
@@ -2116,6 +2119,9 @@ async function advanceCombatInner(operation, bot, kit) {
     }
     operation.stage = "engage";
     operation.emptySinceAt = Date.now();
+    if (operation.miningEscortGroupKey) {
+      record(operation, kit, `On grid at asteroid belt ${operation.beltID}; covering the assigned miners.`);
+    }
     kit.save(operation);
     return { delayMs: operation.miningEscortGroupKey ? 1_000 : 10_000 };
   }
@@ -2206,7 +2212,7 @@ async function advanceCombatInner(operation, bot, kit) {
       record(operation, kit, `Dungeon authority reports ${operation.siteLabel} completed after its supported encounter chain resolved; collecting remaining site wrecks.`);
       kit.save(operation);
     }
-    const pve = combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit === true;
+    const pve = combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit === true || operation.measuredWeaponPatrol === true;
     const pveFit = pve ? getActivePveFit(bot, entity.itemID) : null;
     const fit = pve ? null : buildLiveCombatFit(bot, entity, state, operation, drones);
     if (operation.miningEscortGroupKey && state.isCapsule && operation.escortShipLost !== true) {
@@ -2889,7 +2895,7 @@ async function advanceCombatInner(operation, bot, kit) {
   }
 
   if (operation.stage === "return") {
-    const pve = combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit === true;
+    const pve = combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit === true || operation.measuredWeaponPatrol === true;
     // The live trip ends when the pilot turns for home: the flight back (on
     // paper, possibly hours with a busy scheduler) is not part of it.
     if (operation.liveTripBaseline && !operation.tripEndedAt) operation.tripEndedAt = Date.now();
