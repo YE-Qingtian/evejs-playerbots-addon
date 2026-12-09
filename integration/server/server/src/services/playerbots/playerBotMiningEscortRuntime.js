@@ -363,22 +363,30 @@ function ensureMiningEscort(miner, miningOperation) {
     const route = responseRoute(bot, systemID);
     if (!route || route.success !== true) continue;
     const preferred = miningOperation.preferredEscortIDs?.includes(Number(bot.characterID)) === true;
-    if (preferred) require("./playerBotFleetCommandRuntime").releaseForMiningEscort(bot);
-    if (activeByCharacter.has(Number(bot.characterID))) continue;
+    const currentJob = activeByCharacter.get(Number(bot.characterID));
+    const sameBeltPatrol = currentJob?.kind === "combat" && currentJob.mode === "security" &&
+      !currentJob.miningEscortGroupKey && Number(currentJob.beltID) === beltID &&
+      Number(currentJob.targetSystemID) === systemID && ["to-belt", "engage"].includes(currentJob.stage);
+    if (preferred && !sameBeltPatrol) require("./playerBotFleetCommandRuntime").releaseForMiningEscort(bot);
+    if (currentJob && !sameBeltPatrol) continue;
     candidates.push({ bot, fitTier, contribution, sameCorporation: Number(bot.corporationID) === minerCorporationID,
       preferred,
+      sameBeltPatrol, profile,
       hops: Number(route.hops) || 0 });
   }
   candidates.sort((left, right) => Number(right.preferred) - Number(left.preferred) || left.hops - right.hops ||
+    Number(right.sameBeltPatrol) - Number(left.sameBeltPatrol) ||
     Number(right.sameCorporation) - Number(left.sameCorporation) || right.contribution - left.contribution ||
     Number(left.bot.characterID) - Number(right.bot.characterID));
 
   let lastFailure = "No available security pilot has a validated fit for this system's risk tier.";
   for (const candidate of candidates) {
-    const started = operationRuntime.startCombat(candidate.bot.characterName, "security", {
+    const started = candidate.sameBeltPatrol
+      ? operationRuntime.attachBeltPatrolToEscort(candidate.bot, miningOperation, candidate.profile)
+      : operationRuntime.startCombat(candidate.bot.characterName, "security", {
       autonomous: true,
       miningEscortForCharacterID: Number(miner.characterID),
-    });
+      });
     if (!started.success) {
       lastFailure = String(started.message || lastFailure);
       continue;

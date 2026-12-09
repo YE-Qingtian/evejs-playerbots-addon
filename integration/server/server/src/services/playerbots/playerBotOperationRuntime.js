@@ -1984,7 +1984,8 @@ async function advanceMining(operation, bot) {
         if (firstCheck) await saveOperationDurable(operation);
         const guard = escorts.ensureMiningEscort(bot, operation);
         if (!escorts.departureCovered(operation)) {
-          const escortTravelLimit = operation.escortCharacterIDs?.length ? 8 * 60_000 : 4 * 60_000;
+          const escortTravelLimit = (operation.escortCharacterIDs?.length
+            ? operation.guardedBeltID ? 12 : 8 : 4) * 60_000;
           if (Date.now() - operation.miningEscortStaging > escortTravelLimit) {
             if (!operation.guardedBeltID) {
               // Lack of a guard does not establish that the belt is unsafe.
@@ -9035,6 +9036,32 @@ function canStartCombatModeForPilot(bot, mode, hasCombatFit, crossTrain = false)
     (normalizedMode === "war" || ((crossTrain || bot.specialty === "sovereignty") && normalizedMode === "security")) && hasCombatFit === true));
 }
 
+function attachBeltPatrolToEscort(bot, miningOperation, fitProfile) {
+  const id = Number(bot.characterID);
+  if (runningBots.has(id) || interruptions.hasPending(id) || interruptions.isBusy(id)) return { success: false };
+  const patrol = getOperation(id);
+  if (patrol?.kind !== "combat" || patrol.mode !== "security" || patrol.status !== "active" ||
+      patrol.siteInstanceID || patrol.miningEscortGroupKey || patrol.defensiveTargetID || patrol.withdrawRequested ||
+      patrol.pendingCombatAction || !["to-belt", "engage"].includes(patrol.stage) ||
+      Number(patrol.beltID) !== Number(miningOperation.beltID) ||
+      Number(patrol.targetSystemID) !== Number(miningOperation.miningEscortSystemID)) return { success: false };
+  Object.assign(patrol, {
+    miningEscortForCharacterID: Number(miningOperation.characterID),
+    miningEscortGroupKey: miningOperation.miningEscortGroupKey,
+    miningEscortSystemID: Number(miningOperation.miningEscortSystemID),
+    miningEscortBeltID: Number(miningOperation.beltID),
+    miningEscortFitTier: Number(fitProfile.maxSiteDifficulty),
+    miningEscortRequiredTier: Number(miningOperation.escortRequiredTier),
+    miningEscortCapability: fitProfile.capability || null,
+    miningEscortWeaponFit: Boolean(fitProfile.pveWeaponFit),
+    measuredWeaponPatrol: false,
+  });
+  record(patrol, `Existing belt patrol is now covering ${miningOperation.characterName} at asteroid belt ${patrol.beltID}.`);
+  saveOperation(patrol);
+  wakeThreatenedBot(id, "existing belt patrol assigned to mining cover");
+  return { success: true };
+}
+
 function startCombat(botQuery, mode = "security", options = {}) {
   const bot = getPlayerBots().resolveBot(botQuery);
   const refusal = assertCanStart(bot);
@@ -10770,6 +10797,7 @@ module.exports = {
   startHunt,
   startAgentMission,
   startCombat,
+  attachBeltPatrolToEscort,
   startSovereignty,
   startStructureDeployment,
   startStructureProcurement,
