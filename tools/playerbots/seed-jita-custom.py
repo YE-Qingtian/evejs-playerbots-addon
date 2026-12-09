@@ -79,6 +79,15 @@ VILLAGER_T1_AMMO_GROUPS = frozenset({
 })
 VILLAGER_RECEIPT_KEY = "villager_jita_06"
 
+# Faction / storyline / deadspace / officer buyback (the Jita money-printer
+# counter): infinite seed buy orders at the v2 Jita sell price, matched by
+# infinite seed stock at buyback * 1.01. Modules and charges only; ships are
+# a later phase. Types with no v2 Jita ask are listed as missing, never priced.
+BUYBACK_META_GROUPS = {3: "storyline", 4: "faction", 5: "deadspace", 6: "officer"}
+BUYBACK_CATEGORY_IDS = (7, 8)
+BUYBACK_RELIST_MULTIPLIER = 1.01
+BUYBACK_RECEIPT_KEY = "villager_jita_buyback_01"
+
 
 def round_isk(value: float) -> float:
     return round(float(value), 2)
@@ -631,6 +640,191 @@ def apply_villager_stock(market_db: Path, plan: dict) -> dict:
             "unlimitedTypes": sum(line["unlimited"] for line in priced), "protectedBook": before}
 
 
+def plan_faction_buyback(market_db: Path, static_data: Path, tq_snapshot: Path) -> dict:
+    types = json.loads((static_data / "itemTypes/data.json").read_text(encoding="utf-8"))
+    meta = {item["typeID"]: item.get("metaGroupID") for item in types["types"]}
+
+    snapshot_asks: dict[int, tuple[float, int]] = {}
+    snapshot_timestamp = None
+    with bz2.open(tq_snapshot, "rt", encoding="utf-8", newline="") as stream:
+        for row in csv.DictReader(stream):
+            snapshot_timestamp = snapshot_timestamp or row["http_last_modified"]
+            if row["location_id"] != str(JITA_STATION_ID) or row["is_buy_order"].lower() != "false":
+                continue
+            try:
+                type_id = int(row["type_id"])
+                price = float(row["price"])
+                quantity = int(row["volume_remain"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(price) and price > 0 and quantity > 0:
+                if type_id not in snapshot_asks or price < snapshot_asks[type_id][0]:
+                    snapshot_asks[type_id] = (price, quantity)
+
+    lines = []
+    missing = []
+    with sqlite3.connect(market_db.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        for type_id, category, name in db.execute(
+            """SELECT type_id, category_id, name FROM market_types
+               WHERE published = 1 AND category_id IN (7, 8) ORDER BY type_id"""
+        ):
+            meta_group = meta.get(type_id)
+            if meta_group not in BUYBACK_META_GROUPS:
+                continue
+            entry = {
+                "typeID": type_id,
+                "name": name,
+                "categoryID": category,
+                "metaGroupID": meta_group,
+                "metaName": BUYBACK_META_GROUPS[meta_group],
+            }
+            if type_id in snapshot_asks:
+                buy_price, ask_quantity = snapshot_asks[type_id]
+                entry.update({
+                    "buyPrice": round_isk(buy_price),
+                    "relistPrice": max(0.01, round_isk(buy_price * BUYBACK_RELIST_MULTIPLIER)),
+                    "askQuantity": ask_quantity,
+                    "priceSource": "v2 snapshot Jita 4-4 lowest ask",
+                })
+                lines.append(entry)
+            else:
+                missing.append(entry)
+    counts = {}
+    for line in lines:
+        counts[line["metaName"]] = counts.get(line["metaName"], 0) + 1
+    return {
+        "stationID": JITA_STATION_ID,
+        "snapshotTimestamp": snapshot_timestamp,
+        "relistMultiplier": BUYBACK_RELIST_MULTIPLIER,
+        "lines": lines,
+        "missingPrices": missing,
+        "counts": counts,
+    }
+
+
+def apply_faction_buyback(market_db: Path, plan: dict) -> dict:
+    if plan.get("stationID") != JITA_STATION_ID:
+        raise ValueError("The faction buyback plan must use Jita 4-4")
+    lines = [line for line in plan.get("lines", []) if line.get("buyPrice") is not None]
+    if not lines or len({line["typeID"] for line in lines}) != len(lines):
+        raise ValueError("The faction buyback plan has no priced rows or contains duplicate types")
+    for line in lines:
+        buy_price = line["buyPrice"]
+        relist_price = line.get("relistPrice")
+        expected_relist = max(0.01, round_isk(buy_price * BUYBACK_RELIST_MULTIPLIER)) if isinstance(buy_price, (int, float)) else None
+        if (
+            not isinstance(buy_price, (int, float)) or not math.isfinite(buy_price) or buy_price <= 0
+            or relist_price != expected_relist
+            or line.get("metaGroupID") not in BUYBACK_META_GROUPS
+            or line.get("categoryID") not in BUYBACK_CATEGORY_IDS
+        ):
+            raise ValueError(f"Unusable buyback line for type {line.get('typeID')}")
+
+    encoded = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
+
+    def digest(rows):
+        result = hashlib.sha256()
+        for row in rows:
+            result.update(json.dumps(row, separators=(",", ":"), ensure_ascii=True).encode())
+            result.update(b"\n")
+        return result.hexdigest()
+
+    uri = market_db.resolve().as_uri() + "?mode=rw"
+    with sqlite3.connect(uri, uri=True, timeout=30) as db:
+        db.execute("BEGIN IMMEDIATE")
+        source = db.execute("SELECT value FROM manifest WHERE key = 'manifest_json'").fetchone()
+        if not source or json.loads(source[0]).get("selection_mode") != "tq_station_seed_liquidity_iron_man":
+            raise ValueError("The target is not a v4 Iron Man book")
+        previous = db.execute("SELECT value FROM manifest WHERE key = ?", (BUYBACK_RECEIPT_KEY,)).fetchone()
+        if previous and json.loads(previous[0])["fingerprint"] != fingerprint:
+            raise ValueError("The applied faction buyback plan differs from this input")
+
+        db.execute("CREATE TEMP TABLE buyback_scope(type_id INTEGER PRIMARY KEY)")
+        db.executemany("INSERT INTO buyback_scope VALUES (?)", ((line["typeID"],) for line in lines))
+        protected = {
+            "playerOrders": "SELECT * FROM market_orders ORDER BY order_id",
+            "otherStock": """SELECT * FROM seed_stock WHERE station_id <> 60003760
+                OR type_id NOT IN (SELECT type_id FROM buyback_scope) ORDER BY station_id, type_id""",
+            "otherBuybacks": """SELECT * FROM seed_buy_orders WHERE station_id <> 60003760
+                OR type_id NOT IN (SELECT type_id FROM buyback_scope) ORDER BY station_id, type_id""",
+        }
+        before = {name: digest(db.execute(sql)) for name, sql in protected.items()}
+        stock_written = 0
+        buy_written = 0
+        if not previous:
+            db.execute("""CREATE TABLE IF NOT EXISTS faction_buyback_seed_types (
+                station_id INTEGER NOT NULL, type_id INTEGER NOT NULL,
+                buy_price REAL NOT NULL, relist_price REAL NOT NULL,
+                PRIMARY KEY (station_id, type_id)
+            ) WITHOUT ROWID""")
+            now = datetime.now(timezone.utc).isoformat()
+            for line in lines:
+                type_id = line["typeID"]
+                db.execute(
+                    """INSERT INTO seed_stock
+                       (station_id, solar_system_id, constellation_id, region_id, type_id,
+                        price, quantity, initial_quantity, price_version, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                       ON CONFLICT(station_id, type_id) DO UPDATE SET
+                         price = excluded.price, quantity = excluded.quantity,
+                         initial_quantity = excluded.initial_quantity, updated_at = excluded.updated_at,
+                         price_version = seed_stock.price_version + (seed_stock.price <> excluded.price)""",
+                    (JITA_STATION_ID, JITA_SYSTEM_ID, JITA_CONSTELLATION_ID, JITA_REGION_ID,
+                     type_id, line["relistPrice"], INFINITE_QUANTITY, INFINITE_QUANTITY, now),
+                )
+                stock_written += 1
+                db.execute(
+                    """INSERT INTO seed_buy_orders
+                       (station_id, solar_system_id, constellation_id, region_id, type_id,
+                        price, quantity, initial_quantity, price_version, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                       ON CONFLICT(station_id, type_id) DO UPDATE SET
+                         price = excluded.price, quantity = excluded.quantity,
+                         initial_quantity = excluded.initial_quantity, updated_at = excluded.updated_at,
+                         price_version = seed_buy_orders.price_version + (seed_buy_orders.price <> excluded.price)""",
+                    (JITA_STATION_ID, JITA_SYSTEM_ID, JITA_CONSTELLATION_ID, JITA_REGION_ID,
+                     type_id, line["buyPrice"], INFINITE_QUANTITY, INFINITE_QUANTITY, now),
+                )
+                buy_written += 1
+                db.execute(
+                    "INSERT OR REPLACE INTO faction_buyback_seed_types VALUES (?, ?, ?, ?)",
+                    (JITA_STATION_ID, type_id, line["buyPrice"], line["relistPrice"]),
+                )
+                refresh_summary_row(db, "system_seed_summaries", "solar_system_id", JITA_SYSTEM_ID, type_id, now)
+                refresh_summary_row(db, "region_summaries", "region_id", JITA_REGION_ID, type_id, now)
+            db.execute("INSERT INTO manifest VALUES (?, ?)", (
+                BUYBACK_RECEIPT_KEY, json.dumps({"fingerprint": fingerprint, "appliedAt": now}),
+            ))
+        for line in lines:
+            type_id = line["typeID"]
+            stock = db.execute(
+                "SELECT price, quantity, initial_quantity FROM seed_stock WHERE station_id = ? AND type_id = ?",
+                (JITA_STATION_ID, type_id),
+            ).fetchone()
+            buy = db.execute(
+                "SELECT price, quantity, initial_quantity FROM seed_buy_orders WHERE station_id = ? AND type_id = ?",
+                (JITA_STATION_ID, type_id),
+            ).fetchone()
+            registered = db.execute(
+                """SELECT buy_price, relist_price FROM faction_buyback_seed_types
+                   WHERE station_id = ? AND type_id = ?""",
+                (JITA_STATION_ID, type_id),
+            ).fetchone()
+            if (
+                not stock or stock[0] != line["relistPrice"] or stock[2] != INFINITE_QUANTITY
+                or not 0 <= stock[1] <= INFINITE_QUANTITY
+                or not buy or buy[0] != line["buyPrice"] or buy[2] != INFINITE_QUANTITY
+                or not 0 <= buy[1] <= INFINITE_QUANTITY
+                or registered != (line["buyPrice"], line["relistPrice"])
+            ):
+                raise ValueError(f"Jita buyback seed mismatch for type {type_id}")
+        if before != {name: digest(db.execute(sql)) for name, sql in protected.items()}:
+            raise RuntimeError("The buyback overlay changed stock or orders outside its declared scope")
+    return {"fingerprint": fingerprint, "stockRowsWritten": stock_written, "buyRowsWritten": buy_written,
+            "buybackTypes": len(lines), "protectedBook": before}
+
+
 def main() -> None:
     import click
 
@@ -642,11 +836,26 @@ def main() -> None:
     @click.option("--json", "as_json", is_flag=True)
     @click.option("--villager-static-data", type=click.Path(exists=True, file_okay=False, path_type=Path))
     @click.option("--villager-plan", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+    @click.option("--faction-buyback-static-data", type=click.Path(exists=True, file_okay=False, path_type=Path))
+    @click.option("--faction-buyback-plan", type=click.Path(exists=True, dir_okay=False, path_type=Path))
     @click.option("--mineral-quantity", type=click.IntRange(min=1), default=100_000, show_default=True)
     @click.option("--ammo-quantity", type=click.IntRange(min=1), default=10_000, show_default=True)
     @click.option("--drone-quantity", type=click.IntRange(min=1), default=100, show_default=True)
     def cli(market_db, price_manifest, tq_snapshot, apply, as_json, villager_static_data, villager_plan,
+            faction_buyback_static_data, faction_buyback_plan,
             mineral_quantity, ammo_quantity, drone_quantity):
+        if faction_buyback_plan:
+            if not apply or faction_buyback_static_data or villager_plan or villager_static_data:
+                raise click.UsageError("Apply the reviewed --faction-buyback-plan with --apply, without generating a new plan.")
+            buyback = json.loads(faction_buyback_plan.read_text(encoding="utf-8-sig"))
+            click.echo(json.dumps(apply_faction_buyback(market_db, buyback), indent=2))
+            return
+        if faction_buyback_static_data:
+            if apply or not tq_snapshot or villager_plan or villager_static_data:
+                raise click.UsageError("Faction buyback planning requires --tq-snapshot and runs read-only.")
+            buyback = plan_faction_buyback(market_db, faction_buyback_static_data, tq_snapshot)
+            click.echo(json.dumps(buyback, indent=2, ensure_ascii=False))
+            return
         if villager_plan:
             if not apply or villager_static_data:
                 raise click.UsageError("Apply the reviewed --villager-plan with --apply, without generating a new plan.")

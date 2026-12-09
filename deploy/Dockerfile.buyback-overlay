@@ -1,0 +1,14 @@
+# Faction buyback overlay: layers the buyback code onto the current
+# villager-post-roadmap image (the covetor-fit base of
+# Dockerfile.post-roadmap is no longer present locally). Build from the
+# EVEJS root so the villager-new-save-work/ paths resolve:
+#   docker build -f villager-new-save-work/deploy/Dockerfile.buyback-overlay \
+#     -t evejs-local:villager-post-roadmap .
+FROM evejs-local:villager-post-roadmap
+COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotMarketPolicy.js /app/server/src/services/playerbots/playerBotMarketPolicy.js
+COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotTradeRuntime.js /app/server/src/services/playerbots/playerBotTradeRuntime.js
+COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotTradeRunRuntime.js /app/server/src/services/playerbots/playerBotTradeRunRuntime.js
+COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotDirectorRuntime.js /app/server/src/services/playerbots/playerBotDirectorRuntime.js
+COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotIndustryChainRuntime.js /app/server/src/services/playerbots/playerBotIndustryChainRuntime.js
+COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotOperationRuntime.js /app/server/src/services/playerbots/playerBotOperationRuntime.js
+COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/market/marketProxyService.js /app/server/src/services/market/marketProxyService.js

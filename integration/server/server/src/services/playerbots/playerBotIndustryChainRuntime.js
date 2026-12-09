@@ -1013,9 +1013,43 @@ function planCorporation(corporationID, options = {}) {
     }
   }
   const autonomous = botRun && !policy.isPlayerManaged(corp);
+  // Faction buyback production (lowest priority): an autonomous corporation
+  // holding faction/storyline BPC copies builds them only when its manual
+  // queue is empty and the Jita buyback price clears build cost with margin.
+  // Finished output joins the loot the buyback haul later collects.
+  if (autonomous && !queued.length &&
+      String(process.env.EVEJS_PLAYER_BOTS_FACTION_BUYBACK_PRODUCTION ?? "1").trim() !== "0") {
+    try {
+      const buybackPolicy = require("./playerBotMarketPolicy");
+      const economy = deps.economy();
+      const byBlueprint = new Map();
+      for (const [productTypeID, root] of graph.producers) {
+        if (root && root.blueprintTypeID) byBlueprint.set(positive(root.blueprintTypeID), { productTypeID: positive(productTypeID), root });
+      }
+      let bestBuyback = null;
+      for (const [blueprintTypeID, runs] of copyRuns) {
+        const hit = byBlueprint.get(positive(blueprintTypeID));
+        if (!hit || !isBuildable(hit.root) || !buybackPolicy.isFactionBuybackType(hit.productTypeID)) continue;
+        const reference = Number(economy.getJitaReferencePrice(hit.productTypeID)) || 0;
+        const buyPrice = reference > 0 ? reference / 1.01 : 0;
+        if (!(buyPrice > 0)) continue;
+        let perRun = 1;
+        try {
+          perRun = Number(deps.graph().getServerGraph().blueprints.get(positive(blueprintTypeID))
+            ?.activities?.manufacturing?.products?.[0]?.quantity) || 1;
+        } catch (_) { perRun = 1; }
+        const units = Math.min(Math.max(1, Math.trunc(runs) * perRun), 100 * perRun);
+        const unitCost = estimatedBuildCost(graph, { typeID: hit.productTypeID, units }, units, isBuildable, blueprintME);
+        if (!(unitCost > 0) || buyPrice < unitCost * 1.2) continue;
+        const ratio = buyPrice / unitCost;
+        if (!bestBuyback || ratio > bestBuyback.ratio) bestBuyback = { typeID: hit.productTypeID, units, ratio };
+      }
+      if (bestBuyback) targets.push({ typeID: bestBuyback.typeID, units: bestBuyback.units, reason: "buyback" });
+    } catch (_) { /* the buyback target is best-effort */ }
+  }
   const operatingReserve = autonomous ? (economySettings().corpMinOperatingReserveMillions ?? 20) * 1e6 : 0;
   const eligible = targets.filter(entry => (entry.reason === "trade-deal" || !(Number(plan.dropped[String(entry.typeID)]) > Date.now())) &&
-    (!villager || entry.reason === "queue" || entry.units > (stock[entry.typeID] || 0)));
+    (!villager || entry.reason === "queue" || entry.reason === "buyback" || entry.units > (stock[entry.typeID] || 0)));
   const purchaseReservations = new Map();
   for (const job of plan.jobs) {
     if (!job.marketPurchase) continue;

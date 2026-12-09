@@ -1523,6 +1523,10 @@ function chooseTradeAssignment(bot, options, balance, operations) {
   if (isPlayerManaged) {
     const plan = require("./playerBotTradeRunRuntime").planPlayerCorpMarketHaul(bot);
     if (plan) return { kind: "trade-run", plan };
+    try {
+      const buyback = require("./playerBotTradeRunRuntime").planFactionBuybackHaul(bot);
+      if (buyback) return { kind: "trade-run", plan: buyback };
+    } catch (_) { /* no buyback load */ }
   }
   if (require("./playerBotIndustryChainRuntime").shouldAssignHauler?.(bot)) {
     return { kind: "industry-chain", haulOnly: true };
@@ -1553,6 +1557,13 @@ function chooseTradeAssignment(bot, options, balance, operations) {
   }
   if (isPlayerManaged) return null;
   if (typeof operations.hasRoleShipFit !== "function" || !operations.hasRoleShipFit(bot, "trade")) return undefined;
+  // Idle trader with a worthwhile load: haul protected faction loot to the
+  // Jita buyback counter before stocking runs (and before their cooldown,
+  // which empty runs would otherwise keep resetting).
+  try {
+    const buyback = require("./playerBotTradeRunRuntime").planFactionBuybackHaul(bot);
+    if (buyback) return { kind: "trade-run", plan: buyback };
+  } catch (_) { /* no buyback load */ }
   const tradeCooldownMs = lastOperation && lastOperation.arbitrage === true && Number(lastOperation.unitsSold) > 0
     ? ARBITRAGE_COOLDOWN_MS
     : TRADE_RUN_COOLDOWN_MS;
@@ -2509,8 +2520,17 @@ function tryWorkKind(kind, bot, options, context) {
         if (!operations.hasRoleShipFit(bot, "trade")) return null;
         if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(bot.corporationID)) {
           const plan = require("./playerBotTradeRunRuntime").planPlayerCorpMarketHaul(bot);
-          return plan ? { kind: "trade-run", plan } : null;
+          if (plan) return { kind: "trade-run", plan };
+          try {
+            const buyback = require("./playerBotTradeRunRuntime").planFactionBuybackHaul(bot);
+            if (buyback) return { kind: "trade-run", plan: buyback };
+          } catch (_) { /* no buyback load */ }
+          return null;
         }
+        try {
+          const buyback = require("./playerBotTradeRunRuntime").planFactionBuybackHaul(bot);
+          if (buyback) return { kind: "trade-run", plan: buyback };
+        } catch (_) { /* no buyback load */ }
         const plan = require("./playerBotTradeRunRuntime").planTradeRun(bot);
         return plan ? { kind: "trade-run", plan } : null;
       }

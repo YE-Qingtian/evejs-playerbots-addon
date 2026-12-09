@@ -1223,8 +1223,16 @@ async function buy(botQuery, typeID, quantity, maxUnitPrice, options = {}) {
 async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) {
   const context = getDockedTradeContext(botQuery);
   if (!context.success) return context;
+  // Jita sales stay blocked, except instant fills into the seed faction
+  // buyback counter (storyline/faction/deadspace/officer modules & charges).
+  let buybackSale = false;
   if (isJitaTradeContext(context)) {
-    return { success: false, message: "Playerbots do not sell in Jita; they only buy there when other systems are out of stock." };
+    const peeked = itemStore.findItemById(Math.trunc(Number(itemID)));
+    buybackSale = Boolean(peeked &&
+      require("./playerBotMarketPolicy").isFactionBuybackType(Number(peeked.typeID), peeked));
+    if (!buybackSale) {
+      return { success: false, message: "Playerbots do not sell in Jita; they only buy there when other systems are out of stock." };
+    }
   }
 
   const normalizedItemID = Math.trunc(Number(itemID));
@@ -1300,6 +1308,7 @@ async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) 
   const unitsBefore = itemUnitCount(item);
   activeTradeBots.add(botID);
   try {
+    if (buybackSale) assetOwner.session._villagerFactionBuybackSale = true;
     const placedOrFilled = await getMarketProxy().Handle_PlaceMultiSellOrder(
       [[{
         typeID: type.typeID,
@@ -1332,6 +1341,7 @@ async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) 
       message: `${context.bot.characterName}’s sale was rejected by the market: ${String(error && error.message || error).slice(0, 200)}.`,
     };
   } finally {
+    if (buybackSale) delete assetOwner.session._villagerFactionBuybackSale;
     activeTradeBots.delete(botID);
   }
 }

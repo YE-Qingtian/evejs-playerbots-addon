@@ -222,3 +222,91 @@ test("the Villager overlay preserves player orders and v4 buybacks, and a rerun 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("faction buyback plan prices modules/charges at the v2 Jita ask and applies infinite buy+sell rows idempotently", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jita-buyback-seed-"));
+  try {
+    const { dbPath } = buildTempMarketDb(tmpDir);
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      INSERT INTO manifest VALUES ('manifest_json', '{"selection_mode":"tq_station_seed_liquidity_iron_man"}');
+      CREATE TABLE market_orders (order_id INTEGER PRIMARY KEY, type_id INTEGER, station_id INTEGER, quantity INTEGER);
+      INSERT INTO market_orders VALUES (45, 34, 60003760, 9);
+    `);
+    const insType = db.prepare(
+      "INSERT INTO market_types VALUES (?, ?, ?, 1, ?, 'Group', ?, 1.0, 1, 1)"
+    );
+    insType.run(1001, 60, 7, "Faction Module", 0);
+    insType.run(1002, 61, 7, "Deadspace Module", 0);
+    insType.run(1003, 62, 8, "Officer Charge", 0);
+    insType.run(1004, 60, 7, "Tech II Module", 0);
+    insType.run(1005, 29, 6, "Faction Ship", 0);
+    db.close();
+
+    const staticDir = path.join(tmpDir, "static");
+    fs.mkdirSync(path.join(staticDir, "itemTypes"), { recursive: true });
+    fs.writeFileSync(path.join(staticDir, "itemTypes", "data.json"), JSON.stringify({
+      types: [
+        { typeID: 1001, metaGroupID: 4 },
+        { typeID: 1002, metaGroupID: 5 },
+        { typeID: 1003, metaGroupID: 6 },
+        { typeID: 1004, metaGroupID: 2 },
+        { typeID: 1005, metaGroupID: 4 },
+      ],
+    }), "utf8");
+
+    const snapshotPath = path.join(tmpDir, "snapshot.csv.bz2");
+    const rows = [
+      "http_last_modified,type_id,location_id,is_buy_order,price,volume_remain",
+      "2026-12-03T13:41:26Z,1001,60003760,false,1000,5",
+      "2026-12-03T13:41:26Z,1001,60003760,true,10,999",
+      "2026-12-03T13:41:26Z,1002,60003760,false,2000,1",
+      "2026-12-03T13:41:26Z,1004,60003760,false,3000,3",
+      "2026-12-03T13:41:26Z,1005,60003760,false,4000,1",
+    ];
+    execFileSync(pythonBin(), ["-c",
+      "import bz2,sys;bz2.open(sys.argv[1],'wt').write('\\n'.join(sys.argv[2:])+'\\n')",
+      snapshotPath, ...rows], { encoding: "utf8" });
+
+    const planOut = execFileSync(pythonBin(), [
+      SCRIPT_PATH, dbPath, "--tq-snapshot", snapshotPath,
+      "--faction-buyback-static-data", staticDir,
+    ], { encoding: "utf8" });
+    const plan = JSON.parse(planOut);
+    assert.equal(plan.lines.length, 2);
+    assert.deepEqual(plan.lines.map((line) => line.typeID), [1001, 1002]);
+    assert.equal(plan.lines[0].buyPrice, 1000);
+    assert.equal(plan.lines[0].relistPrice, 1010);
+    assert.deepEqual(plan.missingPrices.map((line) => line.typeID), [1003]);
+
+    const planFile = path.join(tmpDir, "buyback-plan.json");
+    fs.writeFileSync(planFile, JSON.stringify(plan), "utf8");
+    const apply = () => JSON.parse(execFileSync(pythonBin(),
+      [SCRIPT_PATH, dbPath, "--faction-buyback-plan", planFile, "--apply"], { encoding: "utf8" }));
+
+    const first = apply();
+    assert.equal(first.buybackTypes, 2);
+    assert.equal(first.stockRowsWritten, 2);
+    assert.equal(first.buyRowsWritten, 2);
+
+    const check = new DatabaseSync(dbPath, { readOnly: true });
+    const stock = (tid) => check.prepare("SELECT price, quantity, initial_quantity FROM seed_stock WHERE station_id = 60003760 AND type_id = ?").get(tid);
+    const bid = (tid) => check.prepare("SELECT price, quantity, initial_quantity FROM seed_buy_orders WHERE station_id = 60003760 AND type_id = ?").get(tid);
+    assert.deepEqual({ ...stock(1001) }, { price: 1010, quantity: 2147483647, initial_quantity: 2147483647 });
+    assert.deepEqual({ ...bid(1001) }, { price: 1000, quantity: 2147483647, initial_quantity: 2147483647 });
+    assert.equal(stock(1002).price, 2020);
+    assert.equal(stock(1003), undefined);
+    assert.equal(bid(1003), undefined);
+    assert.equal(stock(1005), undefined);
+    assert.equal(check.prepare("SELECT best_ask_price, best_bid_price, total_ask_quantity FROM system_seed_summaries WHERE solar_system_id = 30000142 AND type_id = 1001").get().best_ask_price, 1010);
+    assert.equal(check.prepare("SELECT quantity FROM market_orders WHERE order_id = 45").get().quantity, 9);
+    check.close();
+
+    const second = apply();
+    assert.equal(second.stockRowsWritten, 0);
+    assert.equal(second.buyRowsWritten, 0);
+    assert.deepEqual(second.protectedBook, first.protectedBook);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

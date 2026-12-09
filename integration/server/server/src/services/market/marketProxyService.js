@@ -5753,7 +5753,11 @@ async function matchBuyOrdersForSeller({
     if (playerBotMarketPolicy.isPlayerbotJitaSale(
       session,
       getMarketLocationSolarSystemID(destinationStationID),
-    )) {
+    ) && !playerBotMarketPolicy.isPlayerbotBuybackSale(session, {
+      typeID,
+      solarSystemID: getMarketLocationSolarSystemID(destinationStationID),
+      isSeedOrder: isSeedBuyOrder,
+    })) {
       continue;
     }
 
@@ -6389,7 +6393,7 @@ async function executeSellEntryUnlocked({
   if (playerBotMarketPolicy.isPlayerbotJitaSale(
     session,
     getMarketLocationSolarSystemID(stationID),
-  )) {
+  ) && !playerBotMarketPolicy.canSellInJitaBuyback(session, typeID, durationDays)) {
     throwWrappedUserError("CustomInfo", {
       info: "Playerbots may buy seed stock in Jita but may not sell or list items there.",
     });

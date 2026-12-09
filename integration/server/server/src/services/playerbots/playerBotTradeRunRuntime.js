@@ -754,8 +754,274 @@ async function advancePlayerCorpMarketHaul(operation, bot, kit) {
   return kit.block(operation, "blocked", `Unknown market haul stage ${operation.stage}.`);
 }
 
+// Faction buyback出口: storyline/faction/deadspace/officer loot sits protected
+// in the corporation loot division. A trader hauls it to Jita 4-4 and fills
+// the infinite seed buyback orders there (see seed-jita-custom.py). Planned
+// only when the stack is worth a trip, and only for types the buyback book
+// actually prices (Jita reference price / 1.01 = the buyback price).
+const FACTION_BUYBACK_STATION_ID = 60003760;
+
+function factionBuybackEnabled() {
+  return String(process.env.EVEJS_PLAYER_BOTS_FACTION_BUYBACK ?? "1").trim() !== "0";
+}
+
+function factionBuybackMinValue() {
+  const value = Number(process.env.EVEJS_PLAYER_BOTS_FACTION_BUYBACK_MIN_VALUE);
+  return Number.isFinite(value) && value >= 0 ? value : 5_000_000;
+}
+
+function buybackUnitPrice(typeID) {
+  try {
+    const economy = deps.economy();
+    const reference = Number(economy.getJitaReferencePrice(typeID)) || 0;
+    return reference > 0 ? Math.floor((reference / 1.01) * 100) / 100 : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function hasActiveFactionBuybackHaul(corporationID) {
+  return require("./playerBotOperationRecords").listReadOnlyActiveOperations(deps.operations())
+    .some((operation) => operation.factionBuybackHaul === true &&
+      Number(operation.corporationID) === Number(corporationID));
+}
+
+const buybackDebugAt = new Map();
+const buybackFailureAt = new Map();
+const BUYBACK_FAILURE_COOLDOWN_MS = 30 * 60 * 1000;
+function buybackDebug(corporationID, message) {
+  if (String(process.env.EVEJS_PLAYER_BOTS_FACTION_BUYBACK_DEBUG || "0").trim() !== "1") return;
+  const now = Date.now();
+  if (now - (buybackDebugAt.get(corporationID) || 0) < 60_000) return;
+  buybackDebugAt.set(corporationID, now);
+  try { require("../../utils/logger").info(`[PlayerBots][FactionBuyback] corp ${corporationID}: ${message}`); } catch (_) { /* ignore */ }
+}
+
+function planFactionBuybackHaul(bot) {
+  if (!factionBuybackEnabled()) return null;
+  const loot = require("./playerBotLootSortingRuntime");
+  if (!loot.enabled()) return null;
+  const corporationID = positive(bot && bot.corporationID);
+  if (!corporationID || hasActiveFactionBuybackHaul(corporationID)) return null;
+  if (Date.now() - (buybackFailureAt.get(corporationID) || 0) < BUYBACK_FAILURE_COOLDOWN_MS) {
+    buybackDebug(corporationID, "skipped: recent buyback run sold nothing");
+    return null;
+  }
+  const hangars = deps.hangars();
+  const inventory = deps.inventory();
+  const policy = require("./playerBotMarketPolicy");
+  let depotStationID = 0;
+  try {
+    depotStationID = deps.villager().isPlayerManaged(corporationID)
+      ? loot.playerIndustryStationID()
+      : Number(require("./playerBotCorpDepositRuntime").resolveDepot(corporationID)?.stationID) || 0;
+  } catch (_) { depotStationID = 0; }
+  let best = null;
+  const debugCounts = { stacks: 0, classified: 0, priced: 0 };
+  for (const stationID of new Set([depotStationID, FACTION_BUYBACK_STATION_ID].filter((id) => id > 0))) {
+    const officeID = hangars.officeLocationID(hangars.officeAt(corporationID, stationID));
+    if (!officeID) continue;
+    const stacks = deps.itemStore().listContainerItems(corporationID, officeID, loot.LOOT_FLAG_ID) || [];
+    const rows = [];
+    let value = 0;
+    for (const stack of stacks) {
+      debugCounts.stacks++;
+      const typeID = positive(stack.typeID);
+      if (!typeID || !policy.isFactionBuybackType(typeID, stack)) continue;
+      debugCounts.classified++;
+      const price = buybackUnitPrice(typeID);
+      if (!(price > 0)) continue;
+      debugCounts.priced++;
+      const quantity = Math.max(0, Number(inventory.unitsOf(stack)) || 0);
+      if (!quantity) continue;
+      rows.push({ stack, typeID, quantity: Math.trunc(quantity), price });
+      value += quantity * price;
+    }
+    if (rows.length && (!best || value > best.value)) best = { stationID, rows, value };
+  }
+  if (!best || best.value < factionBuybackMinValue()) {
+    buybackDebug(corporationID, best
+      ? `best stack value ${round(best.value)} ISK below threshold ${factionBuybackMinValue()} at ${best.stationID} (${best.rows.length} buyback stacks); loot stacks=${debugCounts.stacks} classified=${debugCounts.classified} priced=${debugCounts.priced}`
+      : `no priced buyback stacks; loot stacks=${debugCounts.stacks} classified=${debugCounts.classified} priced=${debugCounts.priced} depot=${depotStationID}`);
+    return null;
+  }
+  let free = Number(inventory.getCargoBayFree(bot)) || 0;
+  if (free <= 0) {
+    buybackDebug(corporationID, `value ${round(best.value)} ISK but no free cargo on ${bot.characterName || bot.characterID}`);
+    return null;
+  }
+  const items = [];
+  for (const row of best.rows) {
+    const volume = inventory.getUnitVolume(row.stack);
+    const fitting = volume > 0 ? Math.floor((free + 1e-9) / volume) : Infinity;
+    const quantity = Math.min(row.quantity, fitting);
+    if (quantity <= 0) continue;
+    items.push({ itemID: row.stack.itemID, typeID: row.typeID, quantity, price: row.price });
+    free -= quantity * volume;
+    if (items.length >= MAX_TYPES_PER_RUN) break;
+  }
+  buybackDebug(corporationID, items.length
+    ? `planning haul of ${items.length} stack(s) worth ${round(best.value)} ISK from ${best.stationID}`
+    : `value ${round(best.value)} ISK but nothing fits the hauler cargo`);
+  return items.length ? { kind: "trade-run", factionBuybackHaul: true, corporationID,
+    sourceStationID: best.stationID, hubStationID: FACTION_BUYBACK_STATION_ID,
+    sourceFlagID: loot.LOOT_FLAG_ID, items, maxSpend: 0, buybackValue: round(best.value) } : null;
+}
+
+async function advanceFactionBuybackHaul(operation, bot, kit) {
+  const { corporationID, sourceStationID, hubStationID, sourceFlagID } = operation;
+  if (Number(bot.corporationID) !== corporationID) {
+    return kit.block(operation, "review", "The hauler's corporation changed during the buyback run.");
+  }
+  const save = kit.saveDurable || kit.save;
+  const inventory = deps.inventory();
+  const store = deps.itemStore();
+  const hangars = deps.hangars();
+  if (operation.stage === "to-source") {
+    const step = await kit.travelToStation(operation, bot, sourceStationID);
+    if (step) return step;
+    operation.stage = "buy";
+    await save(operation);
+  }
+  if (operation.stage === "buy" || operation.stage === "load") {
+    const officeID = hangars.officeLocationID(hangars.officeAt(corporationID, sourceStationID));
+    const { HANGAR, CARGO_HOLD } = store.ITEM_FLAGS;
+    for (const item of operation.items) {
+      if (item.done) continue;
+      if (!item.pickupQuantity) {
+        const stack = store.findItemById(item.itemID);
+        if (!officeID || stack?.ownerID !== corporationID || stack.locationID !== officeID ||
+            stack.flagID !== sourceFlagID || stack.typeID !== item.typeID) continue;
+        const volume = inventory.getUnitVolume(stack);
+        const fitting = volume > 0 ? Math.floor((inventory.getCargoBayFree(bot) + 1e-9) / volume) : Infinity;
+        item.pickupQuantity = Math.min(item.quantity, inventory.unitsOf(stack), fitting);
+        if (item.pickupQuantity <= 0) continue;
+        item.pickupOfficeID = officeID;
+        await save(operation);
+      }
+      if (!item.haulItemID) {
+        const receiptKey = `playerbot-buyback-haul:pickup:${operation.operationID}:${item.itemID}`;
+        const source = store.findItemById(item.itemID);
+        if (source?.ownerID !== corporationID || source.locationID !== item.pickupOfficeID ||
+            source.flagID !== sourceFlagID || source.typeID !== item.typeID ||
+            inventory.unitsOf(source) < item.pickupQuantity) {
+          const receipt = store.getIdempotentGrantReceipt(receiptKey);
+          if (!receipt.success) return kit.block(operation, "review", "Could not reconcile the buyback pickup.");
+          if (!receipt.found) continue;
+        }
+        const pickup = store.transferItemToOwnerLocationIdempotent(
+          item.itemID, bot.characterID, sourceStationID, HANGAR, item.pickupQuantity, {
+            receiptKey,
+            fingerprint: { corporationID, officeID: item.pickupOfficeID, sourceFlagID,
+              characterID: bot.characterID, sourceStationID, quantity: item.pickupQuantity },
+          });
+        if (pickup?.ambiguous) return kit.block(operation, "review", "The buyback pickup could not be confirmed.");
+        const changes = pickup?.data?.committedChanges || pickup?.data?.changes || [];
+        const moved = changes.find(({ item: stack }) =>
+          stack?.ownerID === bot.characterID && stack.locationID === sourceStationID && stack.flagID === HANGAR)?.item;
+        if (!pickup?.success) continue;
+        if (!moved) return kit.block(operation, "review", "The pickup receipt did not identify a hauler stack.");
+        item.haulItemID = moved.itemID;
+        await save(operation);
+      }
+      let stack = store.findItemById(item.haulItemID);
+      if (stack?.ownerID === bot.characterID && stack.locationID === sourceStationID && stack.flagID === HANGAR) {
+        const unitVolume = inventory.getUnitVolume(stack);
+        const fits = inventory.unitsOf(stack) * unitVolume <= inventory.getCargoBayFree(bot) + 1e-9;
+        if (fits) inventory.loadToCargo(bot, stack.itemID);
+        stack = store.findItemById(item.haulItemID);
+        if (stack?.locationID === sourceStationID && stack.flagID === HANGAR &&
+            inventory.unitsOf(stack) === item.pickupQuantity) {
+          const returned = store.transferItemToOwnerLocation(
+            stack.itemID, corporationID, item.pickupOfficeID, sourceFlagID);
+          if (!returned?.success) return kit.block(operation, "review", "Could not return the unloaded stack to the loot division.");
+          item.done = true;
+          await save(operation);
+          continue;
+        }
+      }
+      if (stack?.ownerID !== bot.characterID || stack.flagID !== CARGO_HOLD ||
+          inventory.unitsOf(stack) !== item.pickupQuantity ||
+          !inventory.listCargo(bot).some((entry) => entry.itemID === stack.itemID)) {
+        return kit.block(operation, "review", "The buyback haul could not verify the picked-up stack in cargo.");
+      }
+      item.bought = item.pickupQuantity;
+      item.done = true;
+      await save(operation);
+    }
+    if (!operation.items.some((item) => item.bought > 0)) return kit.finish(operation, "No buyback goods could be loaded.");
+    operation.stage = "to-market";
+    await save(operation);
+    return { delayMs: STEP_DELAY_MS };
+  }
+  if (operation.stage === "to-market") {
+    const step = await kit.travelToStation(operation, bot, hubStationID);
+    if (step) return step;
+    operation.stage = "sell";
+    await save(operation);
+  }
+  if (operation.stage === "sell") {
+    // A bot-run corporation rents its Jita office on first use; a
+    // player-managed one uses an office the player already holds, and falls
+    // back to a personal sale when it has none.
+    let officeID = 0;
+    try {
+      const office = await hangars.ensureOffice(bot, corporationID, hubStationID, { anyMember: true });
+      officeID = office ? hangars.officeLocationID(office) : 0;
+    } catch (_) { officeID = 0; }
+    const { HANGAR } = store.ITEM_FLAGS;
+    let soldUnits = 0;
+    let credited = 0;
+    for (const item of operation.items) {
+      if (!item.bought || item.delivered) continue;
+      let stack = store.findItemById(item.haulItemID);
+      if (!stack?.itemID) { item.delivered = true; continue; }
+      const price = Number(item.price) || 0;
+      let sellOptions;
+      if (officeID) {
+        if (Number(stack.ownerID) !== corporationID || Number(stack.locationID) !== officeID ||
+            Number(stack.flagID) !== sourceFlagID) {
+          const moved = store.transferItemToOwnerLocation(stack.itemID, corporationID, officeID, sourceFlagID);
+          if (!moved?.success) return kit.block(operation, "review", "Could not file buyback goods at Jita.");
+          stack = store.findItemById(item.haulItemID) || stack;
+        }
+        sellOptions = { corporationID, hangarDivision: 7, walletDivision: 1 };
+      } else {
+        const moved = store.transferItemToOwnerLocation(stack.itemID, bot.characterID, hubStationID, HANGAR);
+        if (!moved?.success) return kit.block(operation, "review", "Could not unload buyback goods at Jita.");
+        stack = store.findItemById(item.haulItemID) || stack;
+      }
+      const available = Math.max(0, Number(inventory.unitsOf(stack)) || 0);
+      const result = available > 0 && price > 0
+        ? await deps.trade().sell(bot.characterName, stack.itemID, available, price, sellOptions)
+        : { success: false, message: "no stock or price" };
+      if (result?.success) {
+        item.sold = Number(result.sold) || 0;
+        soldUnits += item.sold;
+        credited += Number(result.credited) || 0;
+        kit.record(operation, `Buyback sold ${item.sold} ${describeType(item.typeID)} for ${(Number(result.credited) || 0).toFixed(2)} ISK.`);
+      } else {
+        item.note = String((result && result.message) || "buyback sale refused").slice(0, 120);
+        try {
+          require("../../utils/logger").warn(
+            `[PlayerBots][FactionBuyback] sale refused for ${describeType(item.typeID)} x${available} at ${price}: ${item.note}`);
+        } catch (_) { /* ignore */ }
+      }
+      item.delivered = true;
+      await save(operation);
+    }
+    operation.unitsSold = soldUnits;
+    if (soldUnits === 0 && operation.items.some((item) => item.bought > 0)) {
+      buybackFailureAt.set(corporationID, Date.now());
+    }
+    return kit.finish(operation, `Faction buyback run complete: sold ${soldUnits} unit(s), credited ${round(credited).toFixed(2)} ISK${officeID ? " to the corporation" : " to the trader (no Jita office)"}.`);
+  }
+  return kit.block(operation, "blocked", `Unknown buyback stage ${operation.stage}.`);
+}
+
 async function advance(operation, bot, kit) {
   if (operation.playerCorpMarketHaul === true) return advancePlayerCorpMarketHaul(operation, bot, kit);
+  if (operation.factionBuybackHaul === true) return advanceFactionBuybackHaul(operation, bot, kit);
   const inventory = deps.inventory();
   if (operation.stage === "to-source") {
     const step = await kit.travelToStation(operation, bot, operation.sourceStationID);
@@ -922,7 +1188,9 @@ module.exports = {
   planArbitrageRun,
   planTradeRun,
   planPlayerCorpMarketHaul,
+  planFactionBuybackHaul,
   hasActivePlayerCorpMarketHaul,
+  hasActiveFactionBuybackHaul,
   prewarmHubPlans,
   _testing: { deps, buyNext, cheapestSource, clearHubPlanCache },
 };

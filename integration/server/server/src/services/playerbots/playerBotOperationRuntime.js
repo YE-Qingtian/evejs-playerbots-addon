@@ -8457,6 +8457,9 @@ function startTradeRun(botQuery, plan = null) {
   if (run?.playerCorpMarketHaul && tradeRun.hasActivePlayerCorpMarketHaul(bot.corporationID)) {
     return { success: false, message: "The corporation already has a market haul underway." };
   }
+  if (run?.factionBuybackHaul && tradeRun.hasActiveFactionBuybackHaul(bot.corporationID)) {
+    return { success: false, message: "The corporation already has a buyback haul underway." };
+  }
   if (!run || !Array.isArray(run.items) || !run.items.length) {
     return { success: false, message: `${bot.characterName}'s hub needs nothing a trade run could bring.` };
   }
@@ -8466,6 +8469,10 @@ function startTradeRun(botQuery, plan = null) {
       playerCorpMarketHaul: true,
       sourceFlagID: run.sourceFlagID,
       destFlagID: run.destFlagID,
+    } : {}),
+    ...(run.factionBuybackHaul ? {
+      factionBuybackHaul: true,
+      sourceFlagID: run.sourceFlagID,
     } : {}),
     arbitrage: run.arbitrage === true,
     villagerCorpArbitrage: run.villagerCorpArbitrage === true,
@@ -8480,7 +8487,8 @@ function startTradeRun(botQuery, plan = null) {
       typeID: normalizePositiveInteger(item.typeID),
       quantity: normalizePositiveInteger(item.quantity),
       referencePrice: Number(item.referencePrice) || 0,
-      ...(run.playerCorpMarketHaul ? { itemID: normalizePositiveInteger(item.itemID) } : {}),
+      ...(run.playerCorpMarketHaul || run.factionBuybackHaul ? { itemID: normalizePositiveInteger(item.itemID) } : {}),
+      ...(run.factionBuybackHaul ? { price: Number(item.price) || 0 } : {}),
       ...(normalizePositiveInteger(item.targetOrderID) ? { targetOrderID: normalizePositiveInteger(item.targetOrderID) } : {}),
       ...(Number(item.targetSellPrice) > 0 ? { targetSellPrice: Number(item.targetSellPrice) } : {}),
       ...(Number(item.minSellPrice) > 0 ? { minSellPrice: Number(item.minSellPrice) } : {}),
@@ -8494,7 +8502,9 @@ function startTradeRun(botQuery, plan = null) {
   });
   if (operation.stock) record(operation, `Corporation stock haul: fit ships and parts for corporation ${operation.stock.corporationID}'s headquarters ${operation.hubStationID}.`);
   if (operation.deal) record(operation, `Trade deal order ${operation.deal.orderID}: this run is a delivery to corporation ${operation.deal.buyer}'s headquarters, with an escort where one can be found.`);
-  record(operation, operation.playerCorpMarketHaul
+  record(operation, operation.factionBuybackHaul
+    ? `Faction buyback haul: moving protected loot from ${operation.sourceStationID} to the Jita buyback counter at ${operation.hubStationID}.`
+    : operation.playerCorpMarketHaul
     ? `Corporation market haul: moving staged goods from ${operation.sourceStationID} to ${operation.hubStationID}.`
     : operation.arbitrage
     ? `Arbitrage trade run: buying ${operation.items.length} kind(s) of goods at ${operation.sourceStationID} to sell into buy order ${operation.items[0]?.targetOrderID || 0} at ${operation.hubStationID} (est. profit ${Number(operation.items[0]?.expectedProfit || 0).toFixed(2)} ISK).`
