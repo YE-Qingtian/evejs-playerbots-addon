@@ -58,7 +58,11 @@ function corporationsOf(bots, getCorporation) {
 
 function targetsOf(corporation) {
   if (!corporation.targets) {
-    try { corporation.targets = orders().jobTargets(corporation.corporationID, corporation.size, { specialty: corporation.specialty }); } catch (_) { corporation.targets = {}; }
+    try { corporation.targets = orders().jobTargets(corporation.corporationID, corporation.size, { specialty: corporation.specialty }); }
+    catch (error) {
+      corporation.targets = {};
+      try { deps.log().warn(`[PlayerBots] CorpMix jobTargets failed for corporation ${corporation.corporationID}: ${error.message}`); } catch (_) {}
+    }
   }
   return corporation.targets;
 }
