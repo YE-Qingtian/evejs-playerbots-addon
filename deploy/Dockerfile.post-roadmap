@@ -41,6 +41,7 @@ COPY --chown=node:node villager-new-save-work/integration/server/server/src/serv
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotCorpCommands.js /app/server/src/services/playerbots/playerBotCorpCommands.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotCorpDepositRuntime.js /app/server/src/services/playerbots/playerBotCorpDepositRuntime.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotCorpOrdersRuntime.js /app/server/src/services/playerbots/playerBotCorpOrdersRuntime.js
+COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotCorpMixRuntime.js /app/server/src/services/playerbots/playerBotCorpMixRuntime.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotCorporationPriorities.js /app/server/src/services/playerbots/playerBotCorporationPriorities.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotDashboardCommands.js /app/server/src/services/playerbots/playerBotDashboardCommands.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotExplorationRuntime.js /app/server/src/services/playerbots/playerBotExplorationRuntime.js
