@@ -2020,10 +2020,10 @@ async function advanceCorporatePurchase(operation, bot, kit, plan) {
     }
     if (!operation.haulOnly && lot.stationID !== plan.hubStationID && (internal || !isProcurementHauler(bot))) {
       job.haulerProcurement = operation.procure.map(entry => ({ ...entry }));
-      releaseJob(plan, job, "queued", "awaiting a corporation trader with a hauler");
+      releaseJob(plan, job, "queued", "awaiting a corporation hauler");
       const flushed = require("../../gameStore").flushTablesSync([TABLE]);
       if (!flushed.success) throw new Error(flushed.errorMsg || "Could not persist the hauler handoff.");
-      const message = "Deferred the off-site procurement to a corporation trader with a hauler.";
+      const message = "Deferred the off-site procurement to a corporation hauler.";
       if (!(operation.runningJobs || []).length) return kit.finish(operation, message);
       kit.record(operation, message);
       return nextJob(operation, kit, false);
@@ -2334,7 +2334,7 @@ function shouldAssignHauler(bot) {
   const allowPlayerBuy = String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_BUY_INPUTS || "0").trim() === "1";
   const stock = require("./playerBotIndustryStock");
   const corpSupplyManaged = stock.isSupplyManaged ? stock.isSupplyManaged(bot?.corporationID) : stock.isAutonomous(bot?.corporationID);
-  if (bot?.specialty !== "trade" || (!corpSupplyManaged && !(allowPlayerBuy && queueOnlyCorp(bot.corporationID))) ||
+  if (bot?.specialty !== "industry" || (!corpSupplyManaged && !(allowPlayerBuy && queueOnlyCorp(bot.corporationID))) ||
       !isProcurementHauler(bot)) return false;
   return getPlan(bot.corporationID)?.jobs.some(job => job.status === "queued" &&
     job.haulerProcurement && Number(job.retryAt || 0) <= Date.now()) === true;
@@ -2344,6 +2344,10 @@ const EMPTY_INDUSTRY_SHIFT_COOLDOWN_MS = 10 * 60_000;
 
 function shouldAssign(bot, options = {}) {
   if (!enabled() || !bot) return false;
+  // Miners only mine; traders only trade. Neither builds for the corporation
+  // production tree (player-corporation build queues are unaffected).
+  if (bot.specialty === "mining") return false;
+  if (bot.specialty === "trade" && !queueOnlyCorp(bot.corporationID)) return false;
   if (bot.specialty !== "industry" && options.anySpecialty !== true && !queueOnlyCorp(bot.corporationID)) return false;
   const corporationID = positive(bot.corporationID);
   if (!(corporationID > 0 && canBuild(corporationID) && hasWork(corporationID))) return false;
@@ -2371,7 +2375,7 @@ function shouldAssign(bot, options = {}) {
   if (bot.specialty === "industry") {
     const canService = plan?.needsOffice || plan?.jobs.some(job => job.industryJobID &&
       ((job.status === "running" && Number(job.deliveryRetryAt || 0) <= now) || job.status === "queued"));
-    return activeBuilders(corporationID) < Math.max(1, Math.min(2, Math.ceil(queued / 4))) &&
+    return activeBuilders(corporationID) < Math.max(1, Math.min(3, Math.ceil(queued / 4))) &&
       Boolean(canService || (plan && findClaimableJob(plan, bot.characterID, false)));
   }
   return activeBuilders(corporationID) < Math.ceil(queued / 3);

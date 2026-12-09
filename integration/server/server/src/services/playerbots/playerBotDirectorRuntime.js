@@ -1939,7 +1939,7 @@ function chooseAssignment(bot, options = {}) {
   const operations = require("./playerBotOperationRuntime");
   const peekDirectorOperation = (rt, id) => !rt ? null : (typeof rt.peekOperation === "function" ? rt.peekOperation(id) : (typeof rt.getOperation === "function" ? rt.getOperation(id) : null));
   const peekDirectorCycle = (rt, id) => !rt ? null : (typeof rt.peekCycle === "function" ? rt.peekCycle(id) : (typeof rt.getCycle === "function" ? rt.getCycle(id) : null));
-  if (bot.specialty === "industry" && isVillagerEconomyEnabled() &&
+  if (["industry", "mining"].includes(bot.specialty) && isVillagerEconomyEnabled() &&
       require("./playerBotPorpoiseRuntime").isPorpoise(bot)) {
     const character = readSharedCharacterRecord(bot.characterID) || {};
     const miners = operations.listActiveOperationRecords().filter(op => op.kind === "mine" &&
@@ -2126,7 +2126,7 @@ function chooseAssignment(bot, options = {}) {
   const deposits = require("./playerBotCorpDepositRuntime");
   const recovery = ["trade", "logistics", "mining"].includes(bot.specialty) &&
     deposits.cashRecovery(bot.corporationID);
-  const miningShipment = (["trade", "logistics"].includes(bot.specialty) || recovery) &&
+  const miningShipment = (["industry", "logistics"].includes(bot.specialty) || recovery) &&
     deposits.pickMiningShipment(bot, operations);
   if (recovery && !miningShipment) {
     const mining = chooseMiningAssignment(bot, { ...options, skipUpgrade: true });
@@ -2209,6 +2209,11 @@ function chooseAssignment(bot, options = {}) {
   // Bot-run corporations build their production tree (playerBotIndustryChainRuntime).
   let chainWork = false;
   try { chainWork = bot.specialty === "industry" && require("./playerBotIndustryChainRuntime").shouldAssign(bot); } catch (_) { chainWork = false; }
+  // Corporation procurement pickup belongs to industry haulers, ahead of a
+  // builder shift: deferred off-site purchases are what unblock the queue.
+  if (bot.specialty === "industry" && require("./playerBotIndustryChainRuntime").shouldAssignHauler?.(bot)) {
+    return { kind: "industry-chain", haulOnly: true };
+  }
   if (chainWork) return { kind: "industry-chain" };
   // The builder gate is closed for this pilot (per-corporation builder cap
   // or empty-shift cooldown). A pilot already flying a fitted mining hull is

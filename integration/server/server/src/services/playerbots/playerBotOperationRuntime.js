@@ -8863,6 +8863,9 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
   try { boardBestOwnedMiningShip(bot); } catch (_) { /* keep current ship */ }
   const character = getCharacterRecord(bot.characterID) || {};
   const planetarySideWork = options.autonomous === true && options.planetarySideWork === true;
+  // Dedicated miners dig and refine only: their output is never sold, it is
+  // deposited to the corporation hangar (or kept when no deposit is set up).
+  const minerSpecialty = bot.specialty === "mining";
   if (!getMiningModules(bot, character).length && !hasRoleShipFit(bot, "mining-command")) {
     return { success: false, message: `${bot.characterName} needs a fitted mining command ship or a ship with an online mining laser.` };
   }
@@ -9052,8 +9055,8 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
     ...(miningSiteStationID && { miningSiteStationID }),
     maxTrips: trips,
     maxTripMs: DEFAULT_MINING_TRIP_MS,
-    refine: !planetarySideWork && options.refine !== false,
-    sell: !planetarySideWork && options.sell !== false,
+    refine: !planetarySideWork && (minerSpecialty || options.refine !== false),
+    sell: !planetarySideWork && !minerSpecialty && options.sell !== false,
     ...(planetarySideWork ? { planetarySideWork: true } : {}),
     marketStationID: options.autonomous === true && !planetarySideWork ? homeStationID : marketStationID,
     ...(miningSystemID ? { miningSystemID, miningJumps } : {}),

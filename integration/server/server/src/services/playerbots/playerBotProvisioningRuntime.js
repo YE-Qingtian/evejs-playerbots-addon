@@ -90,6 +90,11 @@ const BY_SPECIALTY = Object.freeze({
     [SKILL.advancedMassProduction, 0, 2], [SKILL.science, 1, 4], [SKILL.supplyChainManagement, 0, 3],
     [SKILL.reprocessingEfficiency, 0, 3], [SKILL.miningBarge, 0, 2],
   ],
+  mining: [
+    [SKILL.mining, 3, 5], [SKILL.astrogeology, 2, 4], [SKILL.miningBarge, 2, 4],
+    [SKILL.miningUpgrades, 1, 3], [SKILL.reprocessing, 2, 4], [SKILL.reprocessingEfficiency, 1, 3],
+    [SKILL.industry, 1, 3],
+  ],
   trade: [
     [SKILL.trade, 3, 5], [SKILL.retail, 1, 4], [SKILL.wholesale, 0, 3], [SKILL.accounting, 2, 5],
     [SKILL.brokerRelations, 2, 5], [SKILL.marketing, 0, 3], [SKILL.daytrading, 0, 3], [SKILL.procurement, 0, 3],

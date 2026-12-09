@@ -28,14 +28,14 @@ const BRAIN_REVIEW_MS = 60 * 60_000;
 
 // Jobs every bot corporation staffs. "combat" is security for lawful
 // corporations and piracy for pirate ones.
-const JOBS = Object.freeze(["trade", "industry", "planetary", "combat", "sovereignty", "exploration"]);
+const JOBS = Object.freeze(["trade", "industry", "mining", "planetary", "combat", "sovereignty", "exploration"]);
 // Starting weight of each job before orders and priorities add theirs.
 // Exploration is a small trade: a few scouts serve a whole corporation.
 const BASE_WEIGHTS = Object.freeze({ exploration: 0.5 });
 
 const ORDERS = Object.freeze({
   expand: { label: "Expand our borders", jobs: { sovereignty: 2, combat: 1 }, kinds: ["sovereignty", "combat"], priorities: ["sovereignty", "stations"] },
-  industry: { label: "Work on industry tasks", jobs: { industry: 2, trade: 0.5 }, kinds: ["industry", "mining"], priorities: ["economy", "stations"] },
+  industry: { label: "Work on industry tasks", jobs: { industry: 2, mining: 1, trade: 0.5 }, kinds: ["industry", "mining"], priorities: ["economy", "stations"] },
   economy: { label: "Grow the economy", jobs: { trade: 1, planetary: 1, industry: 1 }, kinds: ["mining", "trade", "planetary"], priorities: ["economy"] },
   trade: { label: "Run the markets", jobs: { trade: 2 }, kinds: ["trade"], priorities: ["logistics"] },
   planetary: { label: "Develop our planets", jobs: { planetary: 2 }, kinds: ["planetary"], priorities: ["planetary"] },
@@ -208,7 +208,7 @@ function priorityIDs(corporationID) {
 // half a point to their jobs. Returns { specialty: count } using the
 // corporation's own specialty names (security or piracy for "combat").
 const PRIORITY_JOBS = Object.freeze({
-  economy: ["trade", "industry", "planetary"], logistics: ["trade"], planetary: ["planetary"], security: ["combat"],
+  economy: ["mining", "trade", "industry", "planetary"], logistics: ["trade"], planetary: ["planetary"], security: ["combat"],
   patrols: ["combat"], wars: ["combat"], sovereignty: ["sovereignty"], stations: ["industry", "sovereignty"], ships: ["combat"],
   exploration: ["exploration"],
 });
@@ -217,7 +217,15 @@ function jobTargets(corporationID, size, options = {}) {
   const pirate = (options.specialty || managedSpecialty(corporationID)) === "piracy";
   const jobs = String(process.env.EVEJS_PLAYER_BOTS_PI_ENABLED ?? "1").trim() === "0"
     ? JOBS.filter((job) => job !== "planetary") : JOBS;
-  const weights = Object.fromEntries(jobs.map((job) => [job, BASE_WEIGHTS[job] ?? 1]));
+  // Operator-configured job mix (see jobMixWeights setting): when set, it
+  // replaces the base weights per job; standing-order and priority additions
+  // still apply on top. Unset jobs keep their built-in base weight.
+  let configuredMix = null;
+  try { configuredMix = require("./playerBotConfigurationRuntime").getSettings().jobMixWeights; } catch (_) { /* built-in weights */ }
+  const weights = Object.fromEntries(jobs.map((job) => {
+    const configured = configuredMix && Number.isFinite(Number(configured[job])) ? Number(configured[job]) : null;
+    return [job, configured !== null && configured >= 0 ? configured : (BASE_WEIGHTS[job] ?? 1)];
+  }));
   for (const order of options.orders || getOrders(corporationID)) {
     for (const [job, weight] of Object.entries((ORDERS[order.id] || {}).jobs || {})) {
       if (Object.hasOwn(weights, job)) weights[job] += weight;

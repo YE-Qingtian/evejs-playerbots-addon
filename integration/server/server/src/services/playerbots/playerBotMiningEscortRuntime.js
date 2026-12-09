@@ -417,12 +417,15 @@ function ensureMiningEscort(miner, miningOperation, options = {}) {
     shouldLog, reason: lastFailure };
 }
 
-// Whether any eligible escort could cover this belt if asked now. Mining
-// dispatch planning uses it to avoid sending miners to low/null-sec belts
-// nobody can cover: staging there would only time out and cancel the trip.
-// Eligibility mirrors ensureMiningEscort's candidate rules (same corporation
-// or alliance, validated fit for the tier, reachable within the response
-// window, and either free or already patrolling this exact belt).
+// Whether eligible escort capacity could cover this belt if asked now.
+// Mining dispatch planning uses it to avoid sending miners to low/null-sec
+// belts nobody can cover: staging there would only time out and cancel the
+// trip. Capacity is counted per system: free eligible escorts must outnumber
+// miner teams in the same system already staged and still waiting for a
+// guard, so several teams heading out at once cannot all claim the same
+// escort. Eligibility mirrors ensureMiningEscort's candidate rules (same
+// corporation or alliance, validated fit for the tier, reachable within the
+// response window, and either free or already patrolling this exact belt).
 function hasAvailableEscort(minerBot, systemID, beltID, operations) {
   const tier = getRequiredSecurityFitTier(systemID);
   if (tier < 4) return true;
@@ -435,6 +438,7 @@ function hasAvailableEscort(minerBot, systemID, beltID, operations) {
   const minerCharacter = readCharacter(minerBot.characterID);
   const minerCorporationID = Number(minerBot.corporationID) || Number(minerCharacter.corporationID) || 0;
   const bots = require("./playerBotRuntime").listBots();
+  let freeEscorts = 0;
   for (const bot of bots || []) {
     if (!bot || Number(bot.characterID) === Number(minerBot.characterID) ||
         !ESCORT_SPECIALTIES.has(bot.specialty) || bot.status === "paused" || bot.autonomyPaused === true) continue;
@@ -463,9 +467,15 @@ function hasAvailableEscort(minerBot, systemID, beltID, operations) {
     } catch (_) { continue; }
     if (escortContribution({ miningRatStrength: 0, lastVisiblePirateNpcCount: 0 }, systemID, profile, tier) <= 0) continue;
     if (!route || route.success !== true) continue;
-    return true;
+    if (sameBeltPatrol) return true;
+    freeEscorts += 1;
   }
-  return false;
+  const awaitingGuard = active.filter((entry) => entry && entry.kind === "mine" &&
+    ["active", "holding"].includes(entry.status) &&
+    Number(entry.characterID) !== Number(minerBot.characterID) &&
+    Number(entry.miningEscortSystemID || entry.miningDispatch?.systemID) === Number(systemID) &&
+    entry.miningEscortStaging && !entry.escortCharacterID).length;
+  return freeEscorts > awaitingGuard;
 }
 
 function departureCovered(operation) {

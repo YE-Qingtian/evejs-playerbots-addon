@@ -18,7 +18,7 @@
 
 const PASS_MS = 120_000;
 const CHANGES_PER_PASS = 20;
-const SPECIALTIES = Object.freeze(["trade", "industry", "planetary", "security", "piracy", "sovereignty"]);
+const SPECIALTIES = Object.freeze(["trade", "industry", "mining", "planetary", "security", "piracy", "sovereignty"]);
 // Kept for callers that read it: the old fixed shares are gone.
 const MIX = Object.freeze({});
 

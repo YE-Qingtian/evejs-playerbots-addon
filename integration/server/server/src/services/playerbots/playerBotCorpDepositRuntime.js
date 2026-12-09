@@ -745,8 +745,10 @@ function pickMiningSale(bot, operations, corporationID, depot, items) {
 
 function pickMiningShipment(bot, operations) {
   const corporationID = positive(bot.corporationID);
-  const haulingSpecialty = ["trade", "logistics"].includes(bot.specialty);
-  if ((!haulingSpecialty && !(bot.specialty === "mining" && cashRecovery(corporationID))) ||
+  // Industry haulers fetch mining deliveries back to the hub. Miners deliver
+  // their own ore on return and never sell it themselves.
+  const haulingSpecialty = ["industry", "logistics"].includes(bot.specialty);
+  if (!haulingSpecialty ||
       !(operations.hasRoleShipFit(bot, "trade") || operations.hasRoleShipFit(bot, "logistics"))) return null;
   const depot = resolveDepot(corporationID);
   if (!depot) return null;

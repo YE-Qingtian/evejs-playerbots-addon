@@ -109,6 +109,9 @@ function defaults() {
     riskTolerance: envInteger("EVEJS_PLAYER_BOTS_RISK_TOLERANCE", 2, 0, 2),
     allianceMode: envInteger("EVEJS_PLAYER_BOTS_ALLIANCE_MODE", 1, 0, 2),
     mineralReserveMultiplier: envInteger("EVEJS_PLAYER_BOTS_MINERAL_RESERVE_MULTIPLIER", 1, 1, 20),
+    // Per-job staff weights for CorpMix (mining/industry/trade/...), set by
+    // the operator through the settings API; null keeps the built-in mix.
+    jobMixWeights: null,
     coalitionMaxCorps: envInteger("EVEJS_PLAYER_BOTS_COALITION_MAX_CORPS", 12, 2, 40),
     // Population
     // Below the living floor, the shortfall is filled within this many minutes.
@@ -269,6 +272,20 @@ const BOUNDS = Object.freeze({
   corpStimulusEveryHours: [1, 720],
 });
 
+const JOB_MIX_JOBS = Object.freeze(["trade", "industry", "mining", "planetary", "combat", "security", "piracy", "sovereignty", "exploration"]);
+
+function sanitizeJobMixWeights(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const out = {};
+  for (const [key, raw] of Object.entries(value)) {
+    if (!JOB_MIX_JOBS.includes(key)) return null;
+    const weight = Number(raw);
+    if (!Number.isSafeInteger(weight) || weight < 0 || weight > 1000) return null;
+    out[key] = weight;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 function readStored() {
   repo.ensureTable(TABLE);
   const result = repo.read(TABLE, PATH);
@@ -296,6 +313,7 @@ function getSettings() {
   if (typeof stored.convoysEnabled === "boolean") settings.convoysEnabled = stored.convoysEnabled;
   for (const key of ["salvageEnabled", "overheatEnabled", "bubblesEnabled"]) if (typeof stored[key] === "boolean") settings[key] = stored[key];
   if (typeof stored.tradeDealPreferPartnerOverBpo === "boolean") settings.tradeDealPreferPartnerOverBpo = stored.tradeDealPreferPartnerOverBpo;
+  settings.jobMixWeights = sanitizeJobMixWeights(stored.jobMixWeights);
   const locked = launcherOverrides();
   Object.assign(settings, locked);
   settings.launcherManagedFields = Object.keys(locked);
@@ -344,7 +362,8 @@ function updateSettings(patch = {}) {
     "bubblesEnabled",
     "tradeDealPreferPartnerOverBpo",
   ]);
-  const unknown = Object.keys(patch).filter((key) => !Object.hasOwn(BOUNDS, key) && !booleanSettings.has(key));
+  const objectSettings = new Set(["jobMixWeights"]);
+  const unknown = Object.keys(patch).filter((key) => !Object.hasOwn(BOUNDS, key) && !booleanSettings.has(key) && !objectSettings.has(key));
   if (unknown.length) return { success: false, message: `Unknown playerbot settings: ${unknown.join(", ")}.` };
   const next = { ...getSettings() };
   delete next.maximums;
@@ -360,6 +379,13 @@ function updateSettings(patch = {}) {
     if (booleanSettings.has(key)) {
       if (typeof value !== "boolean") return { success: false, message: `${key} must be true or false.` };
       next[key] = value;
+      continue;
+    }
+    if (objectSettings.has(key)) {
+      if (value !== null && sanitizeJobMixWeights(value) === null) {
+        return { success: false, message: `${key} must be null or an object of job weights (integers 0-1000) for: ${JOB_MIX_JOBS.join(", ")}.` };
+      }
+      next[key] = sanitizeJobMixWeights(value);
       continue;
     }
     const numeric = Number(value);

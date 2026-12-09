@@ -167,6 +167,9 @@ const SPECIALTIES = Object.freeze([
 // corporation of their own (playerBotCorpMixRuntime moves pilots into them).
 const JOB_ONLY_SPECIALTIES = Object.freeze([
   { id: "exploration", name: "Exploration" },
+  // Miners hold this job inside any corporation (like exploration); there is
+  // no founding miners' corporation. CorpMix rotates pilots into it.
+  { id: "mining", name: "Mining" },
 ]);
 const JOB_SPECIALTIES = Object.freeze([...SPECIALTIES, ...JOB_ONLY_SPECIALTIES]);
 
