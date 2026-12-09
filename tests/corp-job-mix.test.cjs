@@ -27,6 +27,7 @@ function world(size = 100, standing = [{ id: "planetary", text: "Develop our pla
       setBotSpecialty: (id, specialty) => {
         const bot = bots.find((entry) => entry.characterID === id);
         changed.push([id, specialty]);
+        bot.specialty = specialty; // the persisted profile changes; the roster rebuild sees it next pass
         return { success: true, bot: { ...bot, specialty } };
       },
     }),
