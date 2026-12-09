@@ -405,7 +405,7 @@ function departureCovered(operation) {
     const state = getSingleEscortState(operation, guard.characterID);
     if (!state.onGrid || state.destroyed) continue;
     const profile = guard.miningEscortCapability
-      ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile({ characterID: guard.characterID })
+      ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile({ characterID: guard.characterID }, { requireReserve: true })
       : { hullTypeID: readCharacter(guard.characterID).shipTypeID, maxSiteDifficulty: guard.miningEscortFitTier };
     coverage += escortContribution(operation, miningEscortSystemID, profile);
   }

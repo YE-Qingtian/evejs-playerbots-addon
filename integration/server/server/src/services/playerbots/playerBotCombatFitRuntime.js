@@ -341,7 +341,7 @@ function beltCombatContribution(profile, tier) {
   return profile.dps / dps;
 }
 
-function getWeaponPatrolProfile(bot) {
+function getWeaponPatrolProfile(bot, { requireReserve = false } = {}) {
   const { getCharacterRecord } = require("../character/characterState");
   const character = getCharacterRecord(bot.characterID);
   if (!character?.shipID || Number(character.shipTypeID) === 670) return null;
@@ -359,7 +359,7 @@ function getWeaponPatrolProfile(bot) {
     if (!typeID) continue;
     const available = stacks.reduce((sum, item) => sum + itemUnits(item), 0);
     const left = available - (usedCargo.get(typeID) || 0);
-    const required = Math.max(0, Math.min(3, weapon.magazine) - loadedQuantity);
+    const required = Math.max(0, Math.min(requireReserve ? 3 : 1, weapon.magazine) - loadedQuantity);
     if (left < required) continue;
     const snapshot = getPveWeaponSnapshot(pve, module, typeID);
     if (!snapshot?.activationEffectName) continue;

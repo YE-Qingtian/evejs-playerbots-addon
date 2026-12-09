@@ -934,6 +934,13 @@ function assessDefensiveResponse(bot, target, scene, operation = null) {
     }
     if (combatPolicy.isPirateNpc(target)) {
       const operationRuntime = require("./playerBotOperationRuntime");
+      if (operation?.miningEscortCapability || operation?.measuredWeaponPatrol) {
+        const measured = require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot);
+        const safety = combatDecision.assessSafety(state, null, drones.length, drones.length > 0, { beltPve: true });
+        return measured && safety.safe
+          ? { safe: true, action: "engage", reason: "live-weapon-fit-ready-against-pirate-npc" }
+          : { ...safety, safe: false, action: "evade", reason: safety.reason || "live-weapon-fit-unavailable" };
+      }
       const roleFitReady = operationRuntime.hasRoleShipFit(bot, role, { allowPartialDrones: true });
       const safety = combatDecision.assessSafety(state, fit, drones.length, drones.length > 0, { beltPve: true });
       if (!roleFitReady || !safety.safe || fit.ready !== true) {
@@ -3005,7 +3012,7 @@ async function advanceCombatInner(operation, bot, kit) {
     const step = await kit.travelToStation(operation, bot, operation.marketStationID);
     if (step) return step;
     if (!lootDropoff) blueprints.unloadUndelivered(operation, bot, kit);
-    if (lootDropoff || combatPolicy.isPveAnomaly(operation)) {
+    if (lootDropoff || combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit || operation.measuredWeaponPatrol) {
       const fit = getActivePveFit(bot, space.getActorSession(bot).shipID);
       const supply = require("./playerBotSupplyRuntime");
       const ammoTypes = new Set(fit?.groups.weapons.flatMap(({ module }) =>
@@ -3013,7 +3020,9 @@ async function advanceCombatInner(operation, bot, kit) {
       const lootTypes = operation.pveLootCargo
         ? Object.keys(operation.pveLootCargo).map(Number)
         : [...new Set(inventory.listCargo(bot).map((item) => Number(item.typeID)))];
-      if (lootDropoff || operation.pveLootCargo) operation.pveLootListing ||= {};
+      if (lootDropoff || operation.pveLootCargo || operation.miningEscortWeaponFit || operation.measuredWeaponPatrol) {
+        operation.pveLootListing ||= {};
+      }
       if (lootDropoff && operation.pveLootCargo && operation.pveLootBlueprintIDs?.length) {
         operation.pveLootBlueprintIDs = operation.pveLootBlueprintIDs.filter((itemID) => {
           const { unloaded } = inventory.unloadCargo(bot, null, 1, Number(itemID));
@@ -3078,8 +3087,10 @@ async function advanceCombatInner(operation, bot, kit) {
         operation.siteAbandoned = true;
         operation.stage = "corp-share";
         kit.record(operation, `Combat income was settled, but ${operation.siteLabel} never reached the authority's completed state and no other eligible anomaly is available. The site remains explicitly incomplete.`);
-      } else if (!require("./playerBotOperationRuntime").hasRoleShipFit(bot,
-        operation.mode === "piracy" ? "piracy" : "security", { pve: combatPolicy.isPveAnomaly(operation) })) {
+      } else if (!(operation.measuredWeaponPatrol
+        ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot)
+        : require("./playerBotOperationRuntime").hasRoleShipFit(bot,
+          operation.mode === "piracy" ? "piracy" : "security", { pve: combatPolicy.isPveAnomaly(operation) }))) {
         operation.marketStationID = normalizeID(operation.homeStationID) || operation.marketStationID;
         operation.optimizeMarketDestination = true;
         operation.siteIncomplete = true;
