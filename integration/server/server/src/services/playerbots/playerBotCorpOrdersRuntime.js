@@ -223,7 +223,7 @@ function jobTargets(corporationID, size, options = {}) {
   let configuredMix = null;
   try { configuredMix = require("./playerBotConfigurationRuntime").getSettings().jobMixWeights; } catch (_) { /* built-in weights */ }
   const weights = Object.fromEntries(jobs.map((job) => {
-    const configured = configuredMix && Number.isFinite(Number(configured[job])) ? Number(configured[job]) : null;
+    const configured = configuredMix && Number.isFinite(Number(configuredMix[job])) ? Number(configuredMix[job]) : null;
     return [job, configured !== null && configured >= 0 ? configured : (BASE_WEIGHTS[job] ?? 1)];
   }));
   for (const order of options.orders || getOrders(corporationID)) {
