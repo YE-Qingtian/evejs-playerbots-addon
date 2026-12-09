@@ -1984,7 +1984,8 @@ async function advanceMining(operation, bot) {
         if (firstCheck) await saveOperationDurable(operation);
         const guard = escorts.ensureMiningEscort(bot, operation);
         if (!escorts.departureCovered(operation)) {
-          if (Date.now() - operation.miningEscortStaging > 4 * 60_000) {
+          const escortTravelLimit = operation.escortCharacterIDs?.length ? 8 * 60_000 : 4 * 60_000;
+          if (Date.now() - operation.miningEscortStaging > escortTravelLimit) {
             if (!operation.guardedBeltID) {
               // Lack of a guard does not establish that the belt is unsafe.
               operation.dangerousBelts = { ...operation.dangerousBelts,

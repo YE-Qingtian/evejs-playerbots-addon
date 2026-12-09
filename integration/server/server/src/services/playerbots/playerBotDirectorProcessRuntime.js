@@ -231,7 +231,7 @@ function send(message) {
 // every job.
 const FIGHTER_JOBS = new Set(["combat", "fleet-duty", "fleet-attack", "fleet-follow", "upgrade", "relocate", "gm-outfit",
   "agent-mission", "hunt", "capital", "local-defense", "gang", "escort", "salvage"]);
-const SOVEREIGNTY_JOBS = new Set(["sovereignty", "sov-hub", "alliance-founding", "upgrade", "relocate", "gm-outfit", "fleet-duty", "fleet-attack", "fleet-follow"]);
+const SOVEREIGNTY_JOBS = new Set(["sovereignty", "sov-hub", "alliance-founding", "combat", "upgrade", "relocate", "gm-outfit", "fleet-duty", "fleet-attack", "fleet-follow"]);
 function offJobForFighter(specialty, entry) {
   if (String(process.env.EVEJS_PLAYER_BOTS_COMBAT_JOBS_ONLY || "1").trim() === "0") return false;
   const kind = String(entry && entry.kind || "");
@@ -349,8 +349,8 @@ function buildSnapshot(now = Date.now()) {
       { cap: positive(state.worker && state.worker.cap), humanControlled, protectedIDs, now });
     release.push(...cuts);
   }
-  // Security and piracy pilots fly combat jobs only, sovereignty pilots
-  // sovereignty work only: a mining, hauling, trade or industry job they still
+  // Security and piracy pilots fly combat jobs only; sovereignty pilots can
+  // guard miners or patrol between objectives. Mining, trade and industry jobs they still
   // hold (from before) is stopped at once, so the director gives them their
   // own work (combat pilots without a combat ship go back to headquarters).
   const specialtyOf = new Map(bots.map((bot) => [positive(bot.characterID), String(bot.specialty || "")]));
