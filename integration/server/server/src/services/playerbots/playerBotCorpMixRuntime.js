@@ -171,9 +171,7 @@ function pass() {
     }
     if (!progressed) break;
   }
-  if (queue.length && !changes) {
-    deps.log().info(`[PlayerBots] CorpMix pass: ${corporations.length} corporation(s), ${queue.length} wanted job(s), no pilot free to move (lastError=${stats.lastError || "none"}).`);
-  }
+  deps.log().info(`[PlayerBots] CorpMix pass: ${corporations.length} corporation(s), ${queue.length} wanted job(s), ${changes} change(s) (lastError=${stats.lastError || "none"}).`);
   return { changes };
 }
 
