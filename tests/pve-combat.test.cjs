@@ -178,6 +178,56 @@ test("supply uses owned ammunition then confirmed market purchases, loading via 
   assert.equal(cargo, 8);
 });
 
+test("PvE supply replaces unavailable Radio S with compatible corporation crystals", async () => {
+  const bot = { characterID: 2, corporationID: 5 };
+  const session = { shipID: 202, stationID: 301 };
+  const fit = { shipID: 202, groups: { weapons: [{}] } };
+  const ammo = { module: { itemID: 99, typeID: 450 }, typeID: 239, magazine: 1, loadedQuantity: 0 };
+  let stockUnits = 3;
+  let hangar = 0;
+  let cargo = 0;
+  const options = {
+    inventory: {
+      FLAG_CARGO: 5,
+      unitsOf: (item) => item.quantity,
+      listCargo: (_bot, typeID) => typeID === 246 && cargo ? [{ itemID: 11, flagID: 5, quantity: cargo }] : [],
+      getUnitVolume: () => 1,
+      getCargoBayFree: () => 16 - cargo,
+      listHangar: (_bot, _station, typeID) => typeID === 246 && hangar ? [{ itemID: 12, quantity: hangar }] : [],
+      loadToCargo(_bot, _id, quantity) { cargo += quantity; hangar -= quantity; },
+    },
+    trade: { readQuote() { assert.fail("available corporate crystals should not be bought"); } },
+    compatibleCharges: () => [{ typeID: 239 }, { typeID: 246 }],
+    stock: {
+      isSupplyManaged: () => true,
+      supplyStationID: () => 302,
+      countIssueStock: (_bot, station, typeID) => station === 302 && typeID === 246 ? stockUnits : 0,
+      issue(_bot, station, typeID, units) {
+        assert.deepEqual([station, typeID, units], [302, 246, 3]);
+        stockUnits -= units;
+        hangar += units;
+        return { managed: true, units };
+      },
+    },
+    readAmmo: () => [ammo],
+    dogma: { Handle_LoadAmmo(args) {
+      assert.deepEqual(args, [202, [99], [11], 202]);
+      cargo -= 1;
+      Object.assign(ammo, { typeID: 246, loadedQuantity: 1 });
+    } },
+  };
+  const run = () => withStubs({ "../fitting/liveFittingState": { getModuleChargeCapacity: () => 1 } },
+    () => supply.supplyPveAmmo(bot, session, fit, options));
+  assert.deepEqual((await run()).missing, { corporate: true, preferredStationID: 302, typeID: 246, quantity: 2 });
+  assert.equal(stockUnits, 3);
+  session.stationID = 302;
+  assert.deepEqual(await run(), { success: true, spent: 0 });
+  assert.equal(ammo.typeID, 246);
+  assert.equal(cargo, 2);
+  assert.equal(stockUnits, 0);
+  assert.deepEqual(await run(), { success: true, spent: 0 });
+});
+
 test("reload fallback waits for Dogma, then transfers only real compatible cargo once", () => {
   const session = { shipID: 12 };
   const module = { itemID: 5, ownerID: 42, locationID: 12, flagID: 27 };

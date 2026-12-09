@@ -1482,10 +1482,8 @@ function choosePveAmmoSource(operation, bot, kit, missing, stationID) {
   const madeProgress = trip && missing.typeID === trip.typeID && missing.quantity < trip.shortfall;
   const visited = new Set([stationID, ...(madeProgress ? [] : trip?.visited || [])]);
   const economy = require("./playerBotEconomyRuntime");
-  const headquarters = missing.corporate
-    ? require("./playerBotCorpDepositRuntime").resolveDepot(bot.corporationID)?.stationID : null;
-  const candidates = (missing.corporate ? (headquarters ? [{ stationID: headquarters }] : [])
-    : economy.findSellStationsForPackage([missing])).filter((entry) => !visited.has(entry.stationID));
+  const candidates = (missing.corporate ? [] : economy.findSellStationsForPackage([missing]))
+    .filter((entry) => !visited.has(entry.stationID));
   if (missing.preferredStationID && !visited.has(missing.preferredStationID)) {
     // The trade authority identified the exact regional offer blocking a
     // seed purchase. Visit it before searching other regions.
@@ -1498,7 +1496,9 @@ function choosePveAmmoSource(operation, bot, kit, missing, stationID) {
       worldData.getStructureByID(supplier)?.solarSystemID);
     if (!systemID) continue;
     const route = kit.space.previewSystemRoute(bot, systemID);
-    if (!route?.success || route.risk?.lowsecSystemIDs?.length || route.risk?.nullsecSystemIDs?.length) continue;
+    if (!route?.success || route.risk?.nullsecSystemIDs?.length) continue;
+    const nearbyCorpOffice = missing.corporate && supplier === missing.preferredStationID && route.hops <= 1;
+    if (route.risk?.lowsecSystemIDs?.length && !nearbyCorpOffice) continue;
     operation.pveAmmoTrip = { stationID: supplier, returnStationID: trip?.returnStationID || stationID,
       typeID: missing.typeID, shortfall: missing.quantity, visited: [...visited] };
     record(operation, kit, "PvE ammunition resupply routed to station " + supplier + " for type " + missing.typeID + ".");
@@ -2012,12 +2012,12 @@ async function advanceCombatInner(operation, bot, kit) {
         if (bought) kit.record(operation, `Bought a ${bought.bought} for the loot after the site (${Math.round(bought.cost).toLocaleString("en-US")} ISK).`);
       } catch (_) { /* loots by hand */ }
     }
+    if (pve && !space.getSpaceState(bot).inSpace) {
+      const supply = await preparePveDeparture(operation, bot, kit, getActivePveFit(bot, session.shipID));
+      if (supply) return supply;
+    }
     if (operation.siteInstanceID) {
       const alreadyInSpace = space.getSpaceState(bot).inSpace;
-      if (pve && !alreadyInSpace) {
-        const supply = await preparePveDeparture(operation, bot, kit, getActivePveFit(bot, session.shipID));
-        if (supply) return supply;
-      }
       const undocked = alreadyInSpace ? { success: true } : space.undock(bot, { allowOverCapacityDeparture: true });
       if (!undocked.success) return undocked.capacityQueued
         ? { delayMs: 15_000, capacityQueued: true, capacityReason: undocked.message }
@@ -3001,7 +3001,9 @@ async function advanceCombatInner(operation, bot, kit) {
     if (!lootDropoff) blueprints.unloadUndelivered(operation, bot, kit);
     if (lootDropoff || combatPolicy.isPveAnomaly(operation)) {
       const fit = getActivePveFit(bot, space.getActorSession(bot).shipID);
-      const ammoTypes = new Set(fit ? require("./playerBotSupplyRuntime").readPveAmmo(bot, fit).map((entry) => entry.typeID) : []);
+      const supply = require("./playerBotSupplyRuntime");
+      const ammoTypes = new Set(fit?.groups.weapons.flatMap(({ module }) =>
+        supply.compatibleWeaponCharges(module.typeID).map((charge) => Number(charge.typeID))) || []);
       const lootTypes = operation.pveLootCargo
         ? Object.keys(operation.pveLootCargo).map(Number)
         : [...new Set(inventory.listCargo(bot).map((item) => Number(item.typeID)))];

@@ -117,6 +117,7 @@ const GENERIC_CHARGE_NAMES = [
     ["S", "M", "L", "XL"].map((size) => name + " " + size)),
 ];
 const genericChargeByModule = new Map();
+const compatibleChargesByModule = new Map();
 const FREQUENCY_CRYSTAL_GROUP_ID = 86;
 const DEFAULT_CHEAPEST_AMMO_TYPES = 3;
 
@@ -146,6 +147,14 @@ function listCompatiblePublishedCharges(moduleTypeID, fitting, registry) {
   return out;
 }
 
+function compatibleWeaponCharges(moduleTypeID) {
+  if (!compatibleChargesByModule.has(moduleTypeID)) {
+    compatibleChargesByModule.set(moduleTypeID, listCompatiblePublishedCharges(moduleTypeID,
+      require("../fitting/liveFittingState"), require("../inventory/itemTypeRegistry")));
+  }
+  return compatibleChargesByModule.get(moduleTypeID);
+}
+
 // Decision 1: pick up to `maxTypes` cheapest compatible market charges for a
 // non-laser weapon so combat bots buy inexpensive compatible ammo varieties
 // and randomly use them in combat. Laser frequency crystals stay coordinated
@@ -156,21 +165,19 @@ function selectCheapestCompatibleCharges(weaponTypeID, stationID, {
   fitting = null,
   registry = null,
   excludeOwnerID = 0,
+  includeCrystals = false,
 } = {}) {
   const fit = fitting || require("../fitting/liveFittingState");
   const reg = registry || require("../inventory/itemTypeRegistry");
   const eco = economy || require("./playerBotEconomyRuntime");
-  const compatible = listCompatiblePublishedCharges(weaponTypeID, fit, reg);
+  const compatible = fitting || registry ? listCompatiblePublishedCharges(weaponTypeID, fit, reg)
+    : compatibleWeaponCharges(weaponTypeID);
   if (!compatible.length) return [];
-  // Frequency crystals: keep upstream range-based crystal selection intact.
-  if (compatible.every((entry) => Number(entry.groupID) === FREQUENCY_CRYSTAL_GROUP_ID)) {
-    return [];
-  }
   const scored = [];
   const station = Number(stationID) || 0;
   const exclude = Number(excludeOwnerID) || 0;
   for (const item of compatible) {
-    if (Number(item.groupID) === FREQUENCY_CRYSTAL_GROUP_ID) continue;
+    if (!includeCrystals && Number(item.groupID) === FREQUENCY_CRYSTAL_GROUP_ID) continue;
     const typeID = Number(item.typeID);
     let offers = [];
     try {
@@ -206,9 +213,10 @@ function readPveAmmo(bot, fit) {
     const loaded = loadedByFlag.get(Number(module.flagID));
     const compatible = (typeID) => fitting.isChargeCompatibleWithModule(module.typeID, typeID);
     const generic = findGenericCharge(module.typeID, fitting);
-    const loadedTypeID = loaded && compatible(loaded.typeID) ? Number(loaded.typeID) : 0;
+    const loadedTypeID = loaded && inventory.unitsOf(loaded) > 0 && compatible(loaded.typeID) ? Number(loaded.typeID) : 0;
     const typeID = loadedTypeID || (cargo.some((item) => Number(item.typeID) === generic)
-      ? generic : Number(cargo.find((item) => Number(item.categoryID) === 8 && compatible(item.typeID))?.typeID) || generic);
+      ? generic : Number(cargo.find((item) => inventory.unitsOf(item) > 0 && compatible(item.typeID))?.typeID) ||
+        generic || compatibleWeaponCharges(module.typeID)[0]?.typeID || 0);
     const stacks = typeID > 0 ? cargo.filter((item) => Number(item.typeID) === typeID) : [];
     const loadedQuantity = loadedTypeID > 0 ? inventory.unitsOf(loaded) : 0;
     return { module, typeID, loadedQuantity, stacks, magazine: typeID > 0
@@ -220,24 +228,25 @@ function planPveAmmo(weapons) {
   const groups = new Map();
   for (const weapon of weapons) {
     if (!(weapon.typeID > 0 && weapon.magazine > 0)) continue;
-    const plan = groups.get(weapon.typeID) || { typeID: weapon.typeID, target: 0, minimum: 0, weapons: [] };
+    const key = `${weapon.module.typeID}:${weapon.typeID}`;
+    const plan = groups.get(key) || { typeID: weapon.typeID, target: 0, minimum: 0, weapons: [] };
     const chamber = Math.max(0, weapon.magazine - weapon.loadedQuantity);
     plan.target += 2 * weapon.magazine + chamber;
     plan.minimum += chamber + weapon.magazine;
     plan.weapons.push(weapon);
-    groups.set(weapon.typeID, plan);
+    groups.set(key, plan);
   }
   return [...groups.values()];
 }
 
 async function supplyPveAmmo(bot, session, fit, { inventory = getInventory(),
   trade = require("./playerBotTradeRuntime"), readAmmo = readPveAmmo,
-  dogma = null } = {}) {
+  dogma = null, compatibleCharges = compatibleWeaponCharges,
+  stock = require("./playerBotVillagerEconomyRuntime").enabled() ? require("./playerBotIndustryStock") : null } = {}) {
   if (!fit || !fit.groups.weapons.length) return { success: true, spent: 0 };
   const stationID = Number(session.stationID || session.stationid || session.structureID || session.structureid);
   if (Number(session.shipID) !== fit.shipID || !stationID) return { success: false, spent: 0, message: "Dock the active combat ship before supplying ammunition." };
   const weapons = readAmmo(bot, fit);
-  const stock = require("./playerBotVillagerEconomyRuntime").enabled() ? require("./playerBotIndustryStock") : null;
   const corporateSupply = stock?.isSupplyManaged ? stock.isSupplyManaged(bot.corporationID) : stock?.isAutonomous(bot.corporationID);
   let spent = 0;
   if (weapons.some((entry) => !(entry.magazine > 0))) {
@@ -246,79 +255,103 @@ async function supplyPveAmmo(bot, session, fit, { inventory = getInventory(),
   dogma ||= new (require("../dogma/dogmaService"))();
   const cargoStacks = (typeID) => inventory.listCargo(bot, typeID)
     .filter((stack) => Number(stack.flagID) === inventory.FLAG_CARGO);
-  const cargoCount = (typeID) => cargoStacks(typeID).reduce((sum, stack) => sum + inventory.unitsOf(stack), 0);
-  for (const { typeID, target, minimum, weapons: modules } of planPveAmmo(weapons)) {
-    let candidateTypes = [typeID];
-    try {
-      const cheapest = modules.length && modules[0].module
-        ? selectCheapestCompatibleCharges(modules[0].module.typeID, stationID, { excludeOwnerID: bot.characterID })
-        : [];
-      if (cheapest.length > 1) candidateTypes = cheapest;
-    } catch (_) { /* fall back to single planned typeID */ }
-    const perTypeTarget = Math.max(1, Math.ceil(target / candidateTypes.length));
-    let totalCargo = () => candidateTypes.reduce((sum, cid) => sum + cargoCount(cid), 0);
-    let localStock = false;
+  const reservedCargo = new Map();
+  const cargoCount = (typeID) => Math.max(0,
+    cargoStacks(typeID).reduce((sum, stack) => sum + inventory.unitsOf(stack), 0) - (reservedCargo.get(typeID) || 0));
+  const demand = require("./playerBotProductionDemand");
+  for (const plan of planPveAmmo(weapons)) {
+    let { typeID, target, minimum, weapons: modules } = plan;
+    const weaponTypeID = modules[0].module.typeID;
+    const fitting = weaponTypeID ? require("../fitting/liveFittingState") : null;
+    const alternatives = weaponTypeID ? compatibleCharges(weaponTypeID) : [];
+    const options = [plan, ...alternatives.filter((item) => Number(item.typeID) !== typeID).map((item) => {
+      const alternativeID = Number(item.typeID);
+      const magazine = fitting.getModuleChargeCapacity(weaponTypeID, alternativeID);
+      const chamber = modules.filter((weapon) => weapon.loadedQuantity <= 0).length * magazine;
+      const reserve = modules.length * magazine;
+      return { typeID: alternativeID, target: 2 * reserve + chamber, minimum: reserve + chamber,
+        weapons: modules.map((weapon) => ({ ...weapon, magazine })) };
+    })].filter((option) => option.minimum > 0);
+    const ownedCount = (id) => inventory.listHangar(bot, stationID, id)
+      .reduce((sum, item) => sum + inventory.unitsOf(item), 0);
+    const atOffice = (station, id) => corporateSupply ? Number(stock.countIssueStock(bot, station, id)) || 0 : 0;
+    const freeFor = (id) => {
+      const volume = inventory.getUnitVolume({ typeID: id });
+      return volume > 0 ? Math.floor(inventory.getCargoBayFree(bot) / volume) : 0;
+    };
+    const locallyReady = options.find((option) => {
+      const id = option.typeID;
+      return cargoCount(id) + Math.min(freeFor(id), ownedCount(id) + atOffice(stationID, id)) >= option.minimum;
+    });
+    const supplyStation = corporateSupply && stock.supplyStationID(bot.corporationID);
+    if (!locallyReady && supplyStation && supplyStation !== stationID) {
+      const remote = options.find((option) => atOffice(supplyStation, option.typeID) >= option.minimum - cargoCount(option.typeID) &&
+        freeFor(option.typeID) >= option.minimum - cargoCount(option.typeID));
+      if (remote) {
+        return { success: false, spent, stationID, missing: { corporate: true, preferredStationID: supplyStation,
+          typeID: remote.typeID, quantity: remote.minimum - cargoCount(remote.typeID) },
+        message: "Compatible combat ammunition is available at the corporation supply office." };
+      }
+    }
+    if (locallyReady) ({ typeID, target, minimum, weapons: modules } = locallyReady);
+    if (!locallyReady && !corporateSupply && weaponTypeID) {
+      const [marketType] = selectCheapestCompatibleCharges(weaponTypeID, stationID,
+        { excludeOwnerID: bot.characterID, includeCrystals: true });
+      const marketPlan = options.find((option) => option.typeID === marketType);
+      if (marketPlan) ({ typeID, target, minimum, weapons: modules } = marketPlan);
+    }
+    const loadOwned = () => {
+      for (const item of inventory.listHangar(bot, stationID, typeID)) {
+        const quantity = Math.min(inventory.unitsOf(item), target - cargoCount(typeID), freeFor(typeID));
+        if (quantity <= 0) break;
+        inventory.loadToCargo(bot, item.itemID, quantity);
+      }
+    };
+    loadOwned();
+    const needed = Math.min(target - cargoCount(typeID), freeFor(typeID));
+    let localMarketStock = false;
     let preferredStationID = 0;
-    for (const cid of candidateTypes) {
-      const unitVolume = inventory.getUnitVolume({ typeID: cid });
-      const freeUnits = () => unitVolume > 0 ? Math.floor(inventory.getCargoBayFree(bot) / unitVolume) : 0;
-      const loadOwned = () => {
-        for (const item of inventory.listHangar(bot, stationID, cid)) {
-          const quantity = Math.min(inventory.unitsOf(item), perTypeTarget - cargoCount(cid), freeUnits());
-          if (quantity <= 0) break;
-          inventory.loadToCargo(bot, item.itemID, quantity);
-        }
-      };
-      loadOwned();
-      const needed = Math.min(perTypeTarget - cargoCount(cid), freeUnits());
-      if (needed > 0) {
-        const demand = require("./playerBotProductionDemand");
-        if (corporateSupply) {
-          const issued = stock.issue(bot, stationID, cid, needed);
-          if (issued.managed) {
-            loadOwned();
-            if (issued.units < needed) demand.recordReplenishment(bot.characterID, stationID, cid, needed - issued.units);
-            else demand.clearReplenishment(bot.characterID, cid);
-            continue;
-          }
-        }
-        demand.recordReplenishment(bot.characterID, stationID, cid, needed);
+    if (needed > 0) {
+      if (corporateSupply) {
+        stock.issue(bot, stationID, typeID, needed);
+        loadOwned();
+      } else if (cargoCount(typeID) < minimum || !locallyReady) {
+        demand.recordReplenishment(bot.characterID, stationID, typeID, needed);
         // The existing trade entry point owns custody, actual spend and Jita sourcing.
-        const quote = await trade.readQuote(bot.characterName, cid);
+        const quote = await trade.readQuote(bot.characterName, typeID);
         if (Number(session.shipID) !== fit.shipID || Number(session.stationID || session.stationid || session.structureID || session.structureid) !== stationID) {
           return { success: false, spent, message: "The pilot changed ship or station during ammunition provisioning." };
         }
         if (quote.success && quote.bestAsk?.quantity > 0 && quote.bestAsk.price > 0) {
-          localStock = true;
-          const purchase = await trade.buy(bot.characterName, cid,
+          const purchase = await trade.buy(bot.characterName, typeID,
             Math.min(needed, quote.bestAsk.quantity), quote.bestAsk.price);
           if (purchase.outcomeUnknown) return { success: false, spent, review: true, message: purchase.message };
-          if (purchase.sourceAvailable) {
-            localStock = false;
-            preferredStationID = Number(purchase.sourceStationID) || 0;
-          }
+          localMarketStock = !purchase.sourceAvailable;
+          preferredStationID = Number(purchase.sourceStationID) || 0;
           spent += Number(purchase.spent) || 0;
           loadOwned();
         }
       }
     }
-    const primaryUnitVol = inventory.getUnitVolume({ typeID: candidateTypes[0] });
-    const primaryFree = primaryUnitVol > 0 ? Math.floor(inventory.getCargoBayFree(bot) / primaryUnitVol) : 0;
-    const shortfall = minimum - totalCargo();
+    const shortfall = minimum - cargoCount(typeID);
     if (shortfall > 0) {
-      const missing = !localStock && primaryFree >= shortfall
-        ? { typeID: candidateTypes[0], quantity: shortfall, preferredStationID, ...(corporateSupply ? { corporate: true } : {}) } : null;
-      return { success: false, spent, stationID, missing, message: "Waiting for compatible ammunition " + candidateTypes[0] + " and one reload in cargo." };
+      if (corporateSupply) demand.recordReplenishment(bot.characterID, stationID, typeID, shortfall);
+      const missing = !localMarketStock && freeFor(typeID) >= shortfall
+        ? { typeID, quantity: shortfall, preferredStationID, ...(corporateSupply ? { corporate: true } : {}) } : null;
+      return { success: false, spent, stationID, missing, message: "Waiting for compatible ammunition " + typeID + " and one reload in cargo." };
     }
-    if (modules.some((weapon) => weapon.loadedQuantity < weapon.magazine)) {
-      const loadTypeID = candidateTypes.find((cid) => cargoCount(cid) > 0) || candidateTypes[0];
+    const loading = modules.filter((weapon) => weapon.loadedQuantity < weapon.magazine &&
+      (weapon.loadedQuantity <= 0 || typeID === plan.typeID));
+    if (loading.length) {
       try {
-        dogma.Handle_LoadAmmo([fit.shipID, modules.map(({ module }) => module.itemID),
-          cargoStacks(loadTypeID).map((stack) => stack.itemID), fit.shipID], session);
+        dogma.Handle_LoadAmmo([fit.shipID, loading.map(({ module }) => module.itemID),
+          cargoStacks(typeID).map((stack) => stack.itemID), fit.shipID], session);
       } catch (error) {
         return { success: false, spent, message: "Dogma refused docked ammunition loading: " + String(error.message || error) };
       }
     }
+    reservedCargo.set(typeID, (reservedCargo.get(typeID) || 0) + modules.reduce((sum, weapon) => sum + weapon.magazine, 0));
+    for (const id of new Set([plan.typeID, typeID])) demand.clearReplenishment(bot.characterID, id);
   }
   if (readAmmo(bot, fit).some((entry) => !(entry.loadedQuantity > 0))) {
     return { success: false, spent, message: "Dogma has not confirmed the loaded combat ammunition." };
@@ -363,7 +396,7 @@ function reloadPveWeapon(dogma, session, weapon, attempt, now) {
     : { status: "waiting", attempt: { chargeTypeID: typeID, retryAt: now + 5_000 } };
 }
 module.exports = {
-  readPveAmmo, supplyPveAmmo, reloadPveWeapon, selectCheapestCompatibleCharges,
+  readPveAmmo, supplyPveAmmo, reloadPveWeapon, selectCheapestCompatibleCharges, compatibleWeaponCharges,
   listMaterialDemand,
   supplyIndustryBots,
 };
