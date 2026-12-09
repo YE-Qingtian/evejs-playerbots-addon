@@ -602,7 +602,8 @@ const MINING_STAGES_TO_JOIN = new Set(["to-home", "undock", "to-belt", "mining"]
 const COMBAT_STAGES_TO_JOIN = new Set(["to-home", "to-system", "undock"]);
 const humanMiningGuards = new Map();
 function supportsCombatFleet(operation) {
-  return operation?.kind === "combat" && (!operation.siteInstanceID || Number(operation.siteDifficulty) > 1);
+  return operation?.kind === "combat" && !operation.miningEscortGroupKey &&
+    (!operation.siteInstanceID || Number(operation.siteDifficulty) > 1);
 }
 // Escorts come from corpmates up to this many jumps from the hauler.
 const ESCORT_RECRUIT_JUMPS = 3;
@@ -642,6 +643,7 @@ function availableForFleet(bot) {
   if (!id || bot.status === "paused" || bot.autonomyPaused === true) return false;
   if (enrolled.has(id) || botFleetForCommander(id)) return false;
   if (deps.fleetRuntime().getFleetForCharacter(id)) return false;
+  if (require("./playerBotMiningEscortRuntime").isPreferredGuardWaiting(id)) return false;
   return isConnected(id);
 }
 
@@ -1198,6 +1200,28 @@ function leaveBotFleet(entry, characterID, reason) {
     warn(`could not release ${characterID} from ${entry.name}: ${error.message}`);
   }
   memberState(characterID).note = reason;
+}
+
+function releaseForMiningEscort(bot) {
+  const id = positive(bot.characterID);
+  const fleet = deps.fleetRuntime().getFleetForCharacter(id);
+  const entry = fleet && botFleets.get(fleet.fleetID);
+  if (fleet && !entry) return;
+  if (entry?.commanderID === id) disbandBotFleet(entry, "the commander is assigned to mining cover");
+  else if (entry) {
+    leaveBotFleet(entry, id, "Released to cover a mining order.");
+    wake(id);
+  }
+  const operations = deps.operations();
+  const op = operations.getOperation(id);
+  const character = readCharacter(id);
+  const docked = positive(character.stationID || character.structureID);
+  if (!op || !["active", "holding"].includes(op.status)) return;
+  if (op.kind === "fleet-duty" && entry ||
+      docked && op.kind === "combat" && !op.miningEscortGroupKey && !op.siteInstanceID &&
+      !op.defensiveTargetID && !op.pendingCombatAction && COMBAT_STAGES_TO_JOIN.has(op.stage)) {
+    operations.stopOperation(bot.characterName);
+  }
 }
 
 // ------------------------------------------------------------ reconcile tick
@@ -3315,6 +3339,7 @@ module.exports = {
   // Shared with playerBotFightBackRuntime: the same guns, launchers and reach.
   _combatKit: { fireWeapons, weaponModules, weaponReach, useFighters },
   disbandAllBotFleets,
+  releaseForMiningEscort,
   FLEET_TYPES,
   advanceFleetDuty,
   commanderShouldWait,

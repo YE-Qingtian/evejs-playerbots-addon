@@ -284,6 +284,12 @@ function homeSecurityAllowsStaging(bot, systemID, sameCorporation) {
     sameCorporation && home.jumpsBetween(headquarters.systemID, systemID) <= home.securityRangeJumps());
 }
 
+function isPreferredGuardWaiting(characterID) {
+  return require("./playerBotOperationRuntime").listActiveOperationRecords().some(operation =>
+    operation.kind === "mine" && operation.guardedBeltID && ["to-home", "undock"].includes(operation.stage) &&
+    operation.preferredEscortIDs?.includes(Number(characterID)));
+}
+
 function ensureMiningEscort(miner, miningOperation) {
   const operationRuntime = require("./playerBotOperationRuntime");
   const systemID = positiveID(miningOperation.miningEscortSystemID) || systemIDForStation(miningOperation.homeStationID);
@@ -336,7 +342,6 @@ function ensureMiningEscort(miner, miningOperation) {
   for (const bot of bots) {
     if (!bot || Number(bot.characterID) === Number(miner.characterID) || !ESCORT_SPECIALTIES.has(bot.specialty) ||
         bot.status === "paused" || bot.autonomyPaused === true) continue;
-    if (activeByCharacter.has(Number(bot.characterID))) continue;
     if (require("./playerBotLocalDefenseAdapter").hasLease(bot.characterID) ||
         require("./playerBotInterruptRuntime").hasPending(bot.characterID) ||
         require("./playerBotInterruptRuntime").isBusy(bot.characterID)) continue;
@@ -357,8 +362,11 @@ function ensureMiningEscort(miner, miningOperation) {
     if (contribution <= 0) continue;
     const route = responseRoute(bot, systemID);
     if (!route || route.success !== true) continue;
+    const preferred = miningOperation.preferredEscortIDs?.includes(Number(bot.characterID)) === true;
+    if (preferred) require("./playerBotFleetCommandRuntime").releaseForMiningEscort(bot);
+    if (activeByCharacter.has(Number(bot.characterID))) continue;
     candidates.push({ bot, fitTier, contribution, sameCorporation: Number(bot.corporationID) === minerCorporationID,
-      preferred: miningOperation.preferredEscortIDs?.includes(Number(bot.characterID)) === true,
+      preferred,
       hops: Number(route.hops) || 0 });
   }
   candidates.sort((left, right) => Number(right.preferred) - Number(left.preferred) || left.hops - right.hops ||
@@ -414,6 +422,7 @@ function departureCovered(operation) {
 
 module.exports = {
   departureCovered, hullStrength, escortDemand, hasEnoughEscorts, escortContribution,
+  isPreferredGuardWaiting,
   ensureMiningEscort,
   findPendingMiningEscortRequest,
   getEscortState,

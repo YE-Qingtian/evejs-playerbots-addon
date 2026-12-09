@@ -9021,6 +9021,7 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
   if (operation.miningDispatch) record(operation, operation.miningDispatch.reason);
   record(operation, `Mining from ${homeStationID}${miningSystemID ? ` (belts in system ${miningSystemID}, ${miningJumps} jump(s) away)` : ""}: ${trips} trip(s)${operation.refine ? "; ore will be reprocessed" : ""}${operation.sell ? "; output will be sold or listed" : "; output will stay in the personal hangar"}.`);
   saveOperation(operation);
+  if (guardedBeltID) wakeThreatenedBot(bot.characterID, "operator-directed mining cover");
   return { success: true, operation, message: `${bot.characterName} will mine from ${homeStationID} for ${trips} trip(s)${operation.refine ? " and reprocess the ore" : ""}${operation.sell ? " and sell or list the output" : "; output will remain in the personal hangar"} (operation ${operation.operationID}).` };
 }
 
