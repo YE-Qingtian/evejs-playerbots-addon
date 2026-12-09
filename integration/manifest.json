@@ -1261,8 +1261,8 @@
     },
     "server/src/services/playerbots/playerBotMiningEscortRuntime.js": {
       "baseSha256": null,
-      "sourceSha256": "9faf482e9bcd1f05512ce2f9c5639d2043d39602f526c3eacd763358ba04a617",
-      "overlaySha256": "9faf482e9bcd1f05512ce2f9c5639d2043d39602f526c3eacd763358ba04a617",
+      "sourceSha256": "1e11c5f88d695237587b8264e39cb8b9372d3f6ffe65bfc47753218622cc0ec2",
+      "overlaySha256": "1e11c5f88d695237587b8264e39cb8b9372d3f6ffe65bfc47753218622cc0ec2",
       "subsystem": "playerbots-core"
     },
     "server/src/services/playerbots/playerBotModuleOnlineRuntime.js": {

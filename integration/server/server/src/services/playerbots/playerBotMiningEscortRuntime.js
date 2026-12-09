@@ -478,8 +478,11 @@ function departureCovered(operation) {
   for (const guard of guards) {
     const state = getSingleEscortState(operation, guard.characterID);
     if (!state.onGrid || state.destroyed) continue;
+    // Use the capability validated when the escort was assigned. Recomputing
+    // it here with reserve requirements can zero out a guard who is already
+    // on the belt and engaging, cancelling a departure it actually covers.
     const profile = guard.miningEscortCapability
-      ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile({ characterID: guard.characterID }, { requireReserve: true })
+      ? { capability: guard.miningEscortCapability }
       : { hullTypeID: readCharacter(guard.characterID).shipTypeID, maxSiteDifficulty: guard.miningEscortFitTier };
     coverage += escortContribution(operation, miningEscortSystemID, profile);
   }
