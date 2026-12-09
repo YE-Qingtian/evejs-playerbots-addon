@@ -310,3 +310,75 @@ test("faction buyback plan prices modules/charges at the v2 Jita ask and applies
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("faction buyback dynamic mode starts shelf-empty and conversion never wipes relisted stock", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jita-buyback-dynamic-"));
+  try {
+    const setup = (dir) => {
+      fs.mkdirSync(dir, { recursive: true });
+      const { dbPath } = buildTempMarketDb(dir);
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        INSERT INTO manifest VALUES ('manifest_json', '{"selection_mode":"tq_station_seed_liquidity_iron_man"}');
+        CREATE TABLE market_orders (order_id INTEGER PRIMARY KEY, type_id INTEGER, station_id INTEGER, quantity INTEGER);
+        INSERT INTO market_orders VALUES (45, 34, 60003760, 9);
+      `);
+      const insType = db.prepare("INSERT INTO market_types VALUES (?, ?, ?, 1, ?, 'Group', ?, 1.0, 1, 1)");
+      insType.run(1001, 60, 7, "Faction Module", 0);
+      insType.run(1002, 61, 7, "Deadspace Module", 0);
+      db.close();
+      return dbPath;
+    };
+    const planFile = path.join(tmpDir, "buyback-plan.json");
+    fs.writeFileSync(planFile, JSON.stringify({
+      stationID: 60003760,
+      lines: [
+        { typeID: 1001, name: "Faction Module", categoryID: 7, metaGroupID: 4, metaName: "faction", buyPrice: 1000, relistPrice: 1010 },
+        { typeID: 1002, name: "Deadspace Module", categoryID: 7, metaGroupID: 5, metaName: "deadspace", buyPrice: 2000, relistPrice: 2020 },
+      ],
+      missingPrices: [],
+    }), "utf8");
+    const run = (dbPath, args) => JSON.parse(execFileSync(pythonBin(), [SCRIPT_PATH, dbPath, ...args], { encoding: "utf8" }));
+
+    // Fresh dynamic apply: buy orders only, no shelf rows.
+    const dynDb = setup(path.join(tmpDir, "dyn"));
+    const dyn = run(dynDb, ["--faction-buyback-plan", planFile, "--faction-buyback-dynamic", "--apply"]);
+    assert.equal(dyn.dynamic, true);
+    assert.equal(dyn.stockRowsWritten, 0);
+    assert.equal(dyn.buyRowsWritten, 2);
+    let db = new DatabaseSync(dynDb, { readOnly: true });
+    assert.equal(db.prepare("SELECT * FROM seed_stock WHERE station_id = 60003760 AND type_id = 1001").get(), undefined);
+    assert.equal(db.prepare("SELECT price FROM seed_buy_orders WHERE station_id = 60003760 AND type_id = 1001").get().price, 1000);
+    db.close();
+    // Simulate the daemon relist hook after a fill of 10.
+    db = new DatabaseSync(dynDb);
+    db.exec("UPDATE seed_buy_orders SET quantity = quantity - 10 WHERE station_id = 60003760 AND type_id = 1001");
+    db.exec("INSERT INTO seed_stock VALUES (60003760, 30000142, 20000020, 10000002, 1001, 1010, 10, 10, 1, '2026-12-09T00:00:00Z')");
+    db.close();
+    assert.equal(run(dynDb, ["--faction-buyback-dynamic", "--apply"]).alreadyDynamic, true);
+    db = new DatabaseSync(dynDb, { readOnly: true });
+    assert.equal(db.prepare("SELECT quantity FROM seed_stock WHERE station_id = 60003760 AND type_id = 1001").get().quantity, 10);
+    db.close();
+
+    // Static book converts once: shelf rows deleted, buys intact, rerun no-op.
+    const staticDb = setup(path.join(tmpDir, "static"));
+    assert.equal(run(staticDb, ["--faction-buyback-plan", planFile, "--apply"]).stockRowsWritten, 2);
+    const converted = run(staticDb, ["--faction-buyback-dynamic", "--apply"]);
+    assert.equal(converted.alreadyDynamic, false);
+    assert.equal(converted.stockRowsDeleted, 2);
+    db = new DatabaseSync(staticDb, { readOnly: true });
+    assert.equal(db.prepare("SELECT * FROM seed_stock WHERE station_id = 60003760 AND type_id = 1001").get(), undefined);
+    assert.equal(db.prepare("SELECT price FROM seed_buy_orders WHERE station_id = 60003760 AND type_id = 1002").get().price, 2000);
+    db.close();
+    db = new DatabaseSync(staticDb);
+    db.exec("INSERT INTO seed_stock VALUES (60003760, 30000142, 20000020, 10000002, 1001, 1010, 7, 7, 1, '2026-12-09T00:00:00Z')");
+    db.close();
+    assert.equal(run(staticDb, ["--faction-buyback-dynamic", "--apply"]).alreadyDynamic, true);
+    db = new DatabaseSync(staticDb, { readOnly: true });
+    assert.equal(db.prepare("SELECT quantity FROM seed_stock WHERE station_id = 60003760 AND type_id = 1001").get().quantity, 7);
+    assert.equal(db.prepare("SELECT quantity FROM market_orders WHERE order_id = 45").get().quantity, 9);
+    db.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1030,8 +1030,9 @@ function planCorporation(corporationID, options = {}) {
       for (const [blueprintTypeID, runs] of copyRuns) {
         const hit = byBlueprint.get(positive(blueprintTypeID));
         if (!hit || !isBuildable(hit.root) || !buybackPolicy.isFactionBuybackType(hit.productTypeID)) continue;
+        const bid = Number(economy.getJitaBidPrice && economy.getJitaBidPrice(hit.productTypeID)) || 0;
         const reference = Number(economy.getJitaReferencePrice(hit.productTypeID)) || 0;
-        const buyPrice = reference > 0 ? reference / 1.01 : 0;
+        const buyPrice = bid > 0 ? bid : reference / 1.01;
         if (!(buyPrice > 0)) continue;
         let perRun = 1;
         try {

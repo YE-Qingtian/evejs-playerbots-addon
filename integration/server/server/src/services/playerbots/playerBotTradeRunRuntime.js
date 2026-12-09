@@ -773,6 +773,11 @@ function factionBuybackMinValue() {
 function buybackUnitPrice(typeID) {
   try {
     const economy = deps.economy();
+    // The buyback book itself is the price: the infinite seed bid at Jita.
+    // (Shelf stock turns over dynamically now, so reference/1.01 is only a
+    // fallback for books still carrying static stock.)
+    const bid = Number(economy.getJitaBidPrice && economy.getJitaBidPrice(typeID)) || 0;
+    if (bid > 0) return Math.floor(bid * 100) / 100;
     const reference = Number(economy.getJitaReferencePrice(typeID)) || 0;
     return reference > 0 ? Math.floor((reference / 1.01) * 100) / 100 : 0;
   } catch (_) {

@@ -87,6 +87,7 @@ BUYBACK_META_GROUPS = {3: "storyline", 4: "faction", 5: "deadspace", 6: "officer
 BUYBACK_CATEGORY_IDS = (7, 8)
 BUYBACK_RELIST_MULTIPLIER = 1.01
 BUYBACK_RECEIPT_KEY = "villager_jita_buyback_01"
+BUYBACK_DYNAMIC_KEY = "villager_jita_buyback_dynamic_at"
 
 
 def round_isk(value: float) -> float:
@@ -702,7 +703,7 @@ def plan_faction_buyback(market_db: Path, static_data: Path, tq_snapshot: Path) 
     }
 
 
-def apply_faction_buyback(market_db: Path, plan: dict) -> dict:
+def apply_faction_buyback(market_db: Path, plan: dict, dynamic: bool = False) -> dict:
     if plan.get("stationID") != JITA_STATION_ID:
         raise ValueError("The faction buyback plan must use Jita 4-4")
     lines = [line for line in plan.get("lines", []) if line.get("buyPrice") is not None]
@@ -761,19 +762,23 @@ def apply_faction_buyback(market_db: Path, plan: dict) -> dict:
             now = datetime.now(timezone.utc).isoformat()
             for line in lines:
                 type_id = line["typeID"]
-                db.execute(
-                    """INSERT INTO seed_stock
-                       (station_id, solar_system_id, constellation_id, region_id, type_id,
-                        price, quantity, initial_quantity, price_version, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                       ON CONFLICT(station_id, type_id) DO UPDATE SET
-                         price = excluded.price, quantity = excluded.quantity,
-                         initial_quantity = excluded.initial_quantity, updated_at = excluded.updated_at,
-                         price_version = seed_stock.price_version + (seed_stock.price <> excluded.price)""",
-                    (JITA_STATION_ID, JITA_SYSTEM_ID, JITA_CONSTELLATION_ID, JITA_REGION_ID,
-                     type_id, line["relistPrice"], INFINITE_QUANTITY, INFINITE_QUANTITY, now),
-                )
-                stock_written += 1
+                if not dynamic:
+                    # Static shelf: infinite stock up front. Dynamic books
+                    # start with no shelf rows; the market daemon's buyback
+                    # relist hook adds stock as buy orders fill.
+                    db.execute(
+                        """INSERT INTO seed_stock
+                           (station_id, solar_system_id, constellation_id, region_id, type_id,
+                            price, quantity, initial_quantity, price_version, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                           ON CONFLICT(station_id, type_id) DO UPDATE SET
+                             price = excluded.price, quantity = excluded.quantity,
+                             initial_quantity = excluded.initial_quantity, updated_at = excluded.updated_at,
+                             price_version = seed_stock.price_version + (seed_stock.price <> excluded.price)""",
+                        (JITA_STATION_ID, JITA_SYSTEM_ID, JITA_CONSTELLATION_ID, JITA_REGION_ID,
+                         type_id, line["relistPrice"], INFINITE_QUANTITY, INFINITE_QUANTITY, now),
+                    )
+                    stock_written += 1
                 db.execute(
                     """INSERT INTO seed_buy_orders
                        (station_id, solar_system_id, constellation_id, region_id, type_id,
@@ -796,6 +801,8 @@ def apply_faction_buyback(market_db: Path, plan: dict) -> dict:
             db.execute("INSERT INTO manifest VALUES (?, ?)", (
                 BUYBACK_RECEIPT_KEY, json.dumps({"fingerprint": fingerprint, "appliedAt": now}),
             ))
+            if dynamic:
+                db.execute("INSERT OR REPLACE INTO manifest VALUES (?, ?)", (BUYBACK_DYNAMIC_KEY, now))
         for line in lines:
             type_id = line["typeID"]
             stock = db.execute(
@@ -811,9 +818,15 @@ def apply_faction_buyback(market_db: Path, plan: dict) -> dict:
                    WHERE station_id = ? AND type_id = ?""",
                 (JITA_STATION_ID, type_id),
             ).fetchone()
+            if dynamic:
+                stock_bad = stock is not None and (
+                    stock[0] != line["relistPrice"] or not 0 <= stock[1] <= INFINITE_QUANTITY)
+            else:
+                stock_bad = (
+                    not stock or stock[0] != line["relistPrice"] or stock[2] != INFINITE_QUANTITY
+                    or not 0 <= stock[1] <= INFINITE_QUANTITY)
             if (
-                not stock or stock[0] != line["relistPrice"] or stock[2] != INFINITE_QUANTITY
-                or not 0 <= stock[1] <= INFINITE_QUANTITY
+                stock_bad
                 or not buy or buy[0] != line["buyPrice"] or buy[2] != INFINITE_QUANTITY
                 or not 0 <= buy[1] <= INFINITE_QUANTITY
                 or registered != (line["buyPrice"], line["relistPrice"])
@@ -822,7 +835,66 @@ def apply_faction_buyback(market_db: Path, plan: dict) -> dict:
         if before != {name: digest(db.execute(sql)) for name, sql in protected.items()}:
             raise RuntimeError("The buyback overlay changed stock or orders outside its declared scope")
     return {"fingerprint": fingerprint, "stockRowsWritten": stock_written, "buyRowsWritten": buy_written,
-            "buybackTypes": len(lines), "protectedBook": before}
+            "buybackTypes": len(lines), "dynamic": dynamic, "protectedBook": before}
+
+
+def apply_faction_buyback_dynamic(market_db: Path) -> dict:
+    """Convert a static buyback book to dynamic relist-on-fill, once.
+
+    Deletes the pre-seeded Jita shelf rows for buyback types; the market
+    daemon recreates them from actual buyback fills. A manifest marker makes
+    reruns no-ops so stock accumulated from real fills is never wiped.
+    """
+    def digest(rows):
+        result = hashlib.sha256()
+        for row in rows:
+            result.update(json.dumps(row, separators=(",", ":"), ensure_ascii=True).encode())
+            result.update(b"\n")
+        return result.hexdigest()
+
+    uri = market_db.resolve().as_uri() + "?mode=rw"
+    with sqlite3.connect(uri, uri=True, timeout=30) as db:
+        db.execute("BEGIN IMMEDIATE")
+        receipt = db.execute("SELECT value FROM manifest WHERE key = ?", (BUYBACK_RECEIPT_KEY,)).fetchone()
+        if not receipt:
+            raise ValueError("No faction buyback plan has been applied to this book")
+        marker = db.execute("SELECT value FROM manifest WHERE key = ?", (BUYBACK_DYNAMIC_KEY,)).fetchone()
+        if marker:
+            return {"alreadyDynamic": True, "stockRowsDeleted": 0, "appliedAt": marker[0]}
+        has_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'faction_buyback_seed_types'"
+        ).fetchone()
+        if not has_table:
+            raise ValueError("The faction buyback manifest table is missing")
+        type_ids = [row[0] for row in db.execute(
+            "SELECT type_id FROM faction_buyback_seed_types WHERE station_id = ?", (JITA_STATION_ID,))]
+        if not type_ids:
+            raise ValueError("The faction buyback manifest table is empty")
+
+        db.execute("CREATE TEMP TABLE buyback_dyn_scope(type_id INTEGER PRIMARY KEY)")
+        db.executemany("INSERT INTO buyback_dyn_scope VALUES (?)", ((t,) for t in type_ids))
+        protected = {
+            "playerOrders": "SELECT * FROM market_orders ORDER BY order_id",
+            "otherStock": """SELECT * FROM seed_stock WHERE station_id <> 60003760
+                OR type_id NOT IN (SELECT type_id FROM buyback_dyn_scope) ORDER BY station_id, type_id""",
+            "buybacks": "SELECT * FROM seed_buy_orders ORDER BY station_id, type_id",
+        }
+        before = {name: digest(db.execute(sql)) for name, sql in protected.items()}
+        now = datetime.now(timezone.utc).isoformat()
+        deleted = db.execute(
+            """DELETE FROM seed_stock WHERE station_id = ?
+               AND type_id IN (SELECT type_id FROM buyback_dyn_scope)""",
+            (JITA_STATION_ID,),
+        ).rowcount
+        for type_id in type_ids:
+            refresh_summary_row(db, "system_seed_summaries", "solar_system_id", JITA_SYSTEM_ID, type_id, now)
+            refresh_summary_row(db, "region_summaries", "region_id", JITA_REGION_ID, type_id, now)
+        db.execute("INSERT INTO manifest VALUES (?, ?)", (BUYBACK_DYNAMIC_KEY, now))
+        if before != {name: digest(db.execute(sql)) for name, sql in protected.items()}:
+            raise RuntimeError("The dynamic conversion changed stock or orders outside its declared scope")
+        db.commit()
+    return {"alreadyDynamic": False, "stockRowsDeleted": int(deleted),
+            "buybackTypes": len(type_ids), "appliedAt": now}
 
 
 def main() -> None:
@@ -838,17 +910,23 @@ def main() -> None:
     @click.option("--villager-plan", type=click.Path(exists=True, dir_okay=False, path_type=Path))
     @click.option("--faction-buyback-static-data", type=click.Path(exists=True, file_okay=False, path_type=Path))
     @click.option("--faction-buyback-plan", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+    @click.option("--faction-buyback-dynamic", is_flag=True)
     @click.option("--mineral-quantity", type=click.IntRange(min=1), default=100_000, show_default=True)
     @click.option("--ammo-quantity", type=click.IntRange(min=1), default=10_000, show_default=True)
     @click.option("--drone-quantity", type=click.IntRange(min=1), default=100, show_default=True)
     def cli(market_db, price_manifest, tq_snapshot, apply, as_json, villager_static_data, villager_plan,
-            faction_buyback_static_data, faction_buyback_plan,
+            faction_buyback_static_data, faction_buyback_plan, faction_buyback_dynamic,
             mineral_quantity, ammo_quantity, drone_quantity):
+        if faction_buyback_dynamic and not faction_buyback_plan:
+            if not apply or faction_buyback_static_data or villager_plan or villager_static_data:
+                raise click.UsageError("Convert with --faction-buyback-dynamic --apply and no plan/static-data options.")
+            click.echo(json.dumps(apply_faction_buyback_dynamic(market_db), indent=2))
+            return
         if faction_buyback_plan:
             if not apply or faction_buyback_static_data or villager_plan or villager_static_data:
                 raise click.UsageError("Apply the reviewed --faction-buyback-plan with --apply, without generating a new plan.")
             buyback = json.loads(faction_buyback_plan.read_text(encoding="utf-8-sig"))
-            click.echo(json.dumps(apply_faction_buyback(market_db, buyback), indent=2))
+            click.echo(json.dumps(apply_faction_buyback(market_db, buyback, dynamic=faction_buyback_dynamic), indent=2))
             return
         if faction_buyback_static_data:
             if apply or not tq_snapshot or villager_plan or villager_static_data:
