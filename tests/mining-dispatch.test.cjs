@@ -2,7 +2,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { netDemand, rankTrip } = require("../integration/server/server/src/services/playerbots/playerBotMiningDispatch");
+const { netDemand, rankTrip, mergeDanger } = require("../integration/server/server/src/services/playerbots/playerBotMiningDispatch");
 
 test("material reservations are counted once and only imminent receipts reduce demand", () => {
   const demand = netDemand([
@@ -23,6 +23,17 @@ test("a trip scores complementary outputs, available cheap lots, reservations an
   assert.ok(second.score > first.score);
   assert.equal(rankTrip({ ...mixed, available: 0 }, demand, market, mining, 0), null);
   assert.ok(rankTrip({ ...mixed, travelSeconds: 300 }, demand, market, mining, 0).score < first.score);
+});
+
+test("danger timestamps merge newest-first across stale and fresh records", () => {
+  // A just-cancelled trip writes the newest report; a stale durable record
+  // still carries an older one. Dispatch must see the newest so the belt
+  // stays excluded instead of being re-picked seconds later.
+  assert.deepEqual(
+    mergeDanger({ 40154158: 1000 }, { 40154158: 5000, 40009866: 3000 }, null, { 40009866: 2000 }),
+    { 40154158: 5000, 40009866: 3000 },
+  );
+  assert.deepEqual(mergeDanger(undefined, {}), {});
 });
 
 test("the production base and allowed direct neighbors are the only mining systems", () => {

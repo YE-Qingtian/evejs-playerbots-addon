@@ -50,6 +50,40 @@ const LEGACY_PI_EXPORT_RECOVERY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 // Bots sell at their own hub, never in Jita (see playerBotEconomyRuntime).
 const DEFAULT_MARKET_STATION_ID = require("./playerBotEconomyRuntime").BOT_HUB_STATION_ID;
 const BELT_DANGER_MS = 30 * 60 * 1000;
+// In-memory per-pilot memory of dangerous belts. The durable operation row
+// can lag a just-finished operation's last writes (async flush), which let
+// mining dispatch re-pick a belt moments after its trip was cancelled for
+// lack of an escort. Every save merges its dangerousBelts here first, and
+// dispatch planning merges this memory with the previous operation record.
+const beltDangerByCharacter = new Map();
+
+function rememberBeltDanger(characterID, dangerousBelts) {
+  const id = normalizePositiveInteger(characterID);
+  if (!id || !dangerousBelts || typeof dangerousBelts !== "object") return;
+  let remembered = beltDangerByCharacter.get(id);
+  if (!remembered) { remembered = {}; beltDangerByCharacter.set(id, remembered); }
+  for (const [beltID, at] of Object.entries(dangerousBelts)) {
+    const value = Number(at) || 0;
+    if (value > 0) remembered[beltID] = Math.max(Number(remembered[beltID]) || 0, value);
+  }
+}
+
+function dangerousBeltsFor(characterID, ...records) {
+  const id = normalizePositiveInteger(characterID);
+  let merged = {};
+  try { merged = require("./playerBotMiningDispatch").mergeDanger(merged, beltDangerByCharacter.get(id), ...records); }
+  catch (_) {
+    for (const source of [beltDangerByCharacter.get(id), ...records]) {
+      if (!source || typeof source !== "object") continue;
+      for (const [beltID, at] of Object.entries(source)) {
+        const value = Number(at) || 0;
+        if (value > 0) merged[beltID] = Math.max(Number(merged[beltID]) || 0, value);
+      }
+    }
+  }
+  if (id) beltDangerByCharacter.set(id, merged);
+  return merged;
+}
 const MINING_ESCORT_DISPATCH_RANGE_METERS = 250_000;
 const MINING_ESCORT_MAX_RESPONSE_WAIT_MS = 150_000;
 const ACTIVE_STATUSES = new Set(["active", "holding"]);
@@ -484,6 +518,7 @@ function prepareSaveOperation(operation, options = {}) {
       if (archiveSupersededOperation(previous, nextID, previous.kind, options)) historyDirty = true;
     }
   }
+  rememberBeltDanger(operation.characterID, operation.dangerousBelts);
   const savedRecord = writeOperationRecord(operation, options);
   if (terminal) {
     try {
@@ -1988,9 +2023,13 @@ async function advanceMining(operation, bot) {
             ? operation.guardedBeltID ? 12 : 8 : 4) * 60_000;
           if (Date.now() - operation.miningEscortStaging > escortTravelLimit) {
             if (!operation.guardedBeltID) {
-              // Lack of a guard does not establish that the belt is unsafe.
+              // Lack of a guard does not establish that the belt is unsafe,
+              // but re-picking it seconds later only repeats the failed wait.
+              // Keep it out of dispatch for a short cooling period; the
+              // timestamp is remembered in memory as soon as this operation
+              // is saved, whether or not its durable write has flushed yet.
               operation.dangerousBelts = { ...operation.dangerousBelts,
-                [belt.itemID]: Date.now() - BELT_DANGER_MS + 5 * 60_000 };
+                [belt.itemID]: Date.now() - BELT_DANGER_MS + 15 * 60_000 };
             }
             operation.noOpportunity = true;
             return finishDurable(operation, `Mining departure cancelled: no validated escort of sufficient strength reached the belt (tier ${tier}).`);
@@ -2073,6 +2112,20 @@ async function advanceMining(operation, bot) {
       record(operation, `Security escort ${escortState.characterName || operation.escortCharacterName || escortState.characterID} was destroyed; the miner is returning to station.`);
       await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
       return { delayMs: STEP_DELAY_MS };
+    }
+    // Register this belt with the escort group (adopting a cover already
+    // working the belt) so shared-cover checks and the escort's stay/return
+    // decision see every miner here, not only the one whose departure was
+    // staged. High-sec belts only attach to an existing cover; a new escort
+    // is started on threat, below.
+    if ((operation.miningDispatch || operation.guardedBeltID) && Number(operation.beltID) > 0) {
+      const escortSystemID = Number(operation.miningEscortSystemID || operation.miningDispatch?.systemID || state.systemID) || 0;
+      const expectedKey = escortRuntime.getMiningEscortGroupKey(escortSystemID, operation.beltID);
+      if (expectedKey && String(operation.miningEscortGroupKey || "") !== expectedKey) {
+        const tier = escortRuntime.getRequiredSecurityFitTier(escortSystemID);
+        const registered = escortRuntime.ensureMiningEscort(bot, operation, { registerOnly: tier < 3 });
+        if (registered.changed) await saveOperationDurable(operation);
+      }
     }
     let ratStrength = 0;
     const visiblePirateNpcCount = state.inSpace && typeof space.getNearbyPirateNpcCount === "function"
@@ -8872,13 +8925,26 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
             const stats = miningDogma.buildMiningModuleSnapshot({ characterID: bot.characterID, shipItem, moduleItem, fittedItems });
             if (stats?.durationMs > 0) rates[family] = (rates[family] || 0) + stats.miningAmountM3 * 1000 / stats.durationMs;
           }
+          const escortChecks = new Map();
           dispatch = require("./playerBotMiningDispatch").planTrip(bot, plan, {
             origin: stationSystemID(homeID), capacity: getInventory().getCargoCapacity(bot).free,
             rates,
             workSeconds: DEFAULT_MINING_TRIP_MS / 1000, handlingSeconds: 240,
             hullValue: Number(require("../inventory/itemTypeRegistry").resolveItemByTypeID(character.shipTypeID)?.basePrice) || 0,
             refiningContext: refinement.data, reserve: chain.miningReserve(),
-            operations: listActiveOperationRecords(), danger: last?.dangerousBelts,
+            operations: listActiveOperationRecords(),
+            danger: dangerousBeltsFor(bot.characterID, last?.dangerousBelts),
+            // Low/null-sec belts are only worth dispatching when a validated
+            // escort could actually cover them; otherwise the trip would
+            // wait out its staging timeout and cancel.
+            escortAvailable: (systemID, beltID) => {
+              const key = `${systemID}:${beltID}`;
+              if (!escortChecks.has(key)) {
+                escortChecks.set(key, require("./playerBotMiningEscortRuntime")
+                  .hasAvailableEscort(bot, systemID, beltID, listActiveOperationRecords()));
+              }
+              return escortChecks.get(key);
+            },
             iceEnabled: process.env.EVEJS_PLAYER_BOTS_DISPATCH_ICE === "1" && rates.ice > 0,
           });
           if (dispatch) {
@@ -8982,7 +9048,7 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
     ...(guardedOreGroupID && { guardedOreGroupID }),
     ...(requiredOreTypeID && { requiredOreTypeID }),
     ...(dispatch && { miningDispatch: dispatch, miningThreatPolicyVersion: 2,
-      dangerousBelts: peekOperation(bot.characterID)?.dangerousBelts || {} }),
+      dangerousBelts: dangerousBeltsFor(bot.characterID, peekOperation(bot.characterID)?.dangerousBelts) }),
     ...(miningSiteStationID && { miningSiteStationID }),
     maxTrips: trips,
     maxTripMs: DEFAULT_MINING_TRIP_MS,
@@ -9021,7 +9087,7 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
     );
   }
   if (operation.miningDispatch) record(operation, operation.miningDispatch.reason);
-  record(operation, `Mining from ${homeStationID}${miningSystemID ? ` (belts in system ${miningSystemID}, ${miningJumps} jump(s) away)` : ""}: ${trips} trip(s)${operation.refine ? "; ore will be reprocessed" : ""}${operation.sell ? "; output will be sold or listed" : "; output will stay in the personal hangar"}.`);
+  record(operation, `Mining from ${homeStationID}${miningSystemID ? ` (belts in system ${miningSystemID}, ${miningJumps} jump(s) away)` : ""}: ${trips} trip(s)${operation.refine ? "; ore will be reprocessed" : ""}${operation.depositToCorporation ? "; output will be deposited in the corporation hangar" : operation.sell ? "; output will be sold or listed" : "; output will stay in the personal hangar"}.`);
   saveOperation(operation);
   if (guardedBeltID) wakeThreatenedBot(bot.characterID, "operator-directed mining cover");
   return { success: true, operation, message: `${bot.characterName} will mine from ${homeStationID} for ${trips} trip(s)${operation.refine ? " and reprocess the ore" : ""}${operation.sell ? " and sell or list the output" : "; output will remain in the personal hangar"} (operation ${operation.operationID}).` };

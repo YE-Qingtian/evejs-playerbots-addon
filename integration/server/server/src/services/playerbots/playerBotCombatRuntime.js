@@ -1008,12 +1008,17 @@ function authorizeFleetAttackTarget(bot, target, scene) {
 function hasMiningEscortMembers(operation) {
   const groupKey = String(operation && operation.miningEscortGroupKey || "");
   if (!groupKey) return false;
-  return require("./playerBotOperationRecords").listReadOnlyActiveOperations(require("./playerBotOperationRuntime")).some((entry) =>
-    entry && entry.kind === "mine" && ["active", "holding"].includes(entry.status) &&
-    String(entry.miningEscortGroupKey || "") === groupKey &&
-    (["to-belt", "mining"].includes(entry.stage) ||
-      (entry.stage === "undock" && entry.miningEscortStaging)),
-  );
+  const beltID = Number(operation && operation.miningEscortBeltID) || 0;
+  return require("./playerBotOperationRecords").listReadOnlyActiveOperations(require("./playerBotOperationRuntime")).some((entry) => {
+    if (!entry || entry.kind !== "mine" || !["active", "holding"].includes(entry.status)) return false;
+    // Belt IDs are unique: a miner working this belt still counts as a group
+    // member even if it never registered the shared escort group key (for
+    // example a high-sec arrival that never staged an escort).
+    const sameBelt = beltID > 0 && Number(entry.beltID) === beltID;
+    return (String(entry.miningEscortGroupKey || "") === groupKey || sameBelt) &&
+      (["to-belt", "mining"].includes(entry.stage) ||
+        (entry.stage === "undock" && entry.miningEscortStaging));
+  });
 }
 
 function findWreckForTarget(scene, targetID, siteInstanceID = 0) {

@@ -4,6 +4,23 @@ function add(totals, typeID, units) {
   totals[typeID] = (totals[typeID] || 0) + (Number(units) || 0);
 }
 
+// Merge per-belt danger timestamps from several operation records, keeping
+// the newest report per belt. The live operation row can lag a just-finished
+// operation's durable write, so dispatch planning merges every source it has
+// (the previous operation record plus the operation runtime's in-memory
+// per-pilot danger memory) instead of trusting any single record.
+function mergeDanger(...sources) {
+  const merged = {};
+  for (const source of sources) {
+    if (!source || typeof source !== "object") continue;
+    for (const [beltID, at] of Object.entries(source)) {
+      const value = Number(at) || 0;
+      if (value > 0) merged[beltID] = Math.max(Number(merged[beltID]) || 0, value);
+    }
+  }
+  return merged;
+}
+
 function netDemand(jobs, reserve, held, inbound) {
   const committed = {};
   const urgent = {};
@@ -165,6 +182,13 @@ function planTrip(bot, plan, options) {
   function consider(route, site, rocks) {
     const rate = options.rates[site.kind];
     if (!(rate > 0)) return;
+    // Low/null-sec belts need a validated escort before the miner may depart.
+    // If no eligible security pilot is available for this belt, choosing it
+    // only burns a staging timeout and cancels the trip; pick another site.
+    if (typeof options.escortAvailable === "function") {
+      const tier = require("./playerBotMiningEscortRuntime").getRequiredSecurityFitTier(route.systemID);
+      if (tier >= 4 && !options.escortAvailable(route.systemID, site.siteID)) return;
+    }
     const groups = new Map();
     for (const [oreTypeID, quantity] of rocks) {
       const profile = profiles.getReprocessingProfile(oreTypeID);
@@ -255,4 +279,4 @@ function planTrip(bot, plan, options) {
   return { ...best, unlocks, reason: `Mine ${ore} at ${best.label} in ${world.getSolarSystemByID(best.systemID)?.name || best.systemID} (${best.hops} jumps). Estimated delivery in ${Math.ceil(best.seconds / 60)} min covers ${minerals}.${unlocks ? ` Materials could unblock ${unlocks} job(s).` : ""}` };
 }
 
-module.exports = { netDemand, rankTrip, planTrip, _testing: { allowedSystems } };
+module.exports = { netDemand, rankTrip, planTrip, mergeDanger, _testing: { allowedSystems } };

@@ -2210,6 +2210,15 @@ function chooseAssignment(bot, options = {}) {
   let chainWork = false;
   try { chainWork = bot.specialty === "industry" && require("./playerBotIndustryChainRuntime").shouldAssign(bot); } catch (_) { chainWork = false; }
   if (chainWork) return { kind: "industry-chain" };
+  // The builder gate is closed for this pilot (per-corporation builder cap
+  // or empty-shift cooldown). A pilot already flying a fitted mining hull is
+  // worth more in a belt than in another deferred production cycle, so mine
+  // first; dedicated mining-specialty pilots get the same path.
+  if (["industry", "mining"].includes(bot.specialty) &&
+      typeof operations.hasRoleShipFit === "function" && operations.hasRoleShipFit(bot, "mining")) {
+    const mining = chooseMiningAssignment(bot, options);
+    if (mining) return mining;
+  }
   if (!playerManaged && bot.specialty === "industry" && balance >= INDUSTRY_MIN_BALANCE &&
       !industryCycleNeedsManualReview(lastCycle) &&
       !industryCoolingDown(lastCycle)) {
@@ -2224,7 +2233,7 @@ function chooseAssignment(bot, options = {}) {
         ...(facility ? { facilityID: facility.facilityID } : {}) };
     }
   }
-  if (bot.specialty === "industry") {
+  if (["industry", "mining"].includes(bot.specialty)) {
     const mining = chooseMiningAssignment(bot, options);
     if (mining) return mining;
   }
@@ -3543,7 +3552,13 @@ async function runDirectorInternal(bots = [], options = {}) {
         builderWaits = bot.specialty === "industry" && corp > 0 && require("./playerBotCorpHangarRuntime")._isBotRun(corp) &&
           !require("./playerBotEngineeringRuntime").complexFor(corp);
       } catch (_) { builderWaits = false; }
-      for (const kind of builderWaits ? [] : fallbackKinds) {
+      // A builder-gated pilot flying a mining fit should still mine instead
+      // of sitting idle (fit-based, so a future dedicated mining specialty
+      // gets the same behaviour without another special case).
+      const kindsToTry = builderWaits
+        ? (typeof operationRuntime.hasRoleShipFit === "function" && operationRuntime.hasRoleShipFit(bot, "mining") ? ["mining"] : [])
+        : fallbackKinds;
+      for (const kind of kindsToTry) {
         let picked = null;
         if (kind === "gather") {
           try { const plan = require("./playerBotGatheringRuntime").chooseGathering(bot); picked = plan ? { kind: "gather", plan } : null; } catch (_) { picked = null; }

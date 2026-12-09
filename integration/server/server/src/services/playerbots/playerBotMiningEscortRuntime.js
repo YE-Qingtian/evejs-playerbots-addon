@@ -290,7 +290,7 @@ function isPreferredGuardWaiting(characterID) {
     operation.preferredEscortIDs?.includes(Number(characterID)));
 }
 
-function ensureMiningEscort(miner, miningOperation) {
+function ensureMiningEscort(miner, miningOperation, options = {}) {
   const operationRuntime = require("./playerBotOperationRuntime");
   const systemID = positiveID(miningOperation.miningEscortSystemID) || systemIDForStation(miningOperation.homeStationID);
   const beltID = positiveID(miningOperation.beltID);
@@ -338,6 +338,13 @@ function ensureMiningEscort(miner, miningOperation) {
 
   const minerCorporationID = Number(miner.corporationID) ||
     Number(readCharacter(miner.characterID).corporationID) || 0;
+  // Registration-only mode (used when a miner reaches a high-sec belt with no
+  // escort staged): record the belt group and adopt an escort already covering
+  // the belt, but never start a new escort operation for a belt that needs
+  // none until a threat actually appears.
+  if (options.registerOnly) {
+    return { assigned: false, destroyed: false, changed, requiredTier, groupKey, registered: true };
+  }
   const candidates = [];
   for (const bot of bots) {
     if (!bot || Number(bot.characterID) === Number(miner.characterID) || !ESCORT_SPECIALTIES.has(bot.specialty) ||
@@ -410,6 +417,57 @@ function ensureMiningEscort(miner, miningOperation) {
     shouldLog, reason: lastFailure };
 }
 
+// Whether any eligible escort could cover this belt if asked now. Mining
+// dispatch planning uses it to avoid sending miners to low/null-sec belts
+// nobody can cover: staging there would only time out and cancel the trip.
+// Eligibility mirrors ensureMiningEscort's candidate rules (same corporation
+// or alliance, validated fit for the tier, reachable within the response
+// window, and either free or already patrolling this exact belt).
+function hasAvailableEscort(minerBot, systemID, beltID, operations) {
+  const tier = getRequiredSecurityFitTier(systemID);
+  if (tier < 4) return true;
+  if (!minerBot || !positiveID(systemID)) return false;
+  const operationRuntime = require("./playerBotOperationRuntime");
+  const active = Array.isArray(operations) ? operations
+    : (typeof operationRuntime.listActiveOperationRecords === "function"
+      ? operationRuntime.listActiveOperationRecords() : []);
+  const byCharacter = new Map(active.map((entry) => [Number(entry && entry.characterID), entry]));
+  const minerCharacter = readCharacter(minerBot.characterID);
+  const minerCorporationID = Number(minerBot.corporationID) || Number(minerCharacter.corporationID) || 0;
+  const bots = require("./playerBotRuntime").listBots();
+  for (const bot of bots || []) {
+    if (!bot || Number(bot.characterID) === Number(minerBot.characterID) ||
+        !ESCORT_SPECIALTIES.has(bot.specialty) || bot.status === "paused" || bot.autonomyPaused === true) continue;
+    const character = readCharacter(bot.characterID);
+    if (Number(character.shipTypeID) === 670) continue;
+    if (Number(bot.corporationID) !== minerCorporationID &&
+        !(Number(character.allianceID) && Number(character.allianceID) === Number(minerCharacter.allianceID))) continue;
+    let busy = false;
+    try {
+      busy = require("./playerBotLocalDefenseAdapter").hasLease(bot.characterID) ||
+        require("./playerBotInterruptRuntime").hasPending(bot.characterID) ||
+        require("./playerBotInterruptRuntime").isBusy(bot.characterID);
+    } catch (_) { /* unknown lease state counts as available, as in ensureMiningEscort */ }
+    if (busy) continue;
+    try { if (require("./playerBotFleetCommandRuntime").isEnrolledInPersonFleet(bot.characterID)) continue; } catch (_) {}
+    const currentJob = byCharacter.get(Number(bot.characterID));
+    const sameBeltPatrol = Boolean(currentJob && currentJob.kind === "combat" && currentJob.mode === "security" &&
+      !currentJob.miningEscortGroupKey && Number(currentJob.beltID) === Number(beltID) &&
+      Number(currentJob.targetSystemID) === Number(systemID) && ["to-belt", "engage"].includes(currentJob.stage));
+    if (currentJob && !sameBeltPatrol) continue;
+    let profile = null;
+    let route = null;
+    try {
+      profile = getEscortFitProfile(bot, operationRuntime);
+      route = responseRoute(bot, systemID);
+    } catch (_) { continue; }
+    if (escortContribution({ miningRatStrength: 0, lastVisiblePirateNpcCount: 0 }, systemID, profile, tier) <= 0) continue;
+    if (!route || route.success !== true) continue;
+    return true;
+  }
+  return false;
+}
+
 function departureCovered(operation) {
   const { miningEscortSystemID, miningEscortGroupKey } = operation;
   const operations = require("./playerBotOperationRuntime");
@@ -431,7 +489,7 @@ function departureCovered(operation) {
 module.exports = {
   departureCovered, hullStrength, escortDemand, hasEnoughEscorts, escortContribution,
   isPreferredGuardWaiting,
-  ensureMiningEscort,
+  ensureMiningEscort, hasAvailableEscort,
   findPendingMiningEscortRequest,
   getEscortState,
   getMiningEscortGroupKey,
