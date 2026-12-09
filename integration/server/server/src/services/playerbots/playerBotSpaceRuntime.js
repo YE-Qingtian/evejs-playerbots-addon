@@ -2194,7 +2194,7 @@ async function mineNearestAsteroid(bot, miningModules, approachMeters, marketSta
   miningModules = lasers.online;
   const active = entity.activeModuleEffects instanceof Map ? entity.activeModuleEffects : new Map();
   const busyModules = miningModules.filter((module) => active.has(Number(module.itemID)));
-  const matchesOre = entry => entry?.state?.yieldKind === "ore" &&
+  const matchesOre = entry => entry?.state?.yieldKind === (options.yieldKind || "ore") &&
       (!options.requiredOreTypeID || Number(entry.state.yieldTypeID) === options.requiredOreTypeID) &&
       !((unmineableYield.get(`${bot.characterID}:${Number(entry.state.yieldTypeID) || 0}`) || 0) > Date.now()) &&
       (!options.missionInstanceID ||

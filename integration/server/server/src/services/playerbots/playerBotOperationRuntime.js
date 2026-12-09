@@ -1916,12 +1916,19 @@ async function advanceMining(operation, bot) {
     }
     const homeSystemID = miningSystemOf(operation);
     let moonField = null;
-    if (!operation.requiredOreTypeID) {
+    const dispatch = operation.miningDispatch;
+    if (!operation.requiredOreTypeID || dispatch?.moonFieldID) {
       try { moonField = require("./playerBotMoonMiningRuntime").fieldFor(bot, homeSystemID); } catch (_) { moonField = null; }
     }
-    const anomaly = moonField || operation.requiredOreTypeID ? null : pickMiningAnomaly(operation, homeSystemID, Date.now());
+    const anomaly = dispatch?.instanceID ? {
+      itemID: dispatch.siteID, instanceID: dispatch.instanceID, systemID: dispatch.systemID, label: dispatch.label,
+    } : moonField || operation.requiredOreTypeID ? null : pickMiningAnomaly(operation, homeSystemID, Date.now());
     const belts = worldData.getAsteroidBeltsForSystem(homeSystemID) || [];
-    const belt = moonField ? { itemID: moonField.rockID } : anomaly || pickBelt(operation);
+    const belt = dispatch ? (dispatch.moonFieldID
+      ? moonField?.extractionID === dispatch.moonFieldID && { itemID: moonField.rockID }
+      : anomaly || belts.find(entry => Number(entry.itemID) === Number(dispatch.siteID)))
+      : moonField ? { itemID: moonField.rockID } : anomaly || pickBelt(operation);
+    if (dispatch && !belt) return finishDurable(operation, "The assigned mining site is no longer available.");
     operation.moonFieldID = moonField ? moonField.extractionID : 0;
     if (!belt) {
       if (operation.miningSiteStationID) {
@@ -1978,7 +1985,8 @@ async function advanceMining(operation, bot) {
     operation.escortCharacterID = null;
     operation.escortCharacterIDs = [];
     operation.tripStartedAt = Date.now();
-    operation.tripSystemID = moonField ? stationSystemID(operation.homeStationID) : miningSystemOf(operation);
+    operation.tripSystemID = dispatch?.systemID || anomaly?.systemID ||
+      (moonField ? stationSystemID(operation.homeStationID) : miningSystemOf(operation));
     operation.miningEscortSystemID = operation.tripSystemID;
     operation.stage = "to-belt";
     const destination = moonField
@@ -2348,7 +2356,8 @@ async function advanceMining(operation, bot) {
     };
     if (!isCurrent()) return { delayMs: 1000, interrupted: true };
     const miningRead = space.mineNearestAsteroid(bot, miningModules, MINING_APPROACH_METERS,
-      operation.homeStationID, { isCurrent, requiredOreTypeID: operation.requiredOreTypeID });
+      operation.homeStationID, { isCurrent, requiredOreTypeID: operation.requiredOreTypeID,
+        yieldKind: operation.miningDispatch?.kind });
     const result = owner ? await interruptions.readUntilInterrupted(owner, miningRead) : await miningRead;
     // Do not write any stale mining snapshot, even if a dependency ignores cancellation.
     if (result.interrupted || !isCurrent()) return { delayMs: 1000, interrupted: true };
@@ -2470,7 +2479,7 @@ async function advanceMining(operation, bot) {
     addCounts(operation.oreMined, delivered);
     if (!Object.keys(delivered).length) {
       if (operation.shipLost) return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "blocked", "Mining ship lost before ore could be unloaded.");
-      if (operation.miningFitWithdrawn || operation.planetarySideWork || operation.miningSiteStationID) {
+      if (operation.miningFitWithdrawn || operation.planetarySideWork || operation.miningSiteStationID || operation.miningDispatch) {
         if (operation.miningFitWithdrawn) operation.depositToCorporation = false;
         operation.noOpportunity = true;
         return await (typeof finishDurable === "function" ? finishDurable : finish)(operation, "Mining ended after an empty trip.");
@@ -8769,7 +8778,7 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
   }
   const homeRuntime = require("./playerBotHomeBaseRuntime");
   const region = require("./playerBotRegionPolicy");
-  const requiredOreTypeID = normalizePositiveInteger(options.requiredOreTypeID);
+  let requiredOreTypeID = normalizePositiveInteger(options.requiredOreTypeID);
   const requestedStationID = normalizePositiveInteger(options.stationID);
   const requestedSystemID = stationSystemID(requestedStationID);
   let miningSiteStationID = 0;
@@ -8788,18 +8797,69 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
     }
     miningSiteStationID = requestedStationID;
   }
+  let dispatch = null;
+  let dispatchHome = 0;
+  if (options.autonomous === true && !requiredOreTypeID && !requestedStationID && !options.foremanStationID &&
+      !planetarySideWork && !hasRoleShipFit(bot, "mining-command") &&
+      require("./playerBotVillagerEconomyRuntime").enabled() &&
+      process.env.EVEJS_PLAYER_BOTS_MINING_DISPATCH !== "0") {
+    try {
+      const chain = require("./playerBotIndustryChainRuntime");
+      const plan = chain.getPlan(bot.corporationID);
+      const depot = require("./playerBotCorpDepositRuntime").resolveDepot(bot.corporationID);
+      const homeID = Number(plan?.hubStationID);
+      if (homeID && (homeID === Number(depot?.stationID) || homeID === Number(require("./playerBotEngineeringRuntime").complexFor(bot.corporationID)?.structureID)) &&
+          !require("./playerBotVillagerEconomyRuntime").isPlayerManaged(bot.corporationID)) {
+        const session = getSpace().getActorSession(bot);
+        const structure = worldData.getStructureByID(homeID);
+        const refinement = require("../reprocessing/reprocessingRuntime").resolveReprocessingContext({
+          ...session, stationID: structure ? 0 : homeID, stationid: structure ? 0 : homeID,
+          structureID: structure ? homeID : 0, structureid: structure ? homeID : 0, locationID: homeID,
+        });
+        if (refinement.success) {
+          const last = peekOperation(bot.characterID);
+          const miningDogma = require("../mining/miningDogma");
+          const itemStore = require("../inventory/itemStore");
+          const shipItem = itemStore.findItemById(character.shipID);
+          const fittedItems = itemStore.listCharacterItems(bot.characterID, { locationID: character.shipID });
+          const rates = {};
+          for (const moduleItem of getMiningModules(bot, session)) {
+            const family = miningDogma.resolveMiningFamily(moduleItem);
+            const stats = miningDogma.buildMiningModuleSnapshot({ characterID: bot.characterID, shipItem, moduleItem, fittedItems });
+            if (stats?.durationMs > 0) rates[family] = (rates[family] || 0) + stats.miningAmountM3 * 1000 / stats.durationMs;
+          }
+          dispatch = require("./playerBotMiningDispatch").planTrip(bot, plan, {
+            origin: stationSystemID(homeID), capacity: getInventory().getCargoCapacity(bot).free,
+            rates,
+            workSeconds: DEFAULT_MINING_TRIP_MS / 1000, handlingSeconds: 240,
+            hullValue: Number(require("../inventory/itemTypeRegistry").resolveItemByTypeID(character.shipTypeID)?.basePrice) || 0,
+            refiningContext: refinement.data, reserve: chain.miningReserve(),
+            operations: listActiveOperationRecords(), danger: last?.dangerousBelts,
+            iceEnabled: process.env.EVEJS_PLAYER_BOTS_DISPATCH_ICE === "1" && rates.ice > 0,
+          });
+          if (dispatch) {
+            requiredOreTypeID = dispatch.oreTypeID;
+            dispatchHome = homeID;
+          }
+        }
+      }
+    } catch (error) {
+      require("../../utils/logger").warn(`[PlayerBots] Mining dispatch for ${bot.characterName}: ${error.message}`);
+    }
+  }
   const miningHQ = options.autonomous === true ? homeRuntime.miningHeadquarters(bot) : null;
   const foremanStationID = options.foremanStationID && stationSystemID(options.foremanStationID) === Number(character.solarSystemID)
     ? Number(options.foremanStationID) : 0;
   const miningPlan = miningHQ && !miningSiteStationID && !foremanStationID ? homeRuntime.homeMiningPlan(bot) : null;
-  let homeStationID = miningSiteStationID ? homeRuntime.miningHeadquarters(bot).stationID
-    : foremanStationID || miningPlan?.stationID || (planetarySideWork ? 0 : requestedStationID);
-  const miningSystemID = miningPlan?.miningSystemID !== stationSystemID(homeStationID) ? miningPlan?.miningSystemID || 0 : 0;
-  const miningJumps = miningSystemID ? Math.max(1, Number(miningPlan.jumps) || 0) : 0;
+  let homeStationID = dispatchHome || (miningSiteStationID ? homeRuntime.miningHeadquarters(bot).stationID
+    : foremanStationID || miningPlan?.stationID || (planetarySideWork ? 0 : requestedStationID));
+  const plannedSystemID = dispatch?.systemID || miningPlan?.miningSystemID || 0;
+  const miningSystemID = plannedSystemID !== stationSystemID(homeStationID) ? plannedSystemID : 0;
+  const miningJumps = miningSystemID ? Math.max(1, Number(dispatch?.hops || miningPlan?.jumps) || 0) : 0;
   if (miningHQ && !homeStationID) {
     return { success: false, message: "No eligible mining base within the corporation HQ range." };
   }
-  if (homeStationID && !miningSiteStationID &&
+  if (homeStationID && !dispatch && !miningSiteStationID &&
       !(worldData.getAsteroidBeltsForSystem(miningSystemID || stationSystemID(homeStationID)) || []).length) {
     return { success: false, message: `The system for ${homeStationID} has no asteroid belts.` };
   }
@@ -8870,11 +8930,13 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
   const marketStationID = planetarySideWork || options.marketStationID === null ? null
     : normalizePositiveInteger(options.marketStationID) ||
       (require("./playerBotEconomyRuntime").isJitaStation(homeStationID) ? hubStationFor(bot) : homeStationID);
-  const trips = planetarySideWork ? 1 : Math.min(MAX_TRIPS, Math.max(1, normalizePositiveInteger(maxTrips) || 1));
+  const trips = planetarySideWork || dispatch ? 1 : Math.min(MAX_TRIPS, Math.max(1, normalizePositiveInteger(maxTrips) || 1));
   const operation = baseOperation("mine", bot, {
     stage: "to-home",
     homeStationID,
     ...(requiredOreTypeID && { requiredOreTypeID }),
+    ...(dispatch && { miningDispatch: dispatch, miningThreatPolicyVersion: 2,
+      dangerousBelts: peekOperation(bot.characterID)?.dangerousBelts || {} }),
     ...(miningSiteStationID && { miningSiteStationID }),
     maxTrips: trips,
     maxTripMs: DEFAULT_MINING_TRIP_MS,
@@ -8899,11 +8961,20 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
     miningPhaseKey: null,
   });
   corpDepositDecorate(operation, bot);
+  if (dispatch && operation.depositToCorporation) {
+    operation.depositStationID = dispatchHome;
+    operation.refine = true;
+    operation.sell = false;
+  } else if (dispatch) {
+    delete operation.miningDispatch;
+    delete operation.requiredOreTypeID;
+  }
   if (options.structureHeadquarters === true) {
     require("./playerBotStructurePriorityRuntime").prepareCorporationDeposit(
       operation, bot, homeStationID, Number(bot.corporationID),
     );
   }
+  if (operation.miningDispatch) record(operation, operation.miningDispatch.reason);
   record(operation, `Mining from ${homeStationID}${miningSystemID ? ` (belts in system ${miningSystemID}, ${miningJumps} jump(s) away)` : ""}: ${trips} trip(s)${operation.refine ? "; ore will be reprocessed" : ""}${operation.sell ? "; output will be sold or listed" : "; output will stay in the personal hangar"}.`);
   saveOperation(operation);
   return { success: true, operation, message: `${bot.characterName} will mine from ${homeStationID} for ${trips} trip(s)${operation.refine ? " and reprocess the ore" : ""}${operation.sell ? " and sell or list the output" : "; output will remain in the personal hangar"} (operation ${operation.operationID}).` };

@@ -3274,7 +3274,7 @@ function getOverview(options = {}) {
           refitting,
           currentWork: operation && ["active", "holding"].includes(operation.status) && !onDuty
             ? `${operation.kind} (${operation.stage || operation.status})` : "",
-          note: String(state.note || ""),
+          note: String(operation?.miningDispatch?.reason || state.note || ""),
           refitError: String(state.refitError || ""),
         };
       }

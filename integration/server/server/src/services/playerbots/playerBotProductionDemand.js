@@ -113,7 +113,7 @@ function landedOffers(corporationID, stationID, typeID, quantity, options = {}) 
     const units = Math.min(quantity, available);
     if (units <= 0) continue;
     const freight = offer.stationID === stationID ? 0 : transport.tripCost(hops, units * volume) / units;
-    candidates.push({ stationID: Number(offer.stationID), quantity: available, price: Number(offer.price), deliveredUnit: Number(offer.price) + freight });
+    candidates.push({ stationID: Number(offer.stationID), quantity: available, price: Number(offer.price), deliveredUnit: Number(offer.price) + freight, ...(options.includeHops ? { hops } : {}) });
   }
   return candidates;
 }

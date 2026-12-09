@@ -933,7 +933,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
           status: String(operation.status || "unknown"),
           stage: String(operation.stage || ""),
           updatedAt: String(operation.updatedAt || ""),
-          lastAction: String(operation.lastAction || "").slice(0, 240),
+          lastAction: String(operation.miningDispatch?.reason || operation.lastAction || "").slice(0, 240),
         })),
       },
       work: {

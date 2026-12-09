@@ -53,6 +53,7 @@ COPY --chown=node:node villager-new-save-work/integration/server/server/src/serv
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotGmOutfitRuntime.js /app/server/src/services/playerbots/playerBotGmOutfitRuntime.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotIndustryStock.js /app/server/src/services/playerbots/playerBotIndustryStock.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotShipKitRuntime.js /app/server/src/services/playerbots/playerBotShipKitRuntime.js
+COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotMiningDispatch.js /app/server/src/services/playerbots/playerBotMiningDispatch.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotExplorationFits.js /app/server/src/services/playerbots/playerBotExplorationFits.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotSupplyRuntime.js /app/server/src/services/playerbots/playerBotSupplyRuntime.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotIndustryCycleRuntime.js /app/server/src/services/playerbots/playerBotIndustryCycleRuntime.js
