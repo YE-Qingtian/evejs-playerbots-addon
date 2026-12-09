@@ -2047,7 +2047,7 @@ async function advanceCombatInner(operation, bot, kit) {
       : asteroidBelts.length
         // Piracy patrols start at a per-operation belt so pilots sharing a
         // system do not all open on the same belt.
-        ? asteroidBelts[(Number(operation.kills || 0) + (operation.mode === "piracy" && isPatrolRotationEnabled()
+        ? asteroidBelts[(Number(operation.kills || 0) + ((operation.mode === "piracy" || operation.measuredWeaponPatrol) && isPatrolRotationEnabled()
           ? require("./playerBotPatrolRotation").stableHash32(operation.operationID, operation.characterID) : 0)) %
           asteroidBelts.length]
         : null;

@@ -74,6 +74,9 @@ function createDashboardCommands(deps = {}) {
         return operations().startMining(name, Math.max(1, Math.min(20, positive(args.trips) || 1)), {
           stationID: positive(args.station) || null,
           requiredOreTypeID: positive(args.requiredOreTypeID) || null,
+          guardedBeltID: positive(args.guardedBeltID) || null,
+          preferredEscortIDs: Array.isArray(args.preferredEscortIDs)
+            ? [...new Set(args.preferredEscortIDs.map(positive).filter(Boolean))].slice(0, 8) : [],
           refine: args.refine !== false,
           sell: args.sell !== false,
         });

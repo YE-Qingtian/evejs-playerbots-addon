@@ -49,7 +49,8 @@ function escortContribution(operation, systemID, profile, tier = getRequiredSecu
 function responseRoute(bot, systemID) {
   const home = require("./playerBotHomeBaseRuntime");
   const base = home.securityHome(bot);
-  if (base && home.jumpsBetween(base.systemID, systemID) > home.securityRangeJumps()) return null;
+  if (Number(readCharacter(bot.characterID).solarSystemID) !== systemID &&
+      base && home.jumpsBetween(base.systemID, systemID) > home.securityRangeJumps()) return null;
   const route = require("./playerBotSpaceRuntime").previewSystemRoute(bot, systemID);
   if (!route?.success) return null;
   const hops = Number(route.hops) || 0;
@@ -256,10 +257,12 @@ function findPendingMiningEscortRequest(bot, options = {}) {
       sameCorporation: minerCorpID > 0 && minerCorpID === Number(bot.corporationID),
       oreAnomaly: miningOperation.miningAnomaly === true,
       threatened,
+      preferred: miningOperation.preferredEscortIDs?.includes(Number(bot.characterID)) === true,
       scannedAt,
     });
   }
   requests.sort((left, right) => Number(right.threatened) - Number(left.threatened) ||
+    Number(right.preferred) - Number(left.preferred) ||
     Number(right.sameCorporation) - Number(left.sameCorporation) ||
     Number(right.oreAnomaly) - Number(left.oreAnomaly) ||
     left.hops - right.hops || right.scannedAt - left.scannedAt ||
@@ -355,9 +358,10 @@ function ensureMiningEscort(miner, miningOperation) {
     const route = responseRoute(bot, systemID);
     if (!route || route.success !== true) continue;
     candidates.push({ bot, fitTier, contribution, sameCorporation: Number(bot.corporationID) === minerCorporationID,
+      preferred: miningOperation.preferredEscortIDs?.includes(Number(bot.characterID)) === true,
       hops: Number(route.hops) || 0 });
   }
-  candidates.sort((left, right) => left.hops - right.hops ||
+  candidates.sort((left, right) => Number(right.preferred) - Number(left.preferred) || left.hops - right.hops ||
     Number(right.sameCorporation) - Number(left.sameCorporation) || right.contribution - left.contribution ||
     Number(left.bot.characterID) - Number(right.bot.characterID));
 

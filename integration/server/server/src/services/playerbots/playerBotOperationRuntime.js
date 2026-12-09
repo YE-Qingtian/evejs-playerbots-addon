@@ -1917,18 +1917,19 @@ async function advanceMining(operation, bot) {
     const homeSystemID = miningSystemOf(operation);
     let moonField = null;
     const dispatch = operation.miningDispatch;
-    if (!operation.requiredOreTypeID || dispatch?.moonFieldID) {
+    if ((!operation.requiredOreTypeID && !operation.guardedBeltID) || dispatch?.moonFieldID) {
       try { moonField = require("./playerBotMoonMiningRuntime").fieldFor(bot, homeSystemID); } catch (_) { moonField = null; }
     }
     const anomaly = dispatch?.instanceID ? {
       itemID: dispatch.siteID, instanceID: dispatch.instanceID, systemID: dispatch.systemID, label: dispatch.label,
-    } : moonField || operation.requiredOreTypeID ? null : pickMiningAnomaly(operation, homeSystemID, Date.now());
+    } : moonField || operation.requiredOreTypeID || operation.guardedBeltID ? null : pickMiningAnomaly(operation, homeSystemID, Date.now());
     const belts = worldData.getAsteroidBeltsForSystem(homeSystemID) || [];
-    const belt = dispatch ? (dispatch.moonFieldID
+    const belt = operation.guardedBeltID ? belts.find(entry => Number(entry.itemID) === operation.guardedBeltID)
+      : dispatch ? (dispatch.moonFieldID
       ? moonField?.extractionID === dispatch.moonFieldID && { itemID: moonField.rockID }
       : anomaly || belts.find(entry => Number(entry.itemID) === Number(dispatch.siteID)))
       : moonField ? { itemID: moonField.rockID } : anomaly || pickBelt(operation);
-    if (dispatch && !belt) return finishDurable(operation, "The assigned mining site is no longer available.");
+    if ((dispatch || operation.guardedBeltID) && !belt) return finishDurable(operation, "The assigned mining site is no longer available.");
     operation.moonFieldID = moonField ? moonField.extractionID : 0;
     if (!belt) {
       if (operation.miningSiteStationID) {
@@ -1969,11 +1970,11 @@ async function advanceMining(operation, bot) {
       await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
       return { delayMs };
     }
-    if (dispatch && !dispatch.moonFieldID) {
+    if (operation.guardedBeltID || dispatch && !dispatch.moonFieldID) {
       const escorts = require("./playerBotMiningEscortRuntime");
-      const systemID = dispatch.systemID;
+      const systemID = dispatch?.systemID || homeSystemID;
       const tier = escorts.getRequiredSecurityFitTier(systemID);
-      if (tier >= 3 || operation.miningEscortStaging) {
+      if (operation.guardedBeltID || tier >= 3 || operation.miningEscortStaging) {
         const firstCheck = !operation.miningEscortStaging;
         operation.miningEscortStaging ||= Date.now();
         operation.miningEscortSystemID = systemID;
@@ -1984,7 +1985,11 @@ async function advanceMining(operation, bot) {
         const guard = escorts.ensureMiningEscort(bot, operation);
         if (!escorts.departureCovered(operation)) {
           if (Date.now() - operation.miningEscortStaging > 4 * 60_000) {
-            operation.dangerousBelts = { ...operation.dangerousBelts, [belt.itemID]: Date.now() };
+            if (!operation.guardedBeltID) {
+              // Lack of a guard does not establish that the belt is unsafe.
+              operation.dangerousBelts = { ...operation.dangerousBelts,
+                [belt.itemID]: Date.now() - BELT_DANGER_MS + 5 * 60_000 };
+            }
             operation.noOpportunity = true;
             return finishDurable(operation, `Mining departure cancelled: no validated escort of sufficient strength reached the belt (tier ${tier}).`);
           }
@@ -1995,7 +2000,8 @@ async function advanceMining(operation, bot) {
         delete operation.miningEscortStaging;
       }
     }
-    const simulated = !foreman && !operation.requiredOreTypeID && startSimulatedMiningTrip(operation, bot, belt, moonField);
+    const simulated = !foreman && !operation.requiredOreTypeID && !operation.guardedBeltID &&
+      startSimulatedMiningTrip(operation, bot, belt, moonField);
     if (simulated) return simulated;
     const result = space.undock(bot, { allowOverCapacityDeparture: true });
     if (!result.success) return result.capacityQueued
@@ -2007,7 +2013,7 @@ async function advanceMining(operation, bot) {
     operation.miningAnomalyWaitStartedAt = null;
     operation.miningAnomalyEntryApproved = false;
     operation.miningEscortSystemID = anomaly?.systemID || homeSystemID;
-    if (!dispatch) {
+    if (!dispatch && !operation.guardedBeltID) {
       operation.miningEscortGroupKey = null;
       operation.escortCharacterID = null;
       operation.escortCharacterIDs = [];
@@ -2385,7 +2391,8 @@ async function advanceMining(operation, bot) {
     if (!isCurrent()) return { delayMs: 1000, interrupted: true };
     const miningRead = space.mineNearestAsteroid(bot, miningModules, MINING_APPROACH_METERS,
       operation.homeStationID, { isCurrent, requiredOreTypeID: operation.requiredOreTypeID,
-        requiredOreGroupID: operation.miningDispatch?.oreGroupID, yieldKind: operation.miningDispatch?.kind });
+        requiredOreGroupID: operation.miningDispatch?.oreGroupID || operation.guardedOreGroupID,
+        yieldKind: operation.miningDispatch?.kind });
     const result = owner ? await interruptions.readUntilInterrupted(owner, miningRead) : await miningRead;
     // Do not write any stale mining snapshot, even if a dependency ignores cancellation.
     if (result.interrupted || !isCurrent()) return { delayMs: 1000, interrupted: true };
@@ -8809,6 +8816,13 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
   let requiredOreTypeID = normalizePositiveInteger(options.requiredOreTypeID);
   const requestedStationID = normalizePositiveInteger(options.stationID);
   const requestedSystemID = stationSystemID(requestedStationID);
+  const guardedBeltID = normalizePositiveInteger(options.guardedBeltID);
+  if (guardedBeltID && !(worldData.getAsteroidBeltsForSystem(requestedSystemID) || [])
+    .some((belt) => Number(belt.itemID) === guardedBeltID)) {
+    return { success: false, message: "Choose an asteroid belt in the requested mining station's system." };
+  }
+  const guardedOreGroupID = guardedBeltID && requiredOreTypeID
+    ? Number(require("../reprocessing/reprocessingStaticData").getReprocessingProfile(requiredOreTypeID)?.groupID) || 0 : 0;
   let miningSiteStationID = 0;
   if (requestedSystemID && !region.isSystemAllowed(requestedSystemID, worldData)) {
     const home = homeRuntime.miningHeadquarters(bot);
@@ -8962,6 +8976,8 @@ function startMining(botQuery, maxTrips = 1, options = {}) {
   const operation = baseOperation("mine", bot, {
     stage: "to-home",
     homeStationID,
+    ...(guardedBeltID && { guardedBeltID, preferredEscortIDs: options.preferredEscortIDs || [] }),
+    ...(guardedOreGroupID && { guardedOreGroupID }),
     ...(requiredOreTypeID && { requiredOreTypeID }),
     ...(dispatch && { miningDispatch: dispatch, miningThreatPolicyVersion: 2,
       dangerousBelts: peekOperation(bot.characterID)?.dangerousBelts || {} }),
@@ -9172,12 +9188,14 @@ function startCombat(botQuery, mode = "security", options = {}) {
   else if (normalizedMode === "war") target = warTarget;
   else if (beltStation) target = { success: true, stationID: Number(beltStation.stationID), systemID: beltSystemID, hops: 0, risk: null, mode: "belt" };
   else if (anomalyTarget.success) target = anomalyTarget;
-  else if (pve && !hasRoleShipFit(bot, shipRole)) {
+  else if (pve && !patrolProfile && !hasRoleShipFit(bot, shipRole)) {
     return { success: false, message: anomalyTarget.message || "No suitable PvE anomaly is available for the current fit." };
   }
   else {
     const currentSystemID = Number((getCharacterRecord(bot.characterID) || {}).solarSystemID) || 0;
-    const patrolSystemID = securityHome?.systemID || currentSystemID;
+    const patrolSystemID = patrolProfile && (worldData.getStationsForSystem(currentSystemID) || []).length &&
+      (worldData.getAsteroidBeltsForSystem(currentSystemID) || []).length
+      ? currentSystemID : securityHome?.systemID || currentSystemID;
     const localStation = (worldData.getStationsForSystem(patrolSystemID) || [])[0];
     target = localStation && (worldData.getAsteroidBeltsForSystem(patrolSystemID) || []).length
       ? { success: true, stationID: Number(localStation.stationID), systemID: patrolSystemID, hops: 0, risk: null, mode: "belt" }
