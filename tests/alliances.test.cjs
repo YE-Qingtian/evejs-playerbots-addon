@@ -39,6 +39,7 @@ function world(overrides = {}) {
     characters: () => ({ getCharacterRecord: (id) => ({ raceID: Number(id) === 3 ? 4 : 1 }) }),
     playerBots: () => ({ listBots: () => bots }),
     settings: () => ({ allianceMode: overrides.mode ?? 1 }),
+    names: () => ({ chooseName: () => null }),
     grievances: () => ({
       getOverview: () => ({ grievances: (overrides.feuds || []).map(([victim, aggressor]) => ({ victim: { corporationID: victim }, aggressor: { corporationID: aggressor }, hostile: true })) }),
       isHostileCorporation: (left, right) => (overrides.grudges || []).some(([x, y]) => x === left && y === right),

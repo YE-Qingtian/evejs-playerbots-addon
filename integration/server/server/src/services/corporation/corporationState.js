@@ -973,6 +973,12 @@ function getCorporationPublicInfo(corporationID) {
   })
     ? 1
     : 0;
+  const npcHeadquartersID = resolveCorporationStationID(record.stationID);
+  const structureHQ = !npcHeadquartersID && Number(record.stationID) >= 1_000_000_000_000
+    ? require("../structure/structureState").getStructureByID(record.stationID, { refresh: false })
+    : null;
+  const ownedHQ = structureHQ && !structureHQ.destroyedAt && !structureHQ.unanchoring &&
+    Number(structureHQ.ownerCorpID) === Number(record.corporationID) ? structureHQ : null;
 
   return {
     corporationID: record.corporationID,
@@ -986,8 +992,8 @@ function getCorporationPublicInfo(corporationID) {
     ),
     allianceID: normalizePositiveInteger(record.allianceID, null),
     description: record.description || "",
-    stationID: resolveCorporationStationID(record.stationID),
-    solarSystemID: toPublicSolarSystemID(record.solarSystemID, null),
+    stationID: ownedHQ?.structureID || npcHeadquartersID,
+    solarSystemID: toPublicSolarSystemID(ownedHQ?.solarSystemID || record.solarSystemID, null),
     shares: normalizeInteger(record.shares, 0),
     deleted: record.deleted ? 1 : 0,
     url: record.url || "",

@@ -57,7 +57,7 @@ test("capsules in space dock, and a docked capsule boards a spare ship before bu
   assert.doesNotMatch(director, /structureID\) > 0 \|\| Number\(character\.shipTypeID\) === 670\) continue;/);
   assert.match(director, /shelterCapsule\(candidate\.bot\)/);
   const operations = src("playerBotOperationRuntime");
-  assert.match(operations, /function boardSpareShip\(bot\)/);
+  assert.match(operations, /function boardSpareShip\(bot, role\)/);
   assert.match(operations, /function shelterCapsule\(bot\)/);
 });
 

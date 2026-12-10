@@ -18,7 +18,7 @@
 
 const PASS_MS = 120_000;
 const CHANGES_PER_PASS = 20;
-const SPECIALTIES = Object.freeze(["trade", "industry", "planetary", "security", "piracy", "sovereignty"]);
+const SPECIALTIES = Object.freeze(["trade", "industry", "mining", "planetary", "security", "piracy", "sovereignty"]);
 // Kept for callers that read it: the old fixed shares are gone.
 const MIX = Object.freeze({});
 
@@ -58,7 +58,11 @@ function corporationsOf(bots, getCorporation) {
 
 function targetsOf(corporation) {
   if (!corporation.targets) {
-    try { corporation.targets = orders().jobTargets(corporation.corporationID, corporation.size, { specialty: corporation.specialty }); } catch (_) { corporation.targets = {}; }
+    try { corporation.targets = orders().jobTargets(corporation.corporationID, corporation.size, { specialty: corporation.specialty }); }
+    catch (error) {
+      corporation.targets = {};
+      try { deps.log().warn(`[PlayerBots] CorpMix jobTargets failed for corporation ${corporation.corporationID}: ${error.message}`); } catch (_) {}
+    }
   }
   return corporation.targets;
 }
@@ -161,7 +165,8 @@ function pass() {
       const was = pilot.specialty;
       entry.corporation.counts[was] = Math.max(0, (entry.corporation.counts[was] || 0) - 1);
       entry.corporation.counts[entry.specialty] = (entry.corporation.counts[entry.specialty] || 0) + 1;
-      pilot.specialty = entry.specialty;
+      // Roster objects from getPlanningRoster are frozen; the persisted
+      // profile is already updated, so there is nothing to mutate here.
       entry.done = (entry.done || 0) + 1;
       changes += 1;
       stats.changes += 1;
@@ -170,6 +175,7 @@ function pass() {
     }
     if (!progressed) break;
   }
+  deps.log().info(`[PlayerBots] CorpMix pass: ${corporations.length} corporation(s), ${queue.length} wanted job(s), ${changes} change(s) (lastError=${stats.lastError || "none"}).`);
   return { changes };
 }
 
@@ -177,7 +183,11 @@ let timer = null;
 function start() {
   if (timer || !enabled()) return;
   timer = setInterval(() => { if (require("./playerBotOverrideRuntime").isOn()) return;
-    try { pass(); } catch (error) { stats.failed += 1; stats.lastError = String(error.message || error).slice(0, 200); }
+    try { pass(); } catch (error) {
+      stats.failed += 1;
+      stats.lastError = String(error.message || error).slice(0, 200);
+      try { require("../../utils/logger").warn(`[PlayerBots] CorpMix pass failed: ${stats.lastError}`); } catch (_) {}
+    }
   }, PASS_MS);
   if (timer.unref) timer.unref();
 }

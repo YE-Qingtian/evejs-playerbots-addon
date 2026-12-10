@@ -43,6 +43,7 @@ const MIN_STRUCTURE_WORKING_RESERVE_ISK = 125_000_000;
 const INDUSTRY_SERVICE_MODULE_TYPE_ID = 35878;
 const STRUCTURE_SERVICE_TARGET_FUEL_DAYS = 7;
 const STRUCTURE_MAINTENANCE_FUEL_DAYS = 7;
+const FUEL_BLOCK_TYPES = [4051, 4246, 4247, 4312];
 const STRUCTURE_CARETAKER_ROLE = 2048n;
 const STRUCTURE_CARETAKER_CACHE_MS = 30_000;
 const structureCaretakerCache = new Map();
@@ -117,13 +118,29 @@ function getOwnedStructureItem(bot, itemID) {
   return item;
 }
 
-function findStructurePackage(bot) {
+function findStructurePackage(bot, options = {}) {
   if (!bot || !isStructureManager(bot)) return null;
   const session = require("./playerBotSpaceRuntime").getActorSession(bot);
   const shipID = positiveID(session.shipID);
   const inventory = require("../inventory/itemStore");
   const playerInventory = require("./playerBotInventoryRuntime");
-  const candidates = inventory.listCharacterItems(bot.characterID)
+  let owned = inventory.listCharacterItems(bot.characterID);
+  const policy = require("./playerBotVillagerEconomyRuntime");
+  if (options.claimWarehouse && policy.enabled() && !policy.isPlayerManaged(bot.corporationID) &&
+      isMissingCorporationHeadquarters(bot) &&
+      !owned.some(item => getStructureType(item.typeID)?.dockable)) {
+    const stationID = positiveID(session.stationID || session.structureID);
+    const stock = require("./playerBotIndustryStock");
+    const typeID = positiveID(AUTONOMOUS_STRUCTURE_TYPE_BY_SPECIALTY[bot.specialty] || DEFAULT_HEADQUARTERS_STRUCTURE_TYPE_ID);
+    const coreID = positiveID(getStructureType(typeID)?.defaultQuantumCoreTypeID);
+    const hasHull = stationID && stock.countIssueStock(bot, stationID, typeID) >= 1;
+    const hasCore = !coreID || owned.some(item => item.typeID === coreID && item.locationID === stationID);
+    if (hasHull && (hasCore || stock.countIssueStock(bot, stationID, coreID) >= 1)) {
+      if (hasCore || stock.issue(bot, stationID, coreID, 1).units === 1) stock.issue(bot, stationID, typeID, 1);
+      owned = inventory.listCharacterItems(bot.characterID);
+    }
+  }
+  const candidates = owned
     .filter((item) => getStructureType(item.typeID)?.dockable === true)
     .filter((item) => {
       const inCargo = positiveID(item.locationID) === shipID &&
@@ -157,7 +174,7 @@ function canFundStructureLogisticsUpgradeWithSeedCapital(bot, upgradeBudget) {
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   if (!corporationID) return false;
   const balance = Number(require("../account/walletState").getCharacterWallet(bot.characterID)?.balance) || 0;
-  const protectedReserve = MIN_STRUCTURE_WORKING_RESERVE_ISK + STRUCTURE_TRANSPORT_BUDGET_ISK;
+  const protectedReserve = 10_000_000;
   return balance >= Math.max(0, Number(upgradeBudget) || 0) + protectedReserve;
 }
 
@@ -273,6 +290,8 @@ function needsEngineeringComplex(bot) {
 }
 
 function findAutonomousPurchasePlan(bot) {
+  if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(bot?.corporationID)) return null;
+  if (String(process.env.EVEJS_PLAYER_BOTS_AUTONOMOUS_STRUCTURES ?? "1").trim() === "0") return null;
   if (!bot) return null;
   // Cheap, cached checks first: most pilots belong to a corporation that
   // already has a structure, and most pilots are not structure managers.
@@ -398,12 +417,32 @@ function buildAutonomousPurchasePlan(bot) {
       ? [positiveID(type.defaultQuantumCoreTypeID)]
       : [],
   }));
-  if (!marketStationID) return null;
-  const offer = economy.findSellStationsForPackage(packageNeeds)
-    .find((candidate) => Number(candidate.stationID) === marketStationID);
+  const offer = marketStationID ? economy.findSellStationsForPackage(packageNeeds)
+    .find((candidate) => Number(candidate.stationID) === marketStationID) : null;
   const estimatedCost = Number(offer && offer.estimatedCost);
   if (!offer || offer.complete !== true || !Number.isFinite(estimatedCost) || estimatedCost <= 0 ||
-      estimatedCost > MAX_AUTONOMOUS_STRUCTURE_PACKAGE_ISK) return null;
+      estimatedCost > MAX_AUTONOMOUS_STRUCTURE_PACKAGE_ISK) {
+    if (!require("./playerBotVillagerEconomyRuntime").enabled()) return null;
+    const stock = require("./playerBotIndustryStock");
+    const depot = require("./playerBotCorpDepositRuntime").resolveDepot(corporationID);
+    if (!depot?.stationID || stock.countIssueStock(bot, depot.stationID, typeID) === null) return null;
+    const chain = require("./playerBotIndustryChainRuntime");
+    const available = stock.countIssueStock(bot, depot.stationID, typeID);
+    const corpCash = Number(require("../corporation/corpWalletState").getCorporationWalletBalance(corporationID, 1000)) || 0;
+    const minStructureCash = (Number(require("./playerBotVillagerStockPolicy").RESERVE) || 1_000_000_000) + 500_000_000;
+    if (!available && corpCash >= minStructureCash && !chain.getQueue(corporationID).some(entry => entry.typeID === typeID && entry.status !== "done")) {
+      // Only queue complex structure builds when corp has surplus cash above reserve and market can supply the BPO.
+      const bpoOffers = require("./playerBotProductionDemand").landedOffers(corporationID, depot.stationID, typeID, 1);
+      if (bpoOffers.length > 0 || corpCash >= minStructureCash + 500_000_000) {
+        chain.queueAdd(corporationID, typeID, 1, { setBy: "structure procurement" });
+      }
+    }
+    const coreID = positiveID(type.defaultQuantumCoreTypeID);
+    if (coreID && available && !stock.countIssueStock(bot, depot.stationID, coreID)) {
+      require("./playerBotProductionDemand").recordReplenishment(bot.characterID, depot.stationID, coreID, 1);
+    }
+    return null;
+  }
 
   const inventory = require("./playerBotInventoryRuntime");
   const packageVolume = inventory.getUnitVolume({ typeID });
@@ -1164,6 +1203,7 @@ function findStructureMaintenancePlan(bot) {
 }
 
 function findStructureServiceProvisionPlan(bot) {
+  if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(bot?.corporationID)) return null;
   if (!bot || bot.specialty !== "industry") return null;
   const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
@@ -1262,6 +1302,23 @@ function findStructureServiceProvisionPlan(bot) {
     };
   }
   return null;
+}
+
+function operatingStockTargets(corporationID) {
+  const structures = readStructuresForPlanning().filter(row =>
+    Number(row.ownerCorpID || row.ownerID) === corporationID && !row.destroyedAt && !row.unanchoring);
+  const modules = require("../structure/structureServiceModules");
+  const preferredFuel = FUEL_BLOCK_TYPES[corporationID % FUEL_BLOCK_TYPES.length];
+  let fuelUnits = 0;
+  for (const structure of structures) {
+    const online = modules.listOnlineStructureServiceModules(structure.structureID);
+    for (const item of online) {
+      if (!modules.getStructureServiceModuleFuelGroupID(item.typeID)) continue;
+      fuelUnits += Math.ceil(modules.getEffectiveStructureServiceModuleCycleFuelNeed(structure.structureID, item) *
+        24 * STRUCTURE_MAINTENANCE_FUEL_DAYS);
+    }
+  }
+  return fuelUnits > 0 ? [{ typeID: preferredFuel, units: fuelUnits, reason: "structure fuel" }] : [];
 }
 
 function startStructureServiceProvision(bot, plan, tools = {}) {
@@ -1563,6 +1620,21 @@ async function advanceStructureServiceProvision(operation, bot, kit) {
       }
     }
     if (Number(operation.fuelUnitsNeeded) > 0) {
+      const units = Number(operation.fuelUnitsNeeded);
+      const stock = require("./playerBotIndustryStock");
+      const types = (operation.fuelTypeIDs || []).map(Number);
+      const stored = require("./playerBotVillagerEconomyRuntime").enabled() && types.find(typeID =>
+        inventory.countHangar(bot, dockedID, typeID) + (stock.countIssueStock(bot, dockedID, typeID) || 0) >= units);
+      if (stored) {
+        const missing = Math.max(0, units - inventory.countHangar(bot, dockedID, stored));
+        if (missing) stock.issue(bot, dockedID, stored, missing);
+        if (inventory.countHangar(bot, dockedID, stored) >= units) {
+          operation.fuelTypeID = stored;
+          purchases.push({ purpose: "fuel", typeID: stored, quantity: units, sourceStationID: dockedID, owned: true });
+        }
+      }
+    }
+    if (Number(operation.fuelUnitsNeeded) > 0 && !purchases.some(item => item.purpose === "fuel")) {
       const available = [];
       for (const typeID of operation.fuelTypeIDs || []) {
         const quote = await trade.readBestAskOutsideJita(bot.characterName, Number(typeID), Number(operation.fuelUnitsNeeded))
@@ -2044,6 +2116,7 @@ function hasDelegatedStructureCaretakerAuthority(bot) {
   const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   if (!corporationID) return false;
+  if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corporationID)) return false;
   const assignment = getStructureCaretakerAssignment(corporationID);
   return Boolean(assignment && assignment.delegated === true &&
     assignment.characterID === positiveID(bot.characterID));
@@ -2130,12 +2203,69 @@ function deploymentDestinationPriority(bot, candidate) {
   return 3;
 }
 
-function findDeploymentObjective(bot, typeID) {
-  const systems = reachableNullSystems(bot);
+function isAnchorAtHqEnabled() {
+  return String(process.env.EVEJS_PLAYER_BOTS_STRUCTURE_ANCHOR_AT_HQ || "0").trim() === "1";
+}
+
+function resolveLocalHeadquartersObjective(bot, corporationID, typeID) {
+  const corpID = positiveID(corporationID);
+  let systemID = 0;
+  if (corpID) {
+    try {
+      systemID = positiveID(require("./playerBotHomeBaseRuntime").getHomeBase(corpID)?.systemID);
+    } catch (_) {
+      systemID = 0;
+    }
+    if (!systemID) {
+      try {
+        const corpStationID = positiveID(require("../corporation/corporationState").getCorporationRecord(corpID)?.stationID);
+        if (corpStationID) {
+          systemID = positiveID(
+            worldData.getStationByID(corpStationID)?.solarSystemID ||
+            worldData.getStructureByID(corpStationID)?.solarSystemID,
+          );
+        }
+      } catch (_) {
+        systemID = 0;
+      }
+    }
+  }
+  if (!systemID) {
+    systemID = positiveID(readCharacterRecord(bot.characterID).solarSystemID);
+  }
+  if (!systemID) return null;
+  const system = worldData.getSolarSystemByID(systemID);
+  if (!system) return null;
+  const region = require("./playerBotRegionPolicy");
+  if (!region.canEstablishBase(systemID, corpID, worldData)) return null;
   const ownedStructures = readStructuresForPlanning().filter((structure) =>
-    Number(structure.ownerCorpID || structure.ownerID) === Number(readCharacterRecord(bot.characterID).corporationID || bot.corporationID),
+    Number(structure && (structure.ownerCorpID || structure.ownerID)) === corpID &&
+    !structure.destroyedAt && !structure.unanchoring,
+  );
+  if (ownedStructures.some((structure) => Number(structure.solarSystemID) === systemID && Number(structure.typeID) === Number(typeID))) {
+    return null;
+  }
+  return {
+    system,
+    systemID,
+    hops: 0,
+    priority: 0,
+    route: { success: true, hops: 0, risk: extendDeploymentRouteRisk(null, systemID) },
+  };
+}
+
+function findDeploymentObjective(bot, typeID) {
+  const corporationID = Number(readCharacterRecord(bot.characterID).corporationID || bot.corporationID);
+  if (isAnchorAtHqEnabled()) {
+    return resolveLocalHeadquartersObjective(bot, corporationID, typeID);
+  }
+  const systems = reachableNullSystems(bot);
+  const region = require("./playerBotRegionPolicy");
+  const ownedStructures = readStructuresForPlanning().filter((structure) =>
+    Number(structure.ownerCorpID || structure.ownerID) === corporationID,
   );
   const candidates = systems
+    .filter((candidate) => region.canEstablishBase(candidate.systemID, corporationID, worldData))
     .filter((candidate) => !ownedStructures.some((structure) => Number(structure.solarSystemID) === candidate.systemID && Number(structure.typeID) === Number(typeID)))
     .map((candidate) => ({ ...candidate, priority: deploymentDestinationPriority(bot, candidate) }))
     .sort((left, right) => left.priority - right.priority || left.hops - right.hops || left.systemID - right.systemID);
@@ -2285,21 +2415,22 @@ function start(bot, itemID, systemID = null, options = {}) {
   if (coreTypeID && !core) {
     return { success: false, message: `Structure type ${item.typeID} requires Quantum Core ${coreTypeID}; carry it with the package or keep it in the same station hangar before deploying.` };
   }
-  // An engineering complex for a corporation that has none goes up in its
-  // headquarters system, in any security (the deployment rules still apply).
-  let objective = null;
-  const engineeringTypes = require("./playerBotEngineeringRuntime").ENGINEERING_TYPE_IDS;
-  if (engineeringTypes.includes(Number(item.typeID)) && needsEngineeringComplex(bot)) {
-    const corporationForHq = positiveID(readCharacterRecord(bot.characterID).corporationID || bot.corporationID);
-    const hqStationID = require("./playerBotEngineeringRuntime").headquartersStationID(corporationForHq);
-    const hq = hqStationID ? worldData.getStationByID(hqStationID) || worldData.getStructureByID(hqStationID) : null;
-    const hqSystemID = positiveID(hq && hq.solarSystemID);
-    if (hqSystemID) objective = { systemID: hqSystemID, priority: 0, hops: 0 };
-  }
-  if (!objective) objective = positiveID(systemID) ? reachableNullSystems(bot).find((candidate) => candidate.systemID === positiveID(systemID)) : findDeploymentObjective(bot, item.typeID);
-  if (!objective) return { success: false, message: positiveID(systemID) ? `System ${systemID} is not a reachable claimable null-sec system within ${MAX_DEPLOYMENT_ROUTE_HOPS} jumps.` : "No reachable null-sec structure deployment system is available." };
   const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
+  let objective = null;
+  if (positiveID(systemID)) {
+    objective = reachableNullSystems(bot).find((candidate) => candidate.systemID === positiveID(systemID)) || null;
+    if (!objective && isAnchorAtHqEnabled()) {
+      const local = resolveLocalHeadquartersObjective(bot, corporationID, item.typeID);
+      if (local && local.systemID === positiveID(systemID)) objective = local;
+    }
+  } else {
+    objective = findDeploymentObjective(bot, item.typeID);
+  }
+  if (!objective) return { success: false, message: positiveID(systemID) ? `System ${systemID} is not a reachable claimable null-sec system within ${MAX_DEPLOYMENT_ROUTE_HOPS} jumps.` : "No reachable null-sec structure deployment system is available." };
+  if (!require("./playerBotRegionPolicy").canEstablishBase(objective.systemID, corporationID, worldData)) {
+    return { success: false, message: "The selected system is unavailable for this corporation's base." };
+  }
   const corporationHasStructure = corporationID && !isMissingCorporationHeadquarters(bot);
   const headquarters = options.headquarters === true || !corporationHasStructure;
   const operation = tools.baseOperation("structure-deployment", bot, {
@@ -2585,6 +2716,7 @@ module.exports = {
   findCoreInstallPlan,
   findStructureMaintenancePlan,
   findStructureServiceProvisionPlan,
+  operatingStockTargets,
   canCarryStructureServicePlan,
   findAccessibleManufacturingFacility,
   startProcurement,

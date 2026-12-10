@@ -60,12 +60,12 @@ function getAllianceFoundingPlan(bot) {
     peekAllianceCharacterRecord(bot.characterID) || {};
   const names = require("./playerBotNameLibraryRuntime").getRuntime();
   let selected;
-  // Famous science-fiction alliance names first, then the name library.
-  try { selected = require("./playerBotAllianceFormationRuntime").nextSciFiName(); } catch (_) { selected = null; }
-  if (selected) selected = { name: selected.name, ticker: selected.ticker };
+  // Prefer custom name library alliances first; fall back to sci-fi names only when none are configured.
+  try { selected = names.chooseName(creator.raceID, "alliances"); }
+  catch (error) { names.reportOnce(error); return null; }
   if (!selected) {
-    try { selected = names.chooseName(creator.raceID, "alliances"); }
-    catch (error) { names.reportOnce(error); return null; }
+    try { selected = require("./playerBotAllianceFormationRuntime").nextSciFiName(); } catch (_) { selected = null; }
+    if (selected) selected = { name: selected.name, ticker: selected.ticker };
   }
   if (selected) {
     const allianceOptions = { name: selected.name, shortName: selected.ticker, description: position, url: "" };

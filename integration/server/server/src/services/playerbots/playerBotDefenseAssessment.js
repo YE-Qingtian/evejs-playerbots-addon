@@ -95,9 +95,12 @@ function assess(bot, target, scene, operation, legal, options = {}) {
     fullRoleFit ||
     (priorValidation &&
       operations.hasRoleShipFit(bot, role, { allowPartialDrones: true }));
+  const measuredFit = (operation?.miningEscortCapability || operation?.measuredWeaponPatrol) &&
+    !target?.session && require("./playerBotCombatPolicy").isPirateNpc(target)
+    ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot) : null;
   const profile = roleFit ? operations.getRoleShipFitProfile(bot, role) : null;
   const nominalDrones = profile?.droneTypeIDs?.length || 5;
-  const outputFraction = Math.min(
+  const outputFraction = measuredFit ? 1 : Math.min(
     1,
     Math.max(0, Number(fit.totalDrones) || 0) / nominalDrones,
   );
@@ -129,17 +132,17 @@ function assess(bot, target, scene, operation, legal, options = {}) {
   );
   const decision = policy.decide(
     {
-      role: roleFit ? "combat" : "noncombat",
+      role: roleFit || measuredFit ? "combat" : "noncombat",
       legal,
       state,
-      fit,
+      fit: measuredFit ? { ...fit, ammunitionReady: true } : fit,
       parameters: config.get().policy,
-      validated: fitResult.success && roleFit && fit.ready,
+      validated: fitResult.success && Boolean(measuredFit || roleFit && fit.ready),
       hasOutput: outputFraction > 0,
       alreadyEngaged:
         options.alreadyEngaged ??
         Boolean(
-          operation?.defensiveTargetID ||
+          operation?.defensiveTargetID || Number(operation?.targetID) === Number(target?.itemID) ||
             drones.some((d) => Number(d.targetID) === Number(target?.itemID)),
         ),
       ownEffectiveHP: ownHP * outputFraction,

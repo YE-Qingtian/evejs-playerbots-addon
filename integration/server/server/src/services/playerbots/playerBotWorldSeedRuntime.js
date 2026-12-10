@@ -24,7 +24,7 @@ const STRUCTURES = Object.freeze([
   { role: "industry", type: "raitaru", typeID: 35825, modules: ["Standup Manufacturing Plant I"] },
   { role: "refinery", type: "athanor", typeID: 35835, modules: ["Standup Reprocessing Facility I", "Standup Moon Drill I"] },
 ]);
-const STRUCTURE_FOR_SPECIALTY = { mining: "refinery", planetary: "refinery", industry: "industry" };
+const STRUCTURE_FOR_SPECIALTY = { mining: "refinery", industry: "industry" };
 const MINERALS = [["Tritanium", 150_000], ["Pyerite", 60_000], ["Mexallon", 20_000], ["Isogen", 6_000], ["Nocxium", 1_500], ["Zydrine", 600], ["Megacyte", 250]];
 const ORDER_TRADERS = 2;
 const JOB_BUILDERS = 2;
@@ -643,12 +643,10 @@ function outfitBot(job) {
   if (!rung) return false;
   const itemStore = require("../inventory/itemStore");
   const hangar = itemStore.ITEM_FLAGS ? itemStore.ITEM_FLAGS.HANGAR : 4;
-  const counts = new Map();
-  for (const typeID of [...(rung.moduleTypeIDs || []), ...(rung.droneTypeIDs || []), ...(rung.cargoTypeIDs || [])]) {
-    counts.set(Number(typeID), (counts.get(Number(typeID)) || 0) + 1);
-  }
-  grant(job.characterID, job.target, hangar, [[rung.hullTypeID, 1, { singleton: 1 }], ...[...counts].map(([typeID, n]) => [typeID, n])],
-    `world-seed:ship:${job.characterID}:${rung.hullTypeID}`);
+  const entries = rung.packageNeeds.map(({ typeID, quantity }) => typeID === rung.hullTypeID
+    ? [typeID, quantity, { singleton: 1 }]
+    : [typeID, quantity]);
+  grant(job.characterID, job.target, hangar, entries, `world-seed:ship:${job.characterID}:${rung.hullTypeID}`);
   const result = operations.startSeededShipUpgrade(bot.characterName, role, rung, job.target);
   if (!result.success) throw new Error(result.message);
   scheduleStep(job.characterID);
@@ -836,6 +834,9 @@ async function run() {
 }
 
 function startSeed(options = {}) {
+  if (String(process.env.EVEJS_PLAYER_BOTS_WORLD_SEED ?? "1").trim() === "0") {
+    return { success: false, message: "World seed is disabled on this server." };
+  }
   load();
   if (isRunning()) return { success: false, message: "A world seed is already running." };
   if (options.confirmation !== "SEED NEW EDEN") return { success: false, message: "Type SEED NEW EDEN to confirm." };

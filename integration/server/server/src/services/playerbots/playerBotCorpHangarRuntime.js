@@ -4,17 +4,17 @@
 // opened in EveJS, so a corporation's goods go into its office hangar at
 // headquarters, where players can see them, one division per kind of work:
 //   1 Mining (ore and minerals)   2 Planetary (PI goods)   3 Industry
-//   4 Trade                       5 Combat
+//   4 Trade                       5 Combat                   6 Ship (reserve hulls)
 // This runtime:
 //   - grants every bot in a corporation, bot-run or player-run, the roles to
 //     view and take from divisions 1-5 and from deliveries (nothing else);
-//   - names those divisions in bot-run corporations;
+//   - names those divisions for corporations using the bot hangar policy;
 //   - rents the office at headquarters for a bot-run corporation when its
 //     bot CEO is docked there (a player corporation rents its own office).
 // Without an office the goods still fall back to Corporation Deliveries.
 
-const DIVISIONS = Object.freeze({ mining: 1, planetary: 2, industry: 3, trade: 4, combat: 5 });
-const DIVISION_NAMES = Object.freeze({ 1: "Mining", 2: "Planetary", 3: "Industry", 4: "Trade", 5: "Combat" });
+const DIVISIONS = Object.freeze({ mining: 1, planetary: 2, industry: 3, trade: 4, combat: 5, ship: 6 });
+const DIVISION_NAMES = Object.freeze({ 1: "Mining", 2: "Planetary", 3: "Industry", 4: "Trade", 5: "Combat", 6: "Ship" });
 const KIND_DIVISION = Object.freeze({ mine: 1, "pi-collect": 2, industry: 3, "industry-chain": 3, gather: 3, explore: 3, "trade-run": 4, sell: 4, combat: 5 });
 const FLAG_CORP_HANGAR_1 = 115;
 
@@ -23,9 +23,23 @@ const FLAG_CORP_HANGAR_1 = 115;
 const HANGAR_TAKE = [8192n, 16384n, 32768n, 65536n, 131072n];
 const HANGAR_QUERY = [1048576n, 2097152n, 4194304n, 8388608n, 16777216n];
 const CONTAINER_TAKE = [4398046511104n, 8796093022208n, 17592186044416n, 35184372088832n, 70368744177664n];
+const HANGAR_EXTRA_DIVS_6_7 = [262144n, 524288n, 33554432n, 67108864n, 140737488355328n, 281474976710656n];
 const DELIVERIES = 2n | 4n | 8n;
 const BOT_HANGAR_ROLES = [...HANGAR_TAKE, ...HANGAR_QUERY, ...CONTAINER_TAKE].reduce((mask, bit) => mask | bit, DELIVERIES);
-const ROLE_FIELDS = ["roles", "rolesAtHQ", "rolesAtBase", "rolesAtOther"];
+const ALL_HANGAR_ROLES = HANGAR_EXTRA_DIVS_6_7.reduce((mask, bit) => mask | bit, BOT_HANGAR_ROLES);
+const CORP_ROLE_TRADER = 18014398509481984n;
+const CORP_ROLE_ACCOUNT_TAKE_1 = 134217728n;
+const PLAYER_CORP_TRADE_ROLES = CORP_ROLE_TRADER | CORP_ROLE_ACCOUNT_TAKE_1;
+function allowPlayerCorpHangarRoles() {
+  return String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_HANGAR_ROLES || "0").trim() === "1";
+}
+function allowPlayerCorpBuyInputs() {
+  return String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_BUY_INPUTS || "0").trim() === "1";
+}
+function targetHangarRoleMask() {
+  return allowPlayerCorpHangarRoles() ? ALL_HANGAR_ROLES : BOT_HANGAR_ROLES;
+}
+const ROLE_FIELDS = ["rolesAtHQ", "rolesAtBase", "rolesAtOther"];
 const CHECK_MS = 10 * 60 * 1000;
 
 function positive(value) {
@@ -54,7 +68,11 @@ function toMask(value) {
 }
 
 function divisionFor(kind) {
-  return KIND_DIVISION[String(kind || "")] || DIVISIONS.mining;
+  const key = String(kind || "");
+  if ((key === "combat" || key === "explore") && String(process.env.EVEJS_PLAYER_BOTS_LOOT_SORTING || "0").trim() === "1") {
+    return 7;
+  }
+  return KIND_DIVISION[key] || DIVISIONS.mining;
 }
 
 function isBot(characterID) {
@@ -77,36 +95,45 @@ function grantHangarRoles(corporationID, characterID) {
   const corp = positive(corporationID);
   const id = positive(characterID);
   if (!corp || !id || !isBot(id)) return false;
+  const playerManaged = require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corp);
+  if (playerManaged && !allowPlayerCorpHangarRoles()) return false;
   const key = `${corp}:${id}`;
   if (Date.now() - (checkedAt.get(key) || 0) < CHECK_MS) return false;
   checkedAt.set(key, Date.now());
   const runtime = deps.runtime();
   const member = runtime.getCorporationMember(corp, id);
   if (!member) return false;
-  if (ROLE_FIELDS.every((field) => (toMask(member[field]) & BOT_HANGAR_ROLES) === BOT_HANGAR_ROLES)) return false;
+  const roleMask = targetHangarRoleMask();
+  const needsTrader = playerManaged && allowPlayerCorpHangarRoles() && allowPlayerCorpBuyInputs() &&
+    (toMask(member.roles) & PLAYER_CORP_TRADE_ROLES) !== PLAYER_CORP_TRADE_ROLES;
+  const hasLegacyGlobalBits = (toMask(member.roles) & roleMask) !== 0n;
+  if (!hasLegacyGlobalBits && !needsTrader &&
+      ROLE_FIELDS.every((field) => (toMask(member[field]) & roleMask) === roleMask)) return false;
   runtime.updateCorporationRuntime(corp, (corporation) => {
     const current = corporation.members && corporation.members[String(id)];
     if (!current) return corporation;
-    for (const field of ROLE_FIELDS) current[field] = (toMask(current[field]) | BOT_HANGAR_ROLES).toString();
+    if (hasLegacyGlobalBits) current.roles = (toMask(current.roles) & ~roleMask).toString();
+    if (needsTrader) current.roles = (toMask(current.roles) | PLAYER_CORP_TRADE_ROLES).toString();
+    for (const field of ROLE_FIELDS) current[field] = (toMask(current[field]) | roleMask).toString();
     return corporation;
   });
   try { runtime.syncMemberStateToCharacterRecord(corp, id); } catch { /* the runtime record is authoritative */ }
   return true;
 }
 
-// Bot-run corporations name divisions 1-5 after their work.
 function nameDivisions(corporationID) {
   const corp = positive(corporationID);
-  if (!corp || !isBotRun(corp)) return false;
+  if (!corp || (!require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corp) && !isBotRun(corp))) return false;
   const runtime = deps.runtime();
   const names = runtime.getCorporationDivisionNames(corp) || {};
-  if (Object.entries(DIVISION_NAMES).every(([index, name]) => names[index] === name)) return false;
+  const updates = Object.entries(DIVISION_NAMES).filter(([index, name]) =>
+    !names[index] || names[index] === `Division ${index}` || names[index] === name);
+  if (!updates.length) return false;
   runtime.updateCorporationRuntime(corp, (corporation) => {
     corporation.divisionNames = { ...(corporation.divisionNames || {}) };
-    for (const [index, name] of Object.entries(DIVISION_NAMES)) {
-      if (!corporation.divisionNames[index] || /^Division \d$/.test(corporation.divisionNames[index])) {
-        corporation.divisionNames[index] = name;
-      }
+    for (const [index, name] of updates) {
+      const current = corporation.divisionNames[index];
+      if (!current || current === `Division ${index}` || current === name) corporation.divisionNames[index] = `${index} - ${name}`;
     }
     return corporation;
   });
@@ -192,7 +219,7 @@ async function prepareDeposit(bot, corporationID, stationID, kind) {
     locationID,
     flagID: FLAG_CORP_HANGAR_1 + division - 1,
     division,
-    label: `corporation hangar ${division} (${DIVISION_NAMES[division]})`,
+    label: `corporation hangar ${division} (${DIVISION_NAMES[division] || "Loot"})`,
   };
 }
 
@@ -216,6 +243,9 @@ function groupBotRoleCandidates(bots = []) {
 
 function grantRolesForCorporation(corp, candidateIDs) {
   if (!corp || !Array.isArray(candidateIDs) || !candidateIDs.length) return 0;
+  const playerManaged = require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corp);
+  if (playerManaged && !allowPlayerCorpHangarRoles()) return 0;
+  const wantTrader = playerManaged && allowPlayerCorpHangarRoles() && allowPlayerCorpBuyInputs();
   const runtime = deps.runtime();
   const now = Date.now();
   const pending = [];
@@ -251,7 +281,9 @@ function grantRolesForCorporation(corp, candidateIDs) {
         ? membersByID.get(id) || null
         : runtime.getCorporationMember(corp, id);
       if (!member) continue;
-      if (ROLE_FIELDS.every((field) => (toMask(member[field]) & BOT_HANGAR_ROLES) === BOT_HANGAR_ROLES)) continue;
+      const roleMask = targetHangarRoleMask();
+      const needsTrader = wantTrader && (toMask(member.roles) & PLAYER_CORP_TRADE_ROLES) !== PLAYER_CORP_TRADE_ROLES;
+      if (!needsTrader && ROLE_FIELDS.every((field) => (toMask(member[field]) & roleMask) === roleMask)) continue;
       needsGrant.push(id);
     } catch { /* next pass */ }
   }
@@ -264,9 +296,12 @@ function grantRolesForCorporation(corp, candidateIDs) {
       for (const id of needsGrant) {
         const current = corpMembers[String(id)];
         if (!current) continue;
-        if (ROLE_FIELDS.every((field) => (toMask(current[field]) & BOT_HANGAR_ROLES) === BOT_HANGAR_ROLES)) continue;
+        const roleMask = targetHangarRoleMask();
+        const needsTrader = wantTrader && (toMask(current.roles) & PLAYER_CORP_TRADE_ROLES) !== PLAYER_CORP_TRADE_ROLES;
+        if (!needsTrader && ROLE_FIELDS.every((field) => (toMask(current[field]) & roleMask) === roleMask)) continue;
+        if (needsTrader) current.roles = (toMask(current.roles) | PLAYER_CORP_TRADE_ROLES).toString();
         for (const field of ROLE_FIELDS) {
-          current[field] = (toMask(current[field]) | BOT_HANGAR_ROLES).toString();
+          current[field] = (toMask(current[field]) | roleMask).toString();
         }
         grantedIDs.push(id);
       }
@@ -298,6 +333,7 @@ async function grantRolesToRosterAsync(bots = [], checkpoint = null) {
   for (const [corp, candidateIDs] of groupBotRoleCandidates(bots)) {
     try {
       changed += grantRolesForCorporation(corp, candidateIDs);
+      nameDivisions(corp);
     } catch { /* next pass */ }
     if (typeof checkpoint === "function") await checkpoint();
   }
@@ -309,9 +345,13 @@ module.exports = {
   DIVISIONS,
   DIVISION_NAMES,
   divisionFor,
+  isBotRun,
+  officeAt,
+  officeLocationID,
   ensureOffice,
   officeAt,
   grantHangarRoles,
+  grantRolesForCorporation,
   grantRolesToRoster,
   grantRolesToRosterAsync,
   nameDivisions,

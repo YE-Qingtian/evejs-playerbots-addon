@@ -527,10 +527,13 @@ function releaseStalledRoute(task) {
   }
   const tasks = require("./playerBotTaskRuntime");
   if (tasks.getTask(task.taskID)?.status === "queued") tasks.cancelTask(task.taskID);
+  const outcome = !stopped ? "cancelled the route" : stopped.success
+    ? `requested an operation stop: ${String(stopped.message || "").slice(0, 120)}`
+    : `preserved the operation after cancelling its stalled route: ${String(stopped.message || "").slice(0, 120)}`;
   require("../../utils/logger").warn(
     `[PlayerBots] Route ${task.taskID} char=${characterID} made no progress for ${minutes} min ` +
       `(stage ${task.progress && task.progress.stage || "none"}; blockers: ${blockers}); ` +
-      `${stopped ? `stopped its operation: ${String(stopped.message || "").slice(0, 120)}` : "cancelled the route"}.`,
+      `${outcome}.`,
   );
   return { processed: true, stalled: true, taskID: task.taskID, blockers };
 }
@@ -776,9 +779,10 @@ async function ensureActiveBotStep(characterID, options = {}) {
   const normalizedID = Math.trunc(Number(characterID) || 0);
   if (!normalizedID) return { scheduled: false, reason: "missing-character-id" };
   const operation = require("./playerBotOperationRuntime").getOperation(normalizedID);
-  const cycle = require("./playerBotIndustryCycleRuntime").getCycle(normalizedID);
+  const cycles = require("./playerBotIndustryCycleRuntime");
+  const cycle = cycles.getCycle(normalizedID);
   const operationActive = operation && ["active", "holding"].includes(operation.status);
-  const cycleActive = cycle && ["active", "holding"].includes(cycle.status);
+  const cycleActive = cycles.shouldAdvanceCycle(cycle);
   if (!operationActive && !cycleActive) return { scheduled: false, reason: "no-active-work" };
   if (!durableScheduler) throw new Error("PLAYERBOT_SCHEDULER_NOT_BOUND");
   const ignoreJobID = String(options.ignoreRunningJobID || "");
@@ -889,10 +893,11 @@ async function handleIndustryCycleJob(job = {}) {
   // The work sleeps now: the pilot logs off until it wakes. A docked step
   // that will really start 30 s or more from now (its delay plus how late
   // steps start at the moment) is a nap (playerBotDormancyRuntime).
-  if (directorProcessOwnsWork() && !rescueStep) {
+  const canSleep = !connectionSpace.keepAllBotsOnline?.() && directorProcessOwnsWork() && !rescueStep;
+  if (canSleep) {
     try { require("./playerBotDormancyRuntime").nap(characterID, delayMs + staggerMs + stepLatenessMs); } catch (_) { /* naps are optional */ }
   }
-  const sleep = directorProcessOwnsWork() && !rescueStep ? sleepingWork(characterID) : null;
+  const sleep = canSleep ? sleepingWork(characterID) : null;
   if (sleep) {
     connectionSpace.releaseAdmission(characterID);
     // A nap keeps the step's own time (it runs when the scheduler gets to
@@ -1272,24 +1277,38 @@ async function runAutonomyCycle(options = {}) {
     piSummary.leasesRecovered = reconciliation.recovered;
   }
   mark("task-leases");
+  const piEnabled = require("./playerBotConfigurationRuntime").getSettings().planetaryEnabled;
   const maintenanceBots = addonChunk ? globalBots : bots;
-  const enqueued = typeof tasks.requestExtractorMaintenanceBatchDurable === "function"
-    ? await tasks.requestExtractorMaintenanceBatchDurable(maintenanceBots)
-    : tasks.requestExtractorMaintenanceBatch(maintenanceBots);
-  piSummary.colonyCount = enqueued.colonyCount;
-  piSummary.tasksQueued = enqueued.tasks.filter((entry) => entry.created).length;
   const botsByID = new Map((maintenanceBots.length ? maintenanceBots : bots)
     .map((bot) => [Number(bot.characterID), bot]));
-  for (const bot of (maintenanceBots.length ? maintenanceBots : bots)) {
-    const colonyCount = Number(enqueued.coloniesByCharacter[Number(bot.characterID)]) || 0;
-    if (!colonyCount || !bot.specialty) continue;
-    piSummary.coloniesBySpecialty[bot.specialty] =
-      (Number(piSummary.coloniesBySpecialty[bot.specialty]) || 0) + colonyCount;
+  if (piEnabled) {
+    const enqueued = typeof tasks.requestExtractorMaintenanceBatchDurable === "function"
+      ? await tasks.requestExtractorMaintenanceBatchDurable(maintenanceBots)
+      : tasks.requestExtractorMaintenanceBatch(maintenanceBots);
+    piSummary.colonyCount = enqueued.colonyCount;
+    piSummary.tasksQueued = enqueued.tasks.filter((entry) => entry.created).length;
+    for (const bot of (maintenanceBots.length ? maintenanceBots : bots)) {
+      const colonyCount = Number(enqueued.coloniesByCharacter[Number(bot.characterID)]) || 0;
+      if (!colonyCount || !bot.specialty) continue;
+      piSummary.coloniesBySpecialty[bot.specialty] =
+        (Number(piSummary.coloniesBySpecialty[bot.specialty]) || 0) + colonyCount;
+    }
+    await yieldToEventLoop();
+  } else if (!addonChunk || options.includeGlobalMaintenance === true) {
+    try {
+      const stalePiTasks = tasks.listTasks({ limit: 500 }).filter((task) =>
+        task && ["queued", "leased"].includes(task.status) &&
+        ["planetary.extractor-maintenance", "playerbot.planetary.autoexport"].includes(task.kind),
+      );
+      for (const staleTask of stalePiTasks) {
+        if (typeof tasks.cancelTaskDurable === "function") await tasks.cancelTaskDurable(staleTask.taskID);
+        else if (typeof tasks.cancelTask === "function") tasks.cancelTask(staleTask.taskID);
+      }
+    } catch (_) { /* best-effort purge */ }
   }
-  await yieldToEventLoop();
 
   mark("extractor-batch");
-  for (let processed = 0; processed < bots.length; processed += 1) {
+  if (piEnabled) for (let processed = 0; processed < bots.length; processed += 1) {
     const piClaimOptions = {
       supportedKinds: [taskKind],
       ...(addonChunk ? { providerCharacterIDSet } : {}),
@@ -1345,22 +1364,24 @@ async function runAutonomyCycle(options = {}) {
   }
 
   mark("extractor-restarts");
-  try {
-    if (globalBots.length) {
-      const reconciliation = planetaryExportRuntime.reconcileAutoExportPolicies(globalBots);
-      planetaryExportSummary.policiesReconciled = reconciliation.added;
+  if (piEnabled) {
+    try {
+      if (globalBots.length) {
+        const reconciliation = planetaryExportRuntime.reconcileAutoExportPolicies(globalBots);
+        planetaryExportSummary.policiesReconciled = reconciliation.added;
+      }
+      const exportCycle = await planetaryExportRuntime.scheduleAutoExportTasks(
+        bots,
+        taskCycleID,
+      );
+      planetaryExportSummary.tasksQueued = exportCycle.scheduled;
+      planetaryExportSummary.skippedReplay = exportCycle.skippedReplay;
+    } catch (error) {
+      planetaryExportSummary.failedCount += 1;
+      planetaryExportSummary.lastError = String(error && error.message || error).slice(0, 240);
     }
-    const exportCycle = await planetaryExportRuntime.scheduleAutoExportTasks(
-      bots,
-      taskCycleID,
-    );
-    planetaryExportSummary.tasksQueued = exportCycle.scheduled;
-    planetaryExportSummary.skippedReplay = exportCycle.skippedReplay;
-  } catch (error) {
-    planetaryExportSummary.failedCount += 1;
-    planetaryExportSummary.lastError = String(error && error.message || error).slice(0, 240);
+    await yieldToEventLoop();
   }
-  await yieldToEventLoop();
 
   mark("pi-export-schedule");
   try {
@@ -1465,7 +1486,7 @@ async function runAutonomyCycle(options = {}) {
     await yieldToEventLoop();
   }
   mark("autobuy");
-  for (let processed = 0; processed < bots.length; processed += 1) {
+  for (let processed = 0; piEnabled && processed < bots.length; processed += 1) {
     const exportClaimOptions = {
       supportedKinds: [planetaryExportRuntime.TASK_KIND],
       ...(addonChunk ? { providerCharacterIDSet } : {}),
@@ -1606,7 +1627,9 @@ async function runAutonomyCycle(options = {}) {
   let marketMakingSummary = { traders: 0, buyOrdersPlaced: 0, unitsListed: 0, failures: 0 };
   if (globalBots.length) {
     try {
-      marketMakingSummary = await require("./playerBotMarketMakerRuntime").runMarketMakerPass(globalBots);
+      const marketMaker = require("./playerBotMarketMakerRuntime");
+      marketMaker.scheduleRepricing();
+      marketMakingSummary = await marketMaker.runMarketMakerPass(globalBots);
     } catch (error) {
       marketMakingSummary.failures += 1;
       marketMakingSummary.lastError = String(error && error.message || error).slice(0, 180);
@@ -1619,6 +1642,7 @@ async function runAutonomyCycle(options = {}) {
   if (globalBots.length) {
     try {
       profitShareSummary = await require("./playerBotCorpEconomyRuntime").settleProfitShares(globalBots);
+      await require("./playerBotVillagerEconomyRuntime").settleDividends(globalBots);
     } catch (error) {
       profitShareSummary.failures += 1;
       profitShareSummary.lastError = String(error && error.message || error).slice(0, 180);
@@ -1666,7 +1690,7 @@ async function runAutonomyCycle(options = {}) {
       `industryTasks=${industrySummary.manufactureTasksQueued + industrySummary.deliveryTasksQueued} ` +
       `industryRuns=${industrySummary.unitsManufactured} industryISK=${industrySummary.iskSpent.toFixed(2)} ` +
       `industryQuoteFailures=${industrySummary.quoteFailures} industryOverBudget=${industrySummary.overBudget} ` +
-      `autowork=${directorThinkSummary ? `independent-thinks=${directorThinkSummary.scheduled} scheduled; fleet-active=${Number(directorSummary && directorSummary.active) || 0}` : addonChunk ? "per-pilot-think-scheduled" : directorSummary ? "per-pilot-think-scheduled" : "error"} ` +
+      `autowork=${directorThinkSummary ? `${directorThinkSummary.skipped ? directorThinkSummary.skipped : `independent-thinks=${directorThinkSummary.scheduled} scheduled`}; fleet-active=${directorSummary ? directorSummary.active : "error"}` : addonChunk ? "per-pilot-think-scheduled" : directorSummary ? "per-pilot-think-scheduled" : "error"} ` +
       `autoworkError=${directorError || "none"} ` +
       `corpProfitShare=${profitShareSummary.contributions}/${profitShareSummary.eligibleBots} ` +
       `corpProfitShareISK=${profitShareSummary.amount.toFixed(2)} ` +

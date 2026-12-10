@@ -23,26 +23,57 @@ function extractBlock(source, start, end) {
   return source.slice(from, source.indexOf(end, from) + end.length);
 }
 
-function ladder(characters) {
+function ladder(characters, reviewedItems = null) {
+  const { fittings } = require(path.join(DIR, "data/bot-progression-fits.json"));
+  const approved = fittings.find((fit) => fit.id === "iteron-mark-v");
+  const iteron = { ...approved, progressionFit: true, moduleTypeIDs: approved.slots.map(([typeID]) => typeID),
+    fitSlotPlan: approved.slots.map(([typeID, flagID]) => ({ typeID, flagID })) };
   const source = fs.readFileSync(path.join(DIR, "playerBotOperationRuntime.js"), "utf8");
   const code = [
     extractBlock(source, "const SHIP_LADDER = Object.freeze({", "\n});\n"),
     extractBlock(source, "const TRADE_RACES", ";\n"),
     "const resolvedLadderRungs = new WeakMap();",
-    ...["normalizePositiveInteger", "resolveLadderTypeID", "resolveShipLadderRung", "botRaceID", "roleLadder", "nextShipUpgrade"]
+    ...["normalizePositiveInteger", "resolveLadderTypeID", "resolveShipLadderRung", "botRaceID", "roleLadder", "nextShipUpgrade", "legacyShipUpgrade", "shipMatchesRungModules"]
       .map((name) => extractFunction(source, name)),
     "this.api = { nextShipUpgrade, roleLadder };",
   ].join("\n");
+  const moduleTypes = new Map([
+    ["Medium Shield Extender I", 3829], ["EM Shield Amplifier I", 1808],
+    ["Thermal Shield Amplifier I", 2529], ["Kinetic Shield Amplifier I", 2537],
+    ["Expanded Cargohold I", 1317], ["Damage Control I", 2046], ["Inertial Stabilizers I", 1401],
+  ]);
+  const fittedModules = new Map([
+    [12747, [3829, 3829, 3829, 1808, 2529, 2046, 1317, 1317, 1317]],
+    [20189, [1317, 1317, 1401]],
+    [28846, [1317, 1317, 1401]],
+  ]);
   const context = {
     Map, Set, WeakMap, Number, Object, Array, Math, String,
+    explorationFits: require(path.join(DIR, "playerBotExplorationFits")),
     getCharacterRecord: (id) => characters.get(Number(id)) || null,
     canUseRung: () => true,
+    canPickRung: () => true,
     hasSkills: () => true,
     selectBootstrapRung: () => null,
     require: (id) => {
-      if (id === "../inventory/itemStore") return { listCharacterItems: () => [], ITEM_FLAGS: { CARGO_HOLD: 5, DRONE_BAY: 87 } };
-      if (id === "../fitting/liveFittingState") return { isEffectivelyOnlineModule: () => true };
-      if (id === "./playerBotFitResolver") return { getRungs: () => [] };
+      if (id === "./playerBotShipKitRuntime") return { get: () => null };
+      if (id === "./playerBotFitCatalogRuntime") return { ladderRungFor: () => null };
+      if (id === "./playerBotFitResolver") return {
+        ...require(path.join(DIR, "playerBotFitResolver")),
+        getRungs: (_role, raceID) => reviewedItems && raceID === 8 ? [iteron] : [],
+      };
+      if (id === "../inventory/itemStore") return {
+        listCharacterItems: (characterID, { flagID }) => flagID ? [] :
+          (characters.get(characterID)?.shipTypeID === 657 && reviewedItems
+            ? reviewedItems
+            : (fittedModules.get(characters.get(characterID)?.shipTypeID) || []).map(typeID => ({ typeID, flagID: 11 }))),
+        ITEM_FLAGS: { CARGO_HOLD: 5, DRONE_BAY: 87 },
+      };
+      if (id === "../fitting/liveFittingState") return { isEffectivelyOnlineModule: (item) => item.online !== false, isFittedModuleItem: () => true };
+      if (id === "../inventory/itemTypeRegistry") return {
+        resolveItemByName: (name) => moduleTypes.has(name)
+          ? { success: true, match: { typeID: moduleTypes.get(name) } } : { success: false },
+      };
       throw new Error(`Unexpected dependency: ${id}`);
     },
     getInventory: () => ({ unitsOf: () => 1 }),
@@ -70,6 +101,16 @@ test("traders climb their own race's hauler line to the Jump Freighter", () => {
   assert.equal(next(5).hullTypeID, 28848, "from another race's freighter, its own race's Jump Freighter");
   assert.equal(next(6).hullTypeID, 649, "Caldari line by default");
   assert.ok(next(3).minBalance >= 12_000_000_000, "a Jump Freighter needs the ISK for it");
+});
+
+test("reviewed Iteron's fitted rigs do not trigger duplicate refits", () => {
+  const fit = require(path.join(DIR, "data/bot-progression-fits.json")).fittings.find(({ id }) => id === "iteron-mark-v");
+  const items = fit.slots.map(([typeID, flagID]) => ({ typeID, flagID }));
+  const bot = { characterID: 7 };
+  const api = ladder(new Map([[7, { raceID: 8, shipTypeID: 657, shipID: 42 }]]), items);
+  assert.notEqual(api.nextShipUpgrade(bot, "trade")?.replenishOnly, true);
+  items.pop();
+  assert.equal(api.nextShipUpgrade(bot, "trade")?.replenishOnly, true);
 });
 
 function tradeRun(overrides = {}) {
@@ -181,20 +222,77 @@ test("the director upgrades a trader's hauler, then sends it on trade runs, and 
     Date, Number,
     TRADE_RUN_COOLDOWN_MS: 30 * 60 * 1000,
     upgradeCoolingDown: () => false,
-    hubStationFor: () => 60011866,
     require: (id) => {
+      if (id === "./playerBotVillagerEconomyRuntime") return { isPlayerManaged: () => false };
+      if (id === "./playerBotIndustryChainRuntime") return { shouldAssignHauler: () => false };
       assert.equal(id, "./playerBotTradeRunRuntime");
       return { planTradeRun: () => plan };
     },
   };
-  vm.runInNewContext(`${extractFunction(source, "chooseTradeAssignment")}\nthis.choose = chooseTradeAssignment;`, context);
-  const operations = (fields) => ({ nextShipUpgrade: () => null, getOperation: () => null, hasRoleShipFit: () => true, findUpgradeMarketStation: () => 60003760, ...fields });
+  vm.runInNewContext(`${extractFunction(source, "chooseAffordableUpgradeAssignment")}\n${extractFunction(source, "chooseTradeAssignment")}\nthis.choose = chooseTradeAssignment;`, context);
+  const operations = (fields) => ({
+    nextShipUpgrade: () => null, getOperation: () => null, hasRoleShipFit: () => true,
+    planAffordableShipUpgrade: () => ({ marketStationID: 60003760 }), ...fields,
+  });
   const bot = { characterID: 7, specialty: "trade" };
   const upgrade = plain(context.choose(bot, {}, 3e9, operations({ nextShipUpgrade: () => ({ minBalance: 2_500_000_000 }) })));
   assert.deepEqual(upgrade, { kind: "upgrade", role: "trade", marketStationID: 60003760 });
-  assert.equal(context.choose(bot, {}, 1e9, operations({ nextShipUpgrade: () => ({ minBalance: 2_500_000_000 }) })).kind, "trade-run", "not enough ISK yet: keep trading");
+  assert.equal(context.choose(bot, {}, 1e9, operations({ nextShipUpgrade: () => ({ minBalance: 2_500_000_000 }) })).kind, "upgrade", "the actual kit quote determines affordability");
+  assert.equal(context.choose(bot, {}, 3e9, operations({
+    nextShipUpgrade: () => ({ minBalance: 2_500_000_000 }),
+    planAffordableShipUpgrade: () => null,
+  })).kind, "trade-run", "keep trading when there is no affordable upgrade package");
   assert.equal(context.choose(bot, {}, 1e9, operations({ getOperation: () => ({ kind: "trade-run", updatedAt: new Date().toISOString() }) })), null, "rests between runs");
   plan = null;
   assert.equal(context.choose(bot, {}, 1e9, operations()), null, "a hub with stock: wait docked");
   assert.equal(context.choose(bot, {}, 1e9, operations({ hasRoleShipFit: () => false })), undefined, "no hauler yet: ordinary work");
+});
+
+test("the director gives a free trader corporation transport, then market transport, then agent work", () => {
+  const source = fs.readFileSync(path.join(DIR, "playerBotDirectorRuntime.js"), "utf8");
+  let pendingShipment = true;
+  let marketPlan = { items: [{ typeID: 34 }] };
+  let missionChecks = 0;
+  const missionPlan = { missionKind: "transport" };
+  const operationRuntime = { hasRoleShipFit: () => true };
+  const context = {
+    operationRuntime,
+    TRADE_RUN_COOLDOWN_MS: 30 * 60 * 1000,
+    missionIsLive: () => true,
+    getCharacterWallet: () => ({ balance: 1e6 }),
+    readSharedCharacterRecord: () => ({}),
+    require(id) {
+      switch (id) {
+        case "./playerBotVillagerEconomyRuntime": return { isPlayerManaged: () => false };
+        case "./playerBotIndustryChainRuntime": return { shouldAssignHauler: () => pendingShipment };
+        case "./playerBotTradeDealsRuntime": return { planDelivery: () => null };
+        case "./playerBotTradeRunRuntime": return { planTradeRun: () => marketPlan };
+        case "./playerBotAgentMissionRuntime": return { getPlan: () => { missionChecks += 1; return missionPlan; } };
+        default: throw new Error(`Unexpected dependency: ${id}`);
+      }
+    },
+  };
+  const dispatch = extractBlock(source, "    const liveMission = missionIsLive(", "    if (!assignment) assignment = chooseAssignment");
+  vm.runInNewContext(`
+    ${extractFunction(source, "chooseTradeAssignment")}
+    this.dispatch = (specialty) => {
+      const bot = { characterID: 7, specialty };
+      const BOT_CAPACITY = { getBotSystemID: () => 1 };
+      const humanControlled = false, overSystemLimit = false;
+      const activeAgentMissions = 0, maxAgentMissions = 1, summary = { "agent-mission": 0 };
+      const options = { plannedByProcess: true };
+      let assignment = null;
+      ${dispatch.split("\n").slice(0, -1).join("\n")}
+      return assignment;
+    };
+  `, context);
+
+  assert.deepEqual(plain(context.dispatch("trade")), { kind: "industry-chain", haulOnly: true });
+  pendingShipment = false;
+  assert.deepEqual(plain(context.dispatch("trade")), { kind: "trade-run", plan: marketPlan });
+  assert.equal(missionChecks, 0);
+  marketPlan = null;
+  assert.deepEqual(plain(context.dispatch("trade")), { kind: "agent-mission", plan: missionPlan });
+  pendingShipment = true;
+  assert.deepEqual(plain(context.dispatch("security")), { kind: "agent-mission", plan: missionPlan });
 });

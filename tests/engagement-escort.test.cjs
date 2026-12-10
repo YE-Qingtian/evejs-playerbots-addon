@@ -26,7 +26,10 @@ function escortEncounter(mode = "security", initialTargetID = 99) {
   const rows = new Map();
   const repository = {
     ensureTable() {},
-    read(table, key) { return { success: true, data: rows.get(key) }; },
+    read(table, key) {
+      const data = key === "/" ? Object.fromEntries([...rows].map(([key, row]) => [key.slice(1), row])) : rows.get(key);
+      return { success: true, data };
+    },
     write(table, key, value) {
       rows.set(key, structuredClone(value));
       if (value.playerBotOperationRecord) events.push(value.playerBotOperationRecord.pendingCombatAction ? "save-pending" : "save");
@@ -50,7 +53,7 @@ function escortEncounter(mode = "security", initialTargetID = 99) {
   ship.session = session;
   const beltID = 500;
   const mining = {
-    characterID: 13, escortCharacterID: bot.characterID, beltID, miningEscortSystemID: scene.systemID,
+    characterID: 13, kind: "mine", status: "active", stage: "mining", escortCharacterID: bot.characterID, beltID, miningEscortSystemID: scene.systemID,
     miningEscortGroupKey: scene.systemID + ":" + beltID, escortRequiredTier: 1,
   };
   const world = { acceptFirst: true, sameScope: true };
@@ -103,8 +106,10 @@ function escortEncounter(mode = "security", initialTargetID = 99) {
     }) },
     "./playerBotDefenseAssessment": { enabled: () => false },
     "./playerBotEconomyRuntime": { BOT_HUB_STATION_ID: 60001001 },
+    "./playerBotExplorationFits": require(path.join(root, "playerBotExplorationFits")),
     "./playerBotInventoryRuntime": {},
     "./playerBotLocalDefenseAdapter": { hasLease: () => false },
+    "./playerBotOperationRecords": require(path.join(root, "playerBotOperationRecords")),
     "./playerBotPerformanceTelemetry": { getTelemetry: () => ({ recordWork() {} }) },
     "./playerBotRuntime": { listBots: () => [bot] },
     "./playerBotSpaceRuntime": space,
@@ -131,7 +136,8 @@ function escortEncounter(mode = "security", initialTargetID = 99) {
   const saved = () => operations.getOperation(bot.characterID);
   const state = () => services["./playerBotMiningEscortRuntime"].getEscortState(mining);
   const advance = () => operations.advanceOperation(bot.characterID);
-  return { alert, advance, state, saved, events, drones, target, ship, scene, world };
+  const saveMining = (fields) => operations._testing.saveOperation({ ...mining, ...fields });
+  return { alert, advance, state, saved, events, drones, target, ship, scene, world, saveMining };
 }
 
 test("A guard adopts a drone's existing target and the miner sees the persisted engagement", async () => {
@@ -249,4 +255,15 @@ test("A stale out-of-control-range target can only be adopted after re-entering 
   assert.equal((await s.advance()).delayMs, 15_000);
   assert.equal(s.state().ready, true);
   assert.deepEqual(s.events, ["follow", "save"]);
+});
+
+test("An escort holds the belt while its miner is staged for departure", async () => {
+  const s = escortEncounter("security", null);
+  s.scene.getVisibleEntitiesForSession = () => [];
+  s.saveMining({ stage: "undock", miningEscortStaging: Date.now() });
+  assert.equal((await s.advance()).delayMs, 2_000, s.saved().lastError);
+  assert.equal(s.saved().stage, "engage");
+  s.saveMining({ status: "complete", stage: "undock" });
+  assert.equal((await s.advance()).delayMs, 15_000, s.saved().lastError);
+  assert.equal(s.saved().stage, "return");
 });

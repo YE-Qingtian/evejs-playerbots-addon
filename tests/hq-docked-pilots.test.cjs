@@ -21,22 +21,29 @@ function slice(source, from, to) {
 }
 
 test("a player corporation's pilots are not held while its players are online", () => {
-  assert.doesNotMatch(director, /held for its players/);
-  assert.doesNotMatch(director, /shouldDeferHumanCorporationBot/);
-  assert.doesNotMatch(fs.readFileSync(require.resolve(`${SERVICES}/playerBotConfigurationRuntime`), "utf8"), /humanCorpWorkingMin/);
+  const env = fs.readFileSync(require.resolve("../deploy/villager.env"), "utf8");
+  assert.match(env, /^EVEJS_PLAYER_BOTS_DEFER_HUMAN_CORP=0$/m);
+  const context = { process: { env: { EVEJS_PLAYER_BOTS_DEFER_HUMAN_CORP: "0" } } };
+  vm.runInNewContext(`${slice(director, "function shouldDeferHumanCorporationBot(", "\n}\n")}\n}
+    this.defer = shouldDeferHumanCorporationBot;`, context);
+  assert.equal(context.defer({ hasHuman: true }), false);
 });
 
-function idleSov({ fit = false, request = null, rearm = null } = {}) {
+function idleSov({ fit = false, measured = false, request = null, rearm = null } = {}) {
   const context = {
     rearmCalls: [],
     require: (id) => {
-      if (id === "./playerBotMiningEscortRuntime") return { findPendingMiningEscortRequest: () => request };
+      if (id === "./playerBotMiningEscortRuntime") {
+        return { findPendingMiningEscortRequest: (_bot, options) => options.requireFit && fit && request?.requiredTier <= 2 ? request : null };
+      }
+      if (id === "./playerBotCombatFitRuntime") return { getWeaponPatrolProfile: () => measured ? {} : null };
       throw new Error(`Unexpected dependency: ${id}`);
     },
     Number,
   };
   context.chooseRearmAssignment = (bot, role) => { context.rearmCalls.push(role); return rearm; };
-  vm.runInNewContext(`${slice(director, "function chooseIdleSovereigntySecurity(", "function chooseRearmAssignment(")}
+  vm.runInNewContext(`${slice(director, "function chooseMiningEscortAssignment(", "function findCoreInstallPlan(")}
+    ${slice(director, "function chooseIdleSovereigntySecurity(", "function chooseRearmAssignment(")}
     this.choose = chooseIdleSovereigntySecurity;`, context);
   const operationRuntime = {
     hasRoleShipFit: (bot, role) => role === "security" && fit,
@@ -48,6 +55,7 @@ function idleSov({ fit = false, request = null, rearm = null } = {}) {
 test("a sovereignty pilot with nothing to take guards miners or patrols as security", () => {
   const sov = { characterID: 1, specialty: "sovereignty" };
   assert.deepEqual({ ...idleSov({ fit: true }).choose(sov) }, { kind: "combat", mode: "security" });
+  assert.deepEqual({ ...idleSov({ measured: true }).choose(sov) }, { kind: "combat", mode: "security" });
   assert.deepEqual({ ...idleSov({ fit: true, request: { characterID: 9, requiredTier: 2 } }).choose(sov) },
     { kind: "combat", mode: "security", miningEscortForCharacterID: 9 });
   assert.deepEqual({ ...idleSov({ fit: true, request: { characterID: 9, requiredTier: 3 } }).choose(sov) },

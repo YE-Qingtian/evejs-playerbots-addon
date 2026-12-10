@@ -13,7 +13,7 @@ const POLICY_PATH = "/_tradePolicies";
 const AUTO_BUY_POLICY_PATH = "/_tradeBuyPolicies";
 const SCHEDULE_PATH = "/_tradeSchedule";
 const MAX_TRADE_BUDGET_ISK = 1_000_000_000;
-const MAX_TRADE_QUANTITY = 100_000;
+const MAX_TRADE_QUANTITY = 1_000_000_000;
 const MAX_PLAYERBOT_SELL_ORDER_DAYS = 90;
 const MAX_TRADE_UNIT_PRICE_ISK = 1_000_000_000;
 // One Freighter or Jump Freighter hull (the dearest, an Ark, lists near 11B).
@@ -90,15 +90,15 @@ function normalizeIsk(value) {
   return Math.round(numeric * 100) / 100;
 }
 
-function countHangarUnits(characterID, stationID, typeID) {
-  return itemStore.listCharacterItems(characterID, {
+function countHangarUnits(characterID, stationID, typeID, assetOwner) {
+  const items = assetOwner?.isCorp
+    ? itemStore.listOwnedItems(assetOwner.ownerID, { locationID: stationID, flagID: itemStore.ITEM_FLAGS.CORP_DELIVERIES, typeID })
+    : itemStore.listCharacterItems(characterID, {
     locationID: stationID,
     flagID: itemStore.ITEM_FLAGS.HANGAR,
     typeID,
-  }).reduce((total, item) => {
-    const units = Number(item && (item.stacksize ?? item.quantity));
-    return total + (Number.isFinite(units) && units > 0 ? Math.trunc(units) : 1);
-  }, 0);
+    });
+  return items.reduce((total, item) => total + itemUnitCount(item), 0);
 }
 
 function itemUnitCount(item) {
@@ -240,6 +240,7 @@ function resolveTradeAssetOwner(context, options = {}) {
       success: true,
       isCorp: false,
       ownerID: Number(context.bot.characterID),
+      locationID: context.stationID,
       flagID: itemStore.ITEM_FLAGS.HANGAR,
       accountKey: null,
       session: context.session,
@@ -255,14 +256,59 @@ function resolveTradeAssetOwner(context, options = {}) {
   }
   const constants = require("../industry/industryConstants");
   const accountKey = 999 + walletDivision;
+  const hangars = require("./playerBotCorpHangarRuntime");
+  const session = { ...context.session, corpAccountKey: accountKey };
+  const policy = require("./playerBotVillagerEconomyRuntime");
+  const allowPlayerCorpTrade = policy.isPlayerManaged(corporationID) &&
+    String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_HANGAR_ROLES || "0").trim() === "1" &&
+    String(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORP_BUY_INPUTS || "0").trim() === "1";
+  if (policy.enabled() && ((!policy.isPlayerManaged(corporationID) && hangars.isBotRun(corporationID)) || allowPlayerCorpTrade)) {
+    const { getCorporationWalletDivisionTakeRole } = require("../corporation/corporationRuntimeState");
+    const { getSessionCorporationRoleMask } = require("../corporation/corporationRoleChecks");
+    session.corprole = getSessionCorporationRoleMask(session) | 18014398509481984n |
+      getCorporationWalletDivisionTakeRole(accountKey);
+  }
   return {
     success: true,
     isCorp: true,
     ownerID: corporationID,
+    locationID: hangars.officeLocationID(hangars.officeAt(corporationID, context.stationID)),
     flagID: constants.ITEM_FLAG_CORP_HANGAR_1 + hangarDivision - 1,
     accountKey,
-    session: { ...context.session, corpAccountKey: accountKey },
+    session,
   };
+}
+
+function isInMarketHangar(item, owner) {
+  return Number(item?.ownerID) === owner.ownerID && Number(item.locationID) === owner.locationID &&
+    Number(item.flagID) === owner.flagID;
+}
+
+async function fileSaleStock(bot, stationID, item, quantity, kind, operationID) {
+  const corporationID = Number(playerBotSpace.getActorSession(bot).corporationID);
+  const hangars = require("./playerBotCorpHangarRuntime");
+  const policy = require("./playerBotVillagerEconomyRuntime");
+  const allowLootDeposit = kind === "combat" && String(process.env.EVEJS_PLAYER_BOTS_LOOT_SORTING || "0").trim() === "1";
+  if (!policy.enabled() || (policy.isPlayerManaged(corporationID) && !allowLootDeposit) || (!hangars.isBotRun(corporationID) && !allowLootDeposit) ||
+      Number(item?.ownerID) !== Number(bot.characterID) || Number(item.locationID) !== stationID ||
+      Number(item.flagID) !== itemStore.ITEM_FLAGS.HANGAR) return null;
+  const target = await hangars.prepareDeposit(bot, corporationID, stationID, kind);
+  const locationID = target?.locationID || stationID;
+  const flagID = target?.flagID || itemStore.ITEM_FLAGS.CORP_DELIVERIES;
+  const result = require("./playerBotIndustryStock").sendPortion({
+    itemID: item.itemID,
+    typeID: item.typeID,
+    units: quantity,
+    ownerID: bot.characterID,
+    sourceID: stationID,
+    sourceFlag: itemStore.ITEM_FLAGS.HANGAR,
+    receiptKey: `villager:09:stock:${operationID}:${item.itemID}`,
+    target: { corporationID, locationID, flagID },
+  });
+  if (!result.success) return null;
+  const filed = result.data.changes.map(change => change.item).find(row =>
+    row?.ownerID === corporationID && row.locationID === locationID && row.flagID === flagID);
+  return filed ? { item: filed, corporationID, hangarDivision: target?.division || null } : null;
 }
 
 function getMarketTransactions(assetOwner, characterID) {
@@ -290,7 +336,12 @@ function rowsFromMarketRowset(rowset) {
 }
 
 async function readRegionalOrders(context, typeID) {
-  const response = await getMarketProxy().Handle_GetOrders([typeID], context.session);
+  let response;
+  try {
+    response = await getMarketProxy().Handle_GetOrders([typeID], context.session);
+  } catch (error) {
+    throw new Error(getMarketAuthorityErrorMessage(error), { cause: error });
+  }
   const rowsets = response && response.args && response.args[1] && response.args[1].value;
   if (!Array.isArray(rowsets) || rowsets.length < 2) {
     throw new Error("MARKET_QUOTE_RESPONSE_SHAPE_INVALID");
@@ -334,7 +385,11 @@ async function readBestAskOutsideJita(botQuery, typeID, minimumQuantity = 1, exc
   if (!type.success) return type;
   try {
     const orders = await readRegionalOrders(context, type.typeID);
-    const bestAsk = selectBestAskOutsideJita(orders.sells, minimumQuantity, isJitaStation, excludedStationID);
+    const market = require("./playerBotRegionalMarketRuntime");
+    const ceiling = market.priceCeiling(type.typeID, context.stationID);
+    const competitive = ceiling ? orders.sells.filter(order =>
+      market.deliveredPrice(order.price, order.stationID, context.stationID) <= ceiling) : orders.sells;
+    const bestAsk = selectBestAskOutsideJita(competitive, minimumQuantity, isJitaStation, excludedStationID);
     return { success: true, bestAsk, regionID: context.regionID };
   } catch (error) {
     return { success: false, message: `Could not verify non-Jita supply: ${String(error && error.message || error).slice(0, 180)}.` };
@@ -766,6 +821,9 @@ async function executeAutoSellTask(task, provider) {
   if (previousProgress.phase === "settled" && previousProgress.result && typeof previousProgress.result === "object") {
     return previousProgress.result;
   }
+  if (!previousProgress.phase && require("./playerBotVillagerEconomyRuntime").isPlayerManaged(provider.corporationID)) {
+    return { success: false, sold: 0, listed: 0, netProceeds: 0, message: "Corporation inventory is player managed." };
+  }
 
   const reconcileListing = (progress = previousProgress) => {
     const marker = progress;
@@ -1071,14 +1129,16 @@ async function executeAutoBuyTask(task, provider) {
   return result;
 }
 
-async function buy(botQuery, typeID, quantity, maxUnitPrice) {
+async function buy(botQuery, typeID, quantity, maxUnitPrice, options = {}) {
   const context = getDockedTradeContext(botQuery);
   if (!context.success) return context;
   const type = validateTradeType(typeID);
   if (!type.success) return type;
+  const assetOwner = resolveTradeAssetOwner(context, options);
+  if (!assetOwner.success) return assetOwner;
 
   if (isJitaTradeContext(context)) {
-    const regionalSupply = await readBestAskOutsideJita(context.bot.characterName, type.typeID);
+    const regionalSupply = await readBestAskOutsideJita(context.bot.characterName, type.typeID, quantity);
     if (!regionalSupply.success) {
       return { success: false, message: `Jita purchase blocked because non-Jita supply could not be verified: ${regionalSupply.message}` };
     }
@@ -1088,7 +1148,7 @@ async function buy(botQuery, typeID, quantity, maxUnitPrice) {
         sourceAvailable: true,
         sourceStationID: Number(regionalSupply.bestAsk.stationID),
         sourcePrice: Number(regionalSupply.bestAsk.price),
-        message: `Jita is the seed-market fallback. ${type.itemType.name} is available at non-Jita station ${regionalSupply.bestAsk.stationID} for ${Number(regionalSupply.bestAsk.price).toFixed(2)} ISK; buy it there instead.`,
+        message: `Jita is the seed-market fallback. A competitive lot of ${type.itemType.name} is available at non-Jita station ${regionalSupply.bestAsk.stationID} for ${Number(regionalSupply.bestAsk.price).toFixed(2)} ISK; buy it there instead.`,
       };
     }
   }
@@ -1114,7 +1174,7 @@ async function buy(botQuery, typeID, quantity, maxUnitPrice) {
   if (maxBudget > budgetLimit) {
     return { success: false, message: `The maximum budget for this operation is ${budgetLimit.toLocaleString("en-US")} ISK; reduce the quantity or price.` };
   }
-  const balanceBefore = getCurrentBalance(context.bot.characterID);
+  const balanceBefore = getCurrentBalance(context.bot.characterID, assetOwner);
   if (balanceBefore + 0.0001 < maxBudget) {
     return {
       success: false,
@@ -1126,15 +1186,15 @@ async function buy(botQuery, typeID, quantity, maxUnitPrice) {
     return { success: false, message: `${context.bot.characterName} already has another market operation in progress.` };
   }
 
-  const unitsBefore = countHangarUnits(context.bot.characterID, context.stationID, type.typeID);
+  const unitsBefore = countHangarUnits(context.bot.characterID, context.stationID, type.typeID, assetOwner);
   activeTradeBots.add(botID);
   try {
     await getMarketProxy().Handle_BuyMultipleItems(
-      [context.stationID, [{ typeID: type.typeID, quantity: normalizedQuantity, price: normalizedPrice, minVolume: 1 }], false],
-      context.session,
+      [context.stationID, [{ typeID: type.typeID, quantity: normalizedQuantity, price: normalizedPrice, minVolume: 1 }], assetOwner.isCorp],
+      assetOwner.session,
     );
-    const unitsAfter = countHangarUnits(context.bot.characterID, context.stationID, type.typeID);
-    const balanceAfter = getCurrentBalance(context.bot.characterID);
+    const unitsAfter = countHangarUnits(context.bot.characterID, context.stationID, type.typeID, assetOwner);
+    const balanceAfter = getCurrentBalance(context.bot.characterID, assetOwner);
     const bought = Math.max(0, unitsAfter - unitsBefore);
     const spent = Math.max(0, balanceBefore - balanceAfter);
     return {
@@ -1146,8 +1206,8 @@ async function buy(botQuery, typeID, quantity, maxUnitPrice) {
         : `No sellers were available at or below ${normalizedPrice.toFixed(2)} ISK. ${context.bot.characterName} bought no units.`,
     };
   } catch (error) {
-    const unitsAfter = countHangarUnits(context.bot.characterID, context.stationID, type.typeID);
-    const balanceAfter = getCurrentBalance(context.bot.characterID);
+    const unitsAfter = countHangarUnits(context.bot.characterID, context.stationID, type.typeID, assetOwner);
+    const balanceAfter = getCurrentBalance(context.bot.characterID, assetOwner);
     return {
       success: false,
       outcomeUnknown: true,
@@ -1163,12 +1223,20 @@ async function buy(botQuery, typeID, quantity, maxUnitPrice) {
 async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) {
   const context = getDockedTradeContext(botQuery);
   if (!context.success) return context;
+  // Jita sales stay blocked, except instant fills into the seed faction
+  // buyback counter (storyline/faction/deadspace/officer modules & charges).
+  let buybackSale = false;
   if (isJitaTradeContext(context)) {
-    return { success: false, message: "Playerbots do not sell in Jita; they only buy there when other systems are out of stock." };
+    const peeked = itemStore.findItemById(Math.trunc(Number(itemID)));
+    buybackSale = Boolean(peeked &&
+      require("./playerBotMarketPolicy").isFactionBuybackType(Number(peeked.typeID), peeked));
+    if (!buybackSale) {
+      return { success: false, message: "Playerbots do not sell in Jita; they only buy there when other systems are out of stock." };
+    }
   }
 
   const normalizedItemID = Math.trunc(Number(itemID));
-  const normalizedPrice = normalizeIsk(minimumUnitPrice);
+  let normalizedPrice = normalizeIsk(minimumUnitPrice);
   if (!Number.isSafeInteger(normalizedItemID) || normalizedItemID <= 0) {
     return { success: false, message: "itemID must be a positive integer." };
   }
@@ -1182,7 +1250,7 @@ async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) 
   if (!item || Number(item.ownerID) !== assetOwner.ownerID) {
     return { success: false, message: `${context.bot.characterName} cannot sell item ${normalizedItemID} from the selected asset owner.` };
   }
-  if (Number(item.locationID) !== context.stationID || Number(item.flagID) !== assetOwner.flagID) {
+  if (!isInMarketHangar(item, assetOwner)) {
     return { success: false, message: `Item ${normalizedItemID} must be in the selected ${assetOwner.isCorp ? "corporation" : "personal"} hangar at ${context.stationID}.` };
   }
   const type = validateTradeType(item.typeID);
@@ -1203,9 +1271,15 @@ async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) 
     : Math.trunc(Number(quantity));
   let targetOrderID = null;
   if (options.targetOrderID) {
-    const order = require("./playerBotEconomyRuntime").getPlayerBuyOrder(options.targetOrderID);
-    if (!order || Number(order.type_id) !== Number(type.typeID) || Number(order.station_id) !== Number(context.stationID)) {
-      return { success: false, message: `Player buy order ${options.targetOrderID} is no longer open for this item at this station.` };
+    const economy = require("./playerBotEconomyRuntime");
+    const regional = require("./playerBotRegionalMarketRuntime");
+    const order = options.fundedRegionalOrder === true
+      ? economy.getFundedBuyOrder(options.targetOrderID, context.bot.characterID, assetOwner.ownerID)
+      : economy.getPlayerBuyOrder(options.targetOrderID);
+    if (!order || Number(order.type_id) !== Number(type.typeID) ||
+        (options.fundedRegionalOrder === true ? !regional.canFillAt(order, context.stationID) :
+          Number(order.station_id) !== Number(context.stationID))) {
+      return { success: false, message: `Buy order ${options.targetOrderID} is no longer available for this item at this station.` };
     }
     const orderRemaining = Math.max(0, Math.trunc(Number(order.vol_remaining) || 0));
     requestedQuantity = Math.min(requestedQuantity, orderRemaining);
@@ -1234,6 +1308,7 @@ async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) 
   const unitsBefore = itemUnitCount(item);
   activeTradeBots.add(botID);
   try {
+    if (buybackSale) assetOwner.session._villagerFactionBuybackSale = true;
     const placedOrFilled = await getMarketProxy().Handle_PlaceMultiSellOrder(
       [[{
         typeID: type.typeID,
@@ -1247,10 +1322,7 @@ async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) 
     );
     const balanceAfter = getCurrentBalance(context.bot.characterID, assetOwner);
     const itemAfter = itemStore.findItemById(normalizedItemID);
-    const unitsAfter = itemAfter &&
-      Number(itemAfter.ownerID) === assetOwner.ownerID &&
-      Number(itemAfter.locationID) === context.stationID &&
-      Number(itemAfter.flagID) === assetOwner.flagID
+    const unitsAfter = isInMarketHangar(itemAfter, assetOwner)
       ? itemUnitCount(itemAfter)
       : 0;
     const soldQuantity = Math.max(0, unitsBefore - unitsAfter);
@@ -1269,6 +1341,7 @@ async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) 
       message: `${context.bot.characterName}’s sale was rejected by the market: ${String(error && error.message || error).slice(0, 200)}.`,
     };
   } finally {
+    if (buybackSale) delete assetOwner.session._villagerFactionBuybackSale;
     activeTradeBots.delete(botID);
   }
 }
@@ -1285,10 +1358,10 @@ async function listSellOrder(botQuery, itemID, quantity, unitPrice, _durationDay
   const price = normalizeIsk(unitPrice);
   const assetOwner = resolveTradeAssetOwner(context, options);
   if (!assetOwner.success) return assetOwner;
-  if (!item || Number(item.ownerID) !== assetOwner.ownerID ||
-      Number(item.locationID) !== context.stationID || Number(item.flagID) !== assetOwner.flagID) {
+  if (!isInMarketHangar(item, assetOwner)) {
     return { success: false, message: `Item ${itemID} is not in the selected ${assetOwner.isCorp ? "corporation" : "personal"} hangar.` };
   }
+  const duration = assetOwner.isCorp && require("./playerBotVillagerEconomyRuntime").enabled() ? 1 : MAX_PLAYERBOT_SELL_ORDER_DAYS;
   const itemType = resolveItemByTypeID(Number(item.typeID));
   const isShip = Number(item.categoryID) === 6 || Number(itemType && itemType.categoryID) === 6;
   if (!itemType || itemType.published === false) return { success: false, message: `Item type ${item.typeID} is not a published market item.` };
@@ -1309,15 +1382,16 @@ async function listSellOrder(botQuery, itemID, quantity, unitPrice, _durationDay
   if (!beforeOrders.success) return { success: false, message: `Could not read existing orders before listing: ${beforeOrders.error}.` };
   const baselineOrderIDs = new Set(beforeOrders.orders.map((order) => Number(order.order_id)));
   activeTradeBots.add(botID);
+  let brokerResponded = false;
   try {
     const placedOrFilled = await getMarketProxy().Handle_PlaceMultiSellOrder(
       [[{ typeID: Number(item.typeID), stationID: context.stationID, price, quantity: units, itemID: Number(item.itemID) }],
-        assetOwner.isCorp, MAX_PLAYERBOT_SELL_ORDER_DAYS, null],
+        assetOwner.isCorp, duration, null],
       assetOwner.session,
     );
+    brokerResponded = true;
     const itemAfter = itemStore.findItemById(Number(item.itemID));
-    const remaining = itemAfter && Number(itemAfter.ownerID) === assetOwner.ownerID &&
-      Number(itemAfter.locationID) === context.stationID && Number(itemAfter.flagID) === assetOwner.flagID
+    const remaining = isInMarketHangar(itemAfter, assetOwner)
       ? itemUnitCount(itemAfter) : 0;
     const balanceAfter = getCurrentBalance(botID, assetOwner);
     const afterTransactions = getMarketTransactions(assetOwner, botID)
@@ -1327,7 +1401,9 @@ async function listSellOrder(botQuery, itemID, quantity, unitPrice, _durationDay
     const jitaFillTransactions = afterTransactions.filter((entry) => isJitaStation(Number(entry.stationID)));
     const jitaFillUnits = jitaFillTransactions.reduce((total, entry) => total + Math.max(0, Number(entry.quantity) || 0), 0);
     const afterOrders = economy.listOpenSellOrders(assetOwner.ownerID, context.stationID, Number(item.typeID));
-    if (!afterOrders.success) return { success: false, message: `Could not read the resulting order after listing: ${afterOrders.error}.` };
+    if (!afterOrders.success) {
+      return { success: false, outcomeUnknown: true, message: `Could not read the resulting order after listing: ${afterOrders.error}.` };
+    }
     const createdOrders = afterOrders.orders.filter((order) => !baselineOrderIDs.has(Number(order.order_id)));
     const orderUnits = createdOrders.reduce((total, order) => total + Math.max(0,
       Number(order.vol_remaining) || 0), 0);
@@ -1354,13 +1430,16 @@ async function listSellOrder(botQuery, itemID, quantity, unitPrice, _durationDay
       credited: Math.max(0, balanceAfter - balanceBefore),
       orderID: Number(createdOrders[0] && createdOrders[0].order_id) || null,
       fees: 0,
-      durationDays: MAX_PLAYERBOT_SELL_ORDER_DAYS,
+      durationDays: duration,
       jitaFillUnits,
       ...(jitaFillUnits ? { policyViolation: "legacy sale matched a Jita-located buy order" } : {}),
-      message: `${context.bot.characterName} listed ${listed} ${item.typeID} at ${price.toFixed(2)} ISK for ${MAX_PLAYERBOT_SELL_ORDER_DAYS} days. Playerbot sell-order placement fees are waived; sales tax applies only when a buyer fills the order. Sold immediately: ${sold}.`,
+      message: `${context.bot.characterName} listed ${listed} ${item.typeID} at ${price.toFixed(2)} ISK for ${duration} days. Sold immediately: ${sold}.`,
     };
   } catch (error) {
     const detail = getMarketAuthorityErrorMessage(error);
+    if (brokerResponded) {
+      return { success: false, outcomeUnknown: true, message: `Could not confirm ${context.bot.characterName}’s sell order: ${detail.slice(0, 200)}.` };
+    }
     return { success: false, message: `The market rejected ${context.bot.characterName}’s order: ${detail.slice(0, 200)}.` };
   } finally {
     activeTradeBots.delete(botID);
@@ -1370,7 +1449,7 @@ async function listSellOrder(botQuery, itemID, quantity, unitPrice, _durationDay
 // A standing buy order at the bot's current station, paid from its wallet
 // into market escrow. Never in Jita. Used by trade pilots to keep visible
 // bids in the regions they work in.
-async function placeBuyOrder(botQuery, typeID, quantity, unitPrice, durationDays = 14) {
+async function placeBuyOrder(botQuery, typeID, quantity, unitPrice, durationDays = 14, options = {}) {
   const context = getDockedTradeContext(botQuery);
   if (!context.success) return context;
   if (isJitaTradeContext(context)) return { success: false, message: "Playerbots do not place buy orders in Jita." };
@@ -1380,19 +1459,21 @@ async function placeBuyOrder(botQuery, typeID, quantity, unitPrice, durationDays
   const units = Math.max(1, Math.trunc(Number(quantity) || 0));
   if (!price || price > MAX_TRADE_UNIT_PRICE_ISK) return { success: false, message: "Invalid order price." };
   const botID = Number(context.bot.characterID);
-  if (getCurrentBalance(botID) < price * units) return { success: false, message: "The wallet does not cover the order escrow." };
+  const assetOwner = resolveTradeAssetOwner(context, options);
+  if (!assetOwner.success) return assetOwner;
+  if (getCurrentBalance(botID, assetOwner) < price * units) return { success: false, message: "The wallet does not cover the order escrow." };
   if (activeTradeBots.has(botID)) return { success: false, message: `${context.bot.characterName} already has another market operation in progress.` };
   const economy = require("./playerBotEconomyRuntime");
-  const before = economy.listOpenBuyOrders(botID, context.stationID, typeCheck.typeID);
+  const before = economy.listOpenBuyOrders(assetOwner.ownerID, context.stationID, typeCheck.typeID);
   if (!before.success) return { success: false, message: `Could not read existing orders: ${before.error}.` };
   const baseline = new Set(before.orders.map((order) => Number(order.order_id)));
   activeTradeBots.add(botID);
   try {
     await getMarketProxy().Handle_PlaceBuyOrder(
-      [context.stationID, typeCheck.typeID, price, units, -1, 1, Math.max(1, Math.min(90, Math.trunc(durationDays))), false],
-      context.session,
+      [context.stationID, typeCheck.typeID, price, units, -1, 1, Math.max(1, Math.min(90, Math.trunc(durationDays))), assetOwner.isCorp],
+      assetOwner.session,
     );
-    const after = economy.listOpenBuyOrders(botID, context.stationID, typeCheck.typeID);
+    const after = economy.listOpenBuyOrders(assetOwner.ownerID, context.stationID, typeCheck.typeID);
     const created = (after.orders || []).filter((order) => !baseline.has(Number(order.order_id)));
     return created.length
       ? { success: true, orderID: Number(created[0].order_id), units: Number(created[0].vol_remaining), price,
@@ -1406,11 +1487,47 @@ async function placeBuyOrder(botQuery, typeID, quantity, unitPrice, durationDays
   }
 }
 
+async function repriceOwnedOrder(bot, orderID, price) {
+  const botID = Number(bot.characterID);
+  if (activeTradeBots.has(botID)) return { success: false, deferred: true };
+  activeTradeBots.add(botID);
+  try {
+    const policy = require("./playerBotVillagerEconomyRuntime");
+    const session = playerBotSpace.getActorSession(bot);
+    let orderSession = session;
+    if (policy.enabled()) {
+      const record = require("../market/marketEscrowState").getEscrowRecord(orderID);
+      if (!record?.isCorp || policy.isPlayerManaged(record.walletOwnerId)) return { success: false, deferred: true };
+      const owner = resolveTradeAssetOwner({ session, bot, stationID: record.stationId }, {
+        corporationID: record.walletOwnerId, walletDivision: Number(record.accountKey || 1000) - 999,
+      });
+      if (!owner.success) return owner;
+      orderSession = owner.session;
+    }
+    await getMarketProxy().repricePlayerBotOrder(orderID, price, orderSession);
+    const after = require("./playerBotEconomyRuntime").getOpenOrder(orderID);
+    return { success: Boolean(after && (after.state !== "open" || Math.abs(Number(after.price) - price) < 0.05)) };
+  } catch (error) {
+    return { success: false, message: getMarketAuthorityErrorMessage(error) };
+  } finally {
+    activeTradeBots.delete(botID);
+  }
+}
+
 async function cancelOrder(botQuery, orderID) {
   const bot = playerBots.resolveBot(botQuery);
   if (!bot) return { success: false, message: `No unique playerbot found with that name: ${botQuery}.` };
   try {
-    await getMarketProxy().Handle_CancelCharOrder([Math.trunc(Number(orderID))], playerBotSpace.getActorSession(bot));
+    let session = playerBotSpace.getActorSession(bot);
+    const record = require("../market/marketEscrowState").getEscrowRecord(orderID);
+    if (record?.isCorp) {
+      const owner = resolveTradeAssetOwner({ bot, session, stationID: record.stationId }, {
+        corporationID: record.walletOwnerId, walletDivision: Number(record.accountKey || 1000) - 999,
+      });
+      if (!owner.success) return owner;
+      session = owner.session;
+    }
+    await getMarketProxy().Handle_CancelCharOrder([Math.trunc(Number(orderID))], session);
     return { success: true, message: `${bot.characterName} canceled order ${orderID}.` };
   } catch (error) {
     return { success: false, message: `Could not cancel order ${orderID}: ${String(error && error.message || error).slice(0, 160)}.` };
@@ -1422,8 +1539,10 @@ module.exports = {
   MAX_TRADE_BUDGET_ISK,
   MAX_PLAYERBOT_SELL_ORDER_DAYS,
   cancelOrder,
+  repriceOwnedOrder,
   MAX_TRADE_QUANTITY,
   buy,
+  fileSaleStock,
   disableAutoBuyPolicy,
   disableAutoSellPolicy,
   executeAutoBuyTask,
@@ -1443,5 +1562,6 @@ module.exports = {
   setAutoBuyPolicy,
   setAutoSellPolicy,
   sell,
+  selectBestAskOutsideJita,
   _testing: { selectBestAskOutsideJita, stationIsInJita, isJitaTradeContext },
 };

@@ -14,10 +14,11 @@ const vm = require("node:vm");
 const file = path.resolve(__dirname,
   "../integration/server/server/src/services/playerbots/playerBotStructureRuntime.js");
 
-function load({ structures = [], ceoID = 0, managers = [] } = {}) {
+function load({ structures = [], ceoID = 0, managers = [], playerManaged = false } = {}) {
   const calls = { listStructures: 0, peekStructures: 0, actorSession: 0, typeLookups: 0, operationScans: 0 };
   const bots = [1001, 1002, 1003].map((characterID) => ({ characterID, corporationID: 42, status: "active" }));
   const services = {
+    "./playerBotVillagerEconomyRuntime": { isPlayerManaged: () => playerManaged },
     // The real hull list: plain data, no further requires.
     "./playerBotTransportHulls": require(path.join(path.dirname(file), "playerBotTransportHulls")),
     "../../space/worldData": {},
@@ -50,7 +51,7 @@ function load({ structures = [], ceoID = 0, managers = [] } = {}) {
   };
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(file, "utf8"), {
-    module, exports: module.exports, console, Date, Map, Set, BigInt, Math, Number, String, Object, Array, JSON,
+    module, exports: module.exports, process, console, Date, Map, Set, BigInt, Math, Number, String, Object, Array, JSON,
     require(id) {
       assert.ok(Object.hasOwn(services, id), `Unexpected dependency: ${id}`);
       return services[id];
@@ -60,6 +61,13 @@ function load({ structures = [], ceoID = 0, managers = [] } = {}) {
 }
 
 const astrahus = { structureID: 9001, typeID: 35832, ownerCorpID: 42 };
+
+test("a Villager player-managed corporation leaves structure purchases to its owner", () => {
+  const { api, calls } = load({ managers: [1001], playerManaged: true });
+  assert.equal(api.findAutonomousPurchasePlan({ characterID: 1001, corporationID: 42, specialty: "trade" }), null);
+  assert.equal(calls.actorSession, 0);
+  assert.equal(calls.operationScans, 0);
+});
 
 test("a corporation with a structure ranks only its caretaker first, without actor sessions", () => {
   const { api, calls } = load({ structures: [astrahus], ceoID: 1002 });

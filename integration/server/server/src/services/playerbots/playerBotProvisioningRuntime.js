@@ -90,14 +90,14 @@ const BY_SPECIALTY = Object.freeze({
     [SKILL.advancedMassProduction, 0, 2], [SKILL.science, 1, 4], [SKILL.supplyChainManagement, 0, 3],
     [SKILL.reprocessingEfficiency, 0, 3], [SKILL.miningBarge, 0, 2],
   ],
+  mining: [
+    [SKILL.mining, 3, 5], [SKILL.astrogeology, 2, 4], [SKILL.miningBarge, 2, 4],
+    [SKILL.miningUpgrades, 1, 3], [SKILL.reprocessing, 2, 4], [SKILL.reprocessingEfficiency, 1, 3],
+    [SKILL.industry, 1, 3],
+  ],
   trade: [
     [SKILL.trade, 3, 5], [SKILL.retail, 1, 4], [SKILL.wholesale, 0, 3], [SKILL.accounting, 2, 5],
     [SKILL.brokerRelations, 2, 5], [SKILL.marketing, 0, 3], [SKILL.daytrading, 0, 3], [SKILL.procurement, 0, 3],
-  ],
-  planetary: [
-    [SKILL.commandCenterUpgrades, 1, 4], [SKILL.interplanetaryConsolidation, 1, 4],
-    [SKILL.planetology, 0, 3], [SKILL.remoteSensing, 0, 3], [SKILL.miningBarge, 0, 1],
-    [SKILL.caldariHauler, 1, 3],
   ],
   security: [
     [SKILL.gunnery, 2, 4], [SKILL.smallHybridTurret, 1, 4], [SKILL.drones, 1, 4], [SKILL.lightDroneOperation, 1, 3],
@@ -397,6 +397,26 @@ function buildSkillProfile(bot) {
   if (bot.founder && Number(bot.corporationID) === Number(bot.specialtyCorporationID)) {
     levels.set(SKILL.corporationManagement, 5);
     levels.set(SKILL.megacorpManagement, 2);
+  }
+  // Minimal T1 passive tank, mining upgrade, and light drone prerequisites
+  for (const [skillID, minLvl] of [
+    [3425, 1], // Shield Upgrades I
+    [3413, 2], // Power Grid Management II
+    [3402, 1], // Science I
+    [3394, 1], // Hull Upgrades I
+    [3392, 1], // Mechanics I
+    [3424, 2], // Energy Grid Upgrades II
+    [22578, 1], // Mining Upgrades I
+    [3386, 3], // Mining III (for MLU I)
+    [3436, 1], // Drones I
+    [24241, 1], // Light Drone Operation I
+  ]) {
+    levels.set(skillID, Math.max(minLvl, levels.get(skillID) || 0));
+  }
+  if ((levels.get(SKILL.miningBarge) || 0) >= 1) {
+    levels.set(3386, Math.max(4, levels.get(3386) || 0)); // Mining IV (Strip Miner I)
+    levels.set(3410, Math.max(3, levels.get(3410) || 0)); // Astrogeology III (Procurer hull)
+    levels.set(3402, Math.max(4, levels.get(3402) || 0)); // Science IV (Astrogeology prereq)
   }
   if (bot.specialty === "planetary") levels.set(SKILL.commandCenterUpgrades, 5);
   if (bot.specialty === "exploration") {

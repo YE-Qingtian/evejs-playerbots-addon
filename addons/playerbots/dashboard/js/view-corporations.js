@@ -3,6 +3,7 @@
 
 import { getJSON, postJSON, corpCommand, botCommand } from "./api.js";
 import { $, esc, num, stateBar, stateTag, when, toast, confirmDialog, coalesce, replaceKeepingFocus, corpLogo, corporationLogos, hasCorporationLogo, setCorporationLogos, pageHead, icon, emptyState, notice, skeleton, isk, STATE_ORDER, STATE_LABELS } from "./ui.js";
+import { CORP_ECONOMY_FIELDS } from "./view-settings.js";
 import { remember } from "./prefs.js";
 import { createRoster, loadRoster, rosterHtml, bindRoster } from "./roster.js";
 
@@ -29,10 +30,43 @@ function corpAvatar(c, size = 40) {
   return corpLogo(c.corporationID, size) || `<span class="corp-logo ph" style="width:${size}px;height:${size}px">${esc((c.ticker || "?").slice(0, 3))}</span>`;
 }
 
+const PREFER_PARTNER = "tradeDealPreferPartnerOverBpo";
+
+function economyPanel(settings) {
+  return `<details class="panel"><summary class="panel-head">Corporation Economy &amp; Trade Deals (Live)</summary>
+    <div class="panel-body"><form id="corp-economy-settings"><div class="form-grid">
+      ${CORP_ECONOMY_FIELDS.map(([key, label, , min, max]) => `<label>${esc(label)}
+        <input class="field" name="${key}" type="number" min="${min}" max="${max}" step="1" value="${esc(settings[key])}" required>
+      </label>`).join("")}
+      <label><input name="${PREFER_PARTNER}" type="checkbox"${settings[PREFER_PARTNER] ? " checked" : ""}>
+        Prefer partner supply over blueprint purchases</label>
+    </div><button class="btn primary" type="submit">Save</button></form></div>
+  </details>`;
+}
+
+async function saveEconomySettings(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  const body = Object.fromEntries(CORP_ECONOMY_FIELDS.map(([key]) => [key, form.elements.namedItem(key).valueAsNumber]));
+  body[PREFER_PARTNER] = form.elements.namedItem(PREFER_PARTNER).checked;
+  button.disabled = true;
+  try {
+    // The dashboard sends POST and proxies it as PATCH to the server.
+    await postJSON("/api/settings", body);
+    toast("Corporation economy and trade deal settings are live. No restart needed.");
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function listRows(corps) {
   return corps.map((c) => `<tr class="clickable" data-corp="${c.corporationID}" tabindex="0">
       <td><div class="corp-name">${corpAvatar(c)}<span><strong>${esc(c.corporationName)}</strong> <span class="muted">[${esc(c.ticker)}]</span><span class="sub">${esc(c.allianceName || "No alliance")} · ${esc((c.specialties || []).join(", "))}</span></span></div></td>
       <td class="num"><strong>${num(c.botCount)}</strong><span class="sub">${num(c.memberCount)} / ${c.memberLimit ? num(c.memberLimit) : "∞"} members</span></td>
+      <td class="num">${(c.walletBalance ?? c.balance) == null ? "—" : isk(c.walletBalance ?? c.balance)}</td>
       <td class="minw-180">${stateBar(statesFor(c.stateCounts), { small: true })}<span class="sub">${STATE_ORDER.filter((s) => (c.stateCounts || {})[s]).map((s) => `${STATE_LABELS[s]} ${num(c.stateCounts[s])}`).join(" · ")}</span></td>
       <td>${c.topActivity ? `${esc(c.topActivity.label)} <span class="muted">${num(c.topActivity.count)}</span>` : `<span class="muted">—</span>`}</td>
       <td><div class="chips">${(c.priorities || []).map((p) => `<span class="chip">${esc(p.label)}</span>`).join("") || `<span class="muted">Default order</span>`}</div></td>
@@ -51,7 +85,7 @@ async function renderList(fresh) {
     : listSort === "idle" ? (a, b) => idle(b) - idle(a) || b.botCount - a.botCount
       : (a, b) => b.botCount - a.botCount || a.corporationName.localeCompare(b.corporationName));
   const table = `<div class="table-wrap"><table>
-    <thead><tr><th>Corporation</th><th class="num">Pilots</th><th>What they are doing</th><th>Top job</th><th>Priorities</th><th>Orders</th></tr></thead>
+    <thead><tr><th>Corporation</th><th class="num">Pilots</th><th class="num">Wallet</th><th>What they are doing</th><th>Top job</th><th>Priorities</th><th>Orders</th></tr></thead>
     <tbody>${listRows(corps)}</tbody></table></div>
     ${corps.length ? "" : all.length ? emptyState("search", "No corporation matches", "Try another name or ticker.") : emptyState("corporations", "No bot corporations yet", "They are founded as the roster is seeded.")}`;
   if (!fresh && $("corp-list")) {
@@ -59,8 +93,10 @@ async function renderList(fresh) {
     $("corp-count").textContent = `${num(all.length)} bot corporations · ${num(all.reduce((sum, c) => sum + c.botCount, 0))} pilots. Open one to see its pilots and give orders.`;
     return;
   }
+  const settings = await getJSON("/api/settings").then(data => data.settings || data).catch(() => null);
   $("view").innerHTML = `
   ${pageHead("corporations", "Corporations", `<span id="corp-count">${num(all.length)} bot corporations · ${num(all.reduce((sum, c) => sum + c.botCount, 0))} pilots. Open one to see its pilots and give orders.</span>`)}
+  ${settings ? economyPanel(settings) : notice("Corporation economy settings are unavailable.")}
   <div class="panel">
     <div class="panel-head"><div class="toolbar">
       <input class="field" type="search" id="corp-filter" placeholder="Find a corporation, ticker or alliance" value="${esc(listFilter)}" aria-label="Find a corporation" class="minw-280">
@@ -68,6 +104,7 @@ async function renderList(fresh) {
     </div></div>
     <div id="corp-list">${table}</div>
   </div>`;
+  $("corp-economy-settings")?.addEventListener("submit", saveEconomySettings);
   $("corp-sort").addEventListener("change", (event) => { listSort = event.target.value; void renderList(false); });
   $("corp-filter").addEventListener("input", (event) => { listFilter = event.target.value; void renderList(false); });
   const open = (row) => { if (row) location.hash = `#corporations/${row.dataset.corp}`; };

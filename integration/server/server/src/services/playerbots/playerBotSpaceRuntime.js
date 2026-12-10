@@ -265,9 +265,10 @@ function routeRiskForSystems(systemIDs = []) {
   };
 }
 
-function routeSystemCost(systemID) {
+function routeSystemCost(systemID, allowedCorridor = false) {
   const security = getSystemRouteSecurity(systemID);
   if (security >= 0.45) return ROUTE_SECURITY_COST.highsec;
+  if (allowedCorridor) return security > 0 ? 1.25 : 1.5;
   if (security > 0) return ROUTE_SECURITY_COST.lowsec;
   return ROUTE_SECURITY_COST.nullsec;
 }
@@ -927,7 +928,8 @@ const WORK_SPLIT_TTL_MS = 15_000;
 let workSplit = null;
 function splitWork(watched = null) {
   const now = Date.now();
-  if (!watched && workSplit && now - workSplit.at < WORK_SPLIT_TTL_MS) return workSplit;
+  const keepAllOnline = keepAllBotsOnline();
+  if (!watched && workSplit && workSplit.keepAllOnline === keepAllOnline && now - workSplit.at < WORK_SPLIT_TTL_MS) return workSplit;
   const operations = require("./playerBotOperationRecords").listReadOnlyActiveOperations(require("./playerBotOperationRuntime"));
   const cycleRuntime = require("./playerBotIndustryCycleRuntime");
   const cycles = typeof cycleRuntime.listActiveCycleRecords === "function" ? cycleRuntime.listActiveCycleRecords() : cycleRuntime.listActiveCycles();
@@ -950,12 +952,12 @@ function splitWork(watched = null) {
   const sleeping = new Map(); // characterID -> sleep
   for (const [id, row] of byID) {
     let sleep = null;
-    if (directorProcessOwnsWork()) {
+    if (!keepAllOnline && directorProcessOwnsWork()) {
       try { sleep = dormancy.check(id, { ...row, watched: seen }); } catch (_) { sleep = null; }
     }
     if (sleep) sleeping.set(id, sleep); else live.add(id);
   }
-  const split = { at: now, live, sleeping, all: new Set(byID.keys()) };
+  const split = { at: now, keepAllOnline, live, sleeping, all: new Set(byID.keys()) };
   if (!watched) workSplit = split;
   return split;
 }
@@ -1034,6 +1036,10 @@ function inSpaceActors() {
 const ADMITTED_TTL_MS = 10 * 60_000;
 const admittedForWork = new Map(); // characterID -> admittedAt
 
+function keepAllBotsOnline() {
+  return String(process.env.EVEJS_PLAYER_BOTS_KEEP_ALL_ONLINE || "0").trim() === "1";
+}
+
 function directorProcessOwnsWork() {
   try { return require("./playerBotDirectorProcessRuntime").enabled(); } catch (_) { return false; }
 }
@@ -1058,7 +1064,20 @@ function admitForWork(characterIDs = []) {
 
 function buildConnectionPlan(bots = playerBots.listBots(), options = {}) {
   const capacity = spaceCapacityRuntimeRef || (spaceCapacityRuntimeRef = require("./playerBotCapacityRuntime"));
-  const humanCorporations = options.humanCorporations || getHumanConnectedCorporationIDs();
+  const humanCorporations = new Set(options.humanCorporations || getHumanConnectedCorporationIDs());
+  if (!options.humanCorporations) {
+    try {
+      const corpState = require("../corporation/corporationState");
+      const botIDs = new Set(bots.map((bot) => Number(bot && bot.characterID)).filter(Boolean));
+      const seenCorps = new Set(bots.map((bot) => Number(bot && bot.corporationID)).filter((id) => id >= 98000000));
+      for (const corpID of seenCorps) {
+        const corp = corpState.getCorporationRecord(corpID);
+        if (corp && !corp.deleted && corp.isNPC === false && Number(corp.ceoID) > 0 && !botIDs.has(Number(corp.ceoID))) {
+          humanCorporations.add(corpID);
+        }
+      }
+    } catch (_) { /* corpState unavailable */ }
+  }
   const humanCorpBots = bots
     .filter((bot) => humanCorporations.has(Number(bot.corporationID)))
     .map((bot) => Number(bot.characterID));
@@ -1066,7 +1085,8 @@ function buildConnectionPlan(bots = playerBots.listBots(), options = {}) {
   try {
     fleetDutyBots = require("./playerBotFleetCommandRuntime").enrolledIDs();
   } catch (_) { /* fleet duty unavailable */ }
-  const priorityOnly = directorProcessOwnsWork();
+  const keepAllOnline = keepAllBotsOnline();
+  const priorityOnly = !keepAllOnline && directorProcessOwnsWork();
   // Docked pilots are data (playerBotSightRuntime): they step without a
   // registered session, and only pilots in space near a player, or ones a
   // player is dealing with, hold one.
@@ -1225,7 +1245,7 @@ function reconcileActorConnections(options = {}) {
   const activeWork = options.activeWork instanceof Set ? options.activeWork : activeWorkCharacterIDs();
   const plan = buildConnectionPlan(bots, { ...options, humanCorporations, activeWork });
   desiredConnectedCharacterIDs = new Set(plan.characterIDs);
-  if (directorProcessOwnsWork() && lastRingIDs.size) {
+  if (!keepAllBotsOnline() && directorProcessOwnsWork() && lastRingIDs.size) {
     let budget = ringConnectBudget();
     let live = new Set();
     try { live = splitWork().live; } catch (_) { live = new Set(); }
@@ -1382,9 +1402,20 @@ function reconcileConnectedCorporations() {
 function describeError(error) {
   const response = error && error.machoErrorResponse;
   if (isUserErrorMachoError(response)) {
+    const entries = response.payload?.header?.[1]?.[1]?.entries;
+    const detail = Array.isArray(entries) && entries.find(([key]) => key === "notify" || key === "info")?.[1];
+    if (typeof detail === "string" && detail) return detail;
     return getMachoUserErrorMessage(response) || "ORDEN_RECHAZADA";
   }
   return String(error && error.message || error || "UNKNOWN_ERROR");
+}
+
+function getWarpScrambleStatus(entity) {
+  try {
+    return Number(require("../../space/modules/hostileModuleRuntime").getEntityWarpScrambleStatus(entity)) || 0;
+  } catch (_) {
+    return 0;
+  }
 }
 
 function undock(bot, options = {}) {
@@ -1427,7 +1458,10 @@ function warp(bot, targetID) {
   const numericTargetID = normalizePositiveID(targetID);
   if (!numericTargetID) return { success: false, message: "Destination ID must be a positive integer." };
   try {
-    const { session, scene } = ensureActorInSpace(bot);
+    const { session, scene, entity } = ensureActorInSpace(bot);
+    if (getWarpScrambleStatus(entity) > 0) {
+      return { success: false, blocked: true, message: `${bot.characterName} is warp scrambled.` };
+    }
     let target = scene.getEntityByID(numericTargetID);
     if (!target) return { success: false, message: `Destination ${numericTargetID} is not present in the local system.` };
     const navigation = resolveInterdictionNavigation(scene, scene.getShipEntityForSession(session), target);
@@ -1467,7 +1501,9 @@ function warp(bot, targetID) {
       message: `${bot.characterName} received a warp order to ${target.itemName || target.name || numericTargetID}.`,
     };
   } catch (error) {
-    return { success: false, message: `Could not issue a warp order for ${bot.characterName}: ${describeError(error)}.` };
+    const detail = describeError(error);
+    return { success: false, blocked: /warp scrambled/i.test(detail),
+      message: `Could not issue a warp order for ${bot.characterName}: ${detail.replace(/\.$/, "")}.` };
   }
 }
 
@@ -1621,6 +1657,57 @@ function routeOptionsFor(bot, corporationID = 0) {
   return alliance ? { allianceID: alliance } : {};
 }
 
+function searchStargateRoute(startID, destinationID, restrictToAllowedRegions, bridges) {
+  const regionPolicy = restrictToAllowedRegions ? require("./playerBotRegionPolicy") : null;
+  const pending = [];
+  let sequence = 0;
+  const initial = { systemID: startID, systemIDs: [startID], gates: [], cost: 0, sequence: sequence++ };
+  pushRouteCandidate(pending, initial);
+  const routeFrontiersBySystem = new Map([[startID, [initial]]]);
+  while (pending.length) {
+    const current = popRouteCandidate(pending);
+    const currentFrontier = routeFrontiersBySystem.get(current.systemID) || [];
+    if (!currentFrontier.some((candidate) => candidate.sequence === current.sequence)) continue;
+    if (current.systemID === destinationID) {
+      return {
+        success: true,
+        systemIDs: current.systemIDs,
+        gates: current.gates,
+        risk: routeRiskForSystems(current.systemIDs),
+        routeCost: current.cost,
+      };
+    }
+    if (current.gates.length >= MAX_STARGATE_ROUTE_HOPS) continue;
+    const gates = bridges?.has(current.systemID)
+      ? [...worldData.getStargatesForSystem(current.systemID), ...bridges.get(current.systemID)]
+      : worldData.getStargatesForSystem(current.systemID);
+    for (const gate of gates) {
+      const destinationGate = gate.ansiblex ? null : worldData.getStargateByID(gate.destinationID);
+      const nextSystemID = normalizePositiveID(gate.destinationSolarSystemID) ||
+        normalizePositiveID(destinationGate && destinationGate.solarSystemID);
+      if (!nextSystemID) continue;
+      if (regionPolicy && !regionPolicy.isSystemAllowed(nextSystemID, worldData)) continue;
+      const cost = current.cost + routeSystemCost(nextSystemID, restrictToAllowedRegions);
+      const hops = current.gates.length + 1;
+      const frontier = routeFrontiersBySystem.get(nextSystemID) || [];
+      if (frontier.some((previous) => previous.cost <= cost && previous.gates.length <= hops)) continue;
+      const candidate = {
+        systemID: nextSystemID,
+        systemIDs: [...current.systemIDs, nextSystemID],
+        gates: [...current.gates, gate],
+        cost,
+        sequence: sequence++,
+      };
+      routeFrontiersBySystem.set(nextSystemID, [
+        ...frontier.filter((previous) => !(cost <= previous.cost && hops <= previous.gates.length)),
+        candidate,
+      ]);
+      pushRouteCandidate(pending, candidate);
+    }
+  }
+  return null;
+}
+
 function findStargateRoute(fromSystemID, toSystemID, options = {}) {
   const startID = normalizePositiveID(fromSystemID);
   const destinationID = normalizePositiveID(toSystemID);
@@ -1643,83 +1730,52 @@ function findStargateRoute(fromSystemID, toSystemID, options = {}) {
     });
   }
 
-  // Prefer safer systems while keeping each route bounded. A low-security
-  // system costs three high-sec jumps and nullsec costs nine, so a short high-
-  // sec detour wins when it is available without making distant routes unbounded.
-  const pending = [];
-  let sequence = 0;
-  const initial = { systemID: startID, systemIDs: [startID], gates: [], cost: 0, sequence: sequence++ };
-  pushRouteCandidate(pending, initial);
-  const routeFrontiersBySystem = new Map([[startID, [initial]]]);
-  while (pending.length) {
-    const current = popRouteCandidate(pending);
-    const currentFrontier = routeFrontiersBySystem.get(current.systemID) || [];
-    if (!currentFrontier.some((candidate) => candidate.sequence === current.sequence)) continue;
-    if (current.systemID === destinationID) {
-      const destSelfKey = `${prefix}${destinationID}:${destinationID}`;
-      if (!stargateRouteCache.has(destSelfKey)) {
-        const selfSystemIDs = [destinationID];
-        rememberStargateRoute(destSelfKey, {
-          success: true,
-          systemIDs: selfSystemIDs,
-          gates: [],
-          risk: routeRiskForSystems(selfSystemIDs),
-        });
-      }
-      if (current.systemIDs.length > 2) {
-        let suffixCost = current.cost;
-        for (let i = 1; i < current.systemIDs.length - 1; i += 1) {
-          const hopSystemID = current.systemIDs[i];
-          suffixCost -= routeSystemCost(hopSystemID);
-          const suffixKey = `${prefix}${hopSystemID}:${destinationID}`;
-          if (!stargateRouteCache.has(suffixKey)) {
-            const suffixSystemIDs = current.systemIDs.slice(i);
-            rememberStargateRoute(suffixKey, {
-              success: true,
-              systemIDs: suffixSystemIDs,
-              gates: current.gates.slice(i),
-              risk: routeRiskForSystems(suffixSystemIDs),
-              routeCost: suffixCost,
-            });
-          }
-        }
-      }
-      return rememberStargateRoute(cacheKey, {
+  let found = null;
+  let restricted = false;
+  try {
+    const regionPolicy = require("./playerBotRegionPolicy");
+    if (regionPolicy.isConvergenceActiveForWorld(worldData) &&
+        regionPolicy.isSystemAllowed(startID, worldData) &&
+        regionPolicy.isSystemAllowed(destinationID, worldData)) {
+      found = searchStargateRoute(startID, destinationID, true, bridges);
+      restricted = Boolean(found);
+    }
+  } catch (_) {
+    found = null;
+  }
+  if (!found) {
+    found = searchStargateRoute(startID, destinationID, false, bridges);
+  }
+  if (found) {
+    const destSelfKey = `${prefix}${destinationID}:${destinationID}`;
+    if (!stargateRouteCache.has(destSelfKey)) {
+      const selfSystemIDs = [destinationID];
+      rememberStargateRoute(destSelfKey, {
         success: true,
-        systemIDs: current.systemIDs,
-        gates: current.gates,
-        risk: routeRiskForSystems(current.systemIDs),
-        routeCost: current.cost,
+        systemIDs: selfSystemIDs,
+        gates: [],
+        risk: routeRiskForSystems(selfSystemIDs),
       });
     }
-    if (current.gates.length >= MAX_STARGATE_ROUTE_HOPS) continue;
-    // worldData builds the per-system adjacency lists in itemID order once.
-    // The alliance's Ansiblex bridges are links too.
-    const gates = bridges && bridges.has(current.systemID)
-      ? [...worldData.getStargatesForSystem(current.systemID), ...bridges.get(current.systemID)]
-      : worldData.getStargatesForSystem(current.systemID);
-    for (const gate of gates) {
-      const destinationGate = gate.ansiblex ? null : worldData.getStargateByID(gate.destinationID);
-      const nextSystemID = normalizePositiveID(gate.destinationSolarSystemID) ||
-        normalizePositiveID(destinationGate && destinationGate.solarSystemID);
-      if (!nextSystemID) continue;
-      const cost = current.cost + routeSystemCost(nextSystemID);
-      const hops = current.gates.length + 1;
-      const frontier = routeFrontiersBySystem.get(nextSystemID) || [];
-      if (frontier.some((previous) => previous.cost <= cost && previous.gates.length <= hops)) continue;
-      const candidate = {
-        systemID: nextSystemID,
-        systemIDs: [...current.systemIDs, nextSystemID],
-        gates: [...current.gates, gate],
-        cost,
-        sequence: sequence++,
-      };
-      routeFrontiersBySystem.set(nextSystemID, [
-        ...frontier.filter((previous) => !(cost <= previous.cost && hops <= previous.gates.length)),
-        candidate,
-      ]);
-      pushRouteCandidate(pending, candidate);
+    if (!restricted && found.systemIDs.length > 2) {
+      let suffixCost = found.routeCost;
+      for (let i = 1; i < found.systemIDs.length - 1; i += 1) {
+        const hopSystemID = found.systemIDs[i];
+        suffixCost -= routeSystemCost(hopSystemID, restricted);
+        const suffixKey = `${prefix}${hopSystemID}:${destinationID}`;
+        if (!stargateRouteCache.has(suffixKey)) {
+          const suffixSystemIDs = found.systemIDs.slice(i);
+          rememberStargateRoute(suffixKey, {
+            success: true,
+            systemIDs: suffixSystemIDs,
+            gates: found.gates.slice(i),
+            risk: routeRiskForSystems(suffixSystemIDs),
+            routeCost: suffixCost,
+          });
+        }
+      }
     }
+    return rememberStargateRoute(cacheKey, found);
   }
   return rememberStargateRoute(cacheKey, {
     success: false,
@@ -1854,7 +1910,7 @@ function advanceSystemRoute(bot, destinationSystemID) {
     }
     if (interdiction.action === "detour") {
       const result = warp(bot, interdiction.candidate.itemID);
-      if (!result.success) return { success: false, message: result.message };
+      if (!result.success) return routeWarpRefusal(result, progress);
       log.info(
         `[PlayerBots] Interdiction detour char=${bot.characterID} system=${currentSystemID} ` +
           `gate=${sourceGate.itemID} via=${interdiction.candidate.itemID} disruptor=${interdiction.outcome.disruptorID}.`,
@@ -1888,7 +1944,7 @@ function advanceSystemRoute(bot, destinationSystemID) {
       };
     }
     const result = warp(bot, sourceGate.itemID);
-    if (!result.success) return { success: false, message: result.message };
+    if (!result.success) return routeWarpRefusal(result, progress);
     return { success: true, deferred: true, delayMs: 5000, message: result.message, progress };
   }
 
@@ -1933,6 +1989,12 @@ function advanceSystemRoute(bot, destinationSystemID) {
   } catch (error) {
     return { success: false, message: `Could not jump ${bot.characterName}: ${describeError(error)}.` };
   }
+}
+
+function routeWarpRefusal(result, progress) {
+  if (!result.blocked) return { success: false, message: result.message };
+  return { success: true, deferred: true, delayMs: 15_000, message: result.message,
+    progress: { ...progress, stage: "interdiction-hold" } };
 }
 
 // One hop through an Ansiblex: warp to it, approach, jump. A refusal (a hull
@@ -1985,13 +2047,6 @@ function getSpaceState(bot) {
   const condition = entity.conditionState || {};
   const armorHP = Math.max(0, Number(entity.armorHP || entity.maxArmorHP) || 0);
   const structureHP = Math.max(0, Number(entity.hp || entity.structureHP || entity.maxHP) || 0);
-  let warpScrambleStatus = 0;
-  try {
-    warpScrambleStatus = Number(require("../../space/modules/hostileModuleRuntime")
-      .getEntityWarpScrambleStatus(entity)) || 0;
-  } catch (_) {
-    // Combat safety still uses Dogma health/capacitor if hostile-state data is unavailable.
-  }
   return {
     inSpace: true,
     docked: false,
@@ -2006,7 +2061,7 @@ function getSpaceState(bot) {
     capacitorRatio: Number.isFinite(Number(entity.capacitorChargeRatio))
       ? Number(entity.capacitorChargeRatio) : 1,
     capacitorCapacity: Math.max(0, Number(entity.capacitorCapacity) || 0),
-    warpScrambleStatus,
+    warpScrambleStatus: getWarpScrambleStatus(entity),
     shipID: Number(entity.itemID) || 0,
     shipTypeID: Number(entity.typeID) || 0,
     distanceTo(targetID) {
@@ -2020,14 +2075,14 @@ function getActorSpace(bot) {
   return ensureActorInSpace(bot);
 }
 
-function getNearbyPirateNpcCount(bot, radiusMeters) {
+function getNearbyPirateNpcCount(bot, radiusMeters, onVisible) {
   const { scene, entity, session } = ensureActorInSpace(bot);
   // Use the same observer-specific bubble as the client SetState. Counting
   // every dynamic NPC in a scene included entities the pilot could not see.
   const visibleEntities = scene && typeof scene.getVisibleEntitiesForSession === "function"
     ? scene.getVisibleEntitiesForSession(session)
     : [];
-  return playerBotCombatPolicy.countNearbyPirateNpcs(visibleEntities, entity.position, radiusMeters);
+  return playerBotCombatPolicy.countNearbyPirateNpcs(visibleEntities, entity.position, radiusMeters, onVisible);
 }
 
 let dogmaService = null;
@@ -2057,18 +2112,16 @@ async function readOreMarketValuePerUnit(bot, stationID, typeID) {
   if (cached && cached.expiresAt > Date.now()) return cached.value;
   const registry = require("../inventory/itemTypeRegistry");
   const itemType = registry.resolveItemByTypeID(Number(typeID)) || {};
-  let value = Number(itemType.basePrice) || 0;
-  try {
-    const quote = await require("./playerBotTradeRuntime").readQuoteAt(bot.characterName, typeID, stationID);
-    if (quote.success && quote.bestBid && Number(quote.bestBid.price) > 0) value = Number(quote.bestBid.price);
-  } catch (_) {
-    // Keep the static item value if the station quote is temporarily unavailable.
-  }
+  const economy = require("./playerBotEconomyRuntime");
+  const market = require("./playerBotRegionalMarketRuntime");
+  const bid = economy.listFundedBuyOrders(typeID, bot.characterID)
+    .find(order => market.canFillAt(order, stationID));
+  const value = Number(bid?.price) || economy.getJitaBidPrice(typeID) || Number(itemType.basePrice) || 0;
   miningOreValueCache.set(cacheKey, { value, expiresAt: Date.now() + MINING_ORE_VALUE_CACHE_MS });
   return value;
 }
 
-async function estimateOreValuePerVolume(bot, stationID, oreTypeID) {
+async function estimateOreValuePerVolume(bot, stationID, oreTypeID, fundedInputs) {
   const registry = require("../inventory/itemTypeRegistry");
   const type = registry.resolveItemByTypeID(Number(oreTypeID)) || {};
   const volume = Math.max(0.0001, Number(type.volume) || 1);
@@ -2095,17 +2148,22 @@ async function estimateOreValuePerVolume(bot, stationID, oreTypeID) {
         singleton: 0,
         stacksize: Math.max(1, Number(profile.portionSize) || 1),
       };
-      const quote = reprocessing.buildReprocessingQuoteForItem(item, contextResult.data);
+      const quote = reprocessing.buildReprocessingQuoteForItem(item, contextResult.data, { fullOreYield: true });
       if (quote && !quote.errorMsg && quote.recoverables.length) {
         let grossValue = 0;
         for (const recovered of quote.recoverables) {
           const units = Math.max(0, Number(recovered.client) || 0);
           if (!units) continue;
-          grossValue += units * await readOreMarketValuePerUnit(bot, stationID, recovered.typeID);
+          const marketValue = await readOreMarketValuePerUnit(bot, stationID, recovered.typeID);
+          const reserved = fundedInputs.get(Number(recovered.typeID)) || 0;
+          const internal = reserved > 0
+            ? require("./playerBotEconomyRuntime").getJitaReferencePrice(recovered.typeID) : 0;
+          grossValue += Math.min(reserved, units) * Math.max(internal, marketValue) +
+            Math.max(0, units - reserved) * marketValue;
         }
         const netPerOre = Math.max(0, grossValue - (Number(quote.totalISKCost) || 0)) /
           Math.max(1, Number(quote.quantityToProcess) || 1);
-        return netPerOre / volume;
+        return Math.max(netPerOre, await readOreMarketValuePerUnit(bot, stationID, oreTypeID)) / volume;
       }
     }
   } catch (_) {
@@ -2136,7 +2194,16 @@ async function mineNearestAsteroid(bot, miningModules, approachMeters, marketSta
   miningModules = lasers.online;
   const active = entity.activeModuleEffects instanceof Map ? entity.activeModuleEffects : new Map();
   const busyModules = miningModules.filter((module) => active.has(Number(module.itemID)));
-  const matchesOre = entry => entry?.state?.yieldKind === "ore" &&
+  const oreGroups = new Map();
+  const oreGroup = typeID => {
+    if (!oreGroups.has(typeID)) oreGroups.set(typeID,
+      Number(require("../reprocessing/reprocessingStaticData").getReprocessingProfile(typeID)?.groupID) || 0);
+    return oreGroups.get(typeID);
+  };
+  const matchesOre = entry => entry?.state?.yieldKind === (options.yieldKind || "ore") &&
+      (options.requiredOreGroupID
+        ? oreGroup(Number(entry.state.yieldTypeID)) === options.requiredOreGroupID
+        : !options.requiredOreTypeID || Number(entry.state.yieldTypeID) === options.requiredOreTypeID) &&
       !((unmineableYield.get(`${bot.characterID}:${Number(entry.state.yieldTypeID) || 0}`) || 0) > Date.now()) &&
       (!options.missionInstanceID ||
         (entry.entity.dungeonMaterializedMiningRock === true &&
@@ -2199,12 +2266,13 @@ async function mineNearestAsteroid(bot, miningModules, approachMeters, marketSta
   }
   if (!activeTargetIDs.length && marketStationID && candidates.length > 1) {
     const values = new Map();
+    const fundedInputs = require("./playerBotProductionDemand").fundedMineralsAt(marketStationID);
     // Work in-range rocks before spending the trip approaching a distant rich rock.
     const inRange = candidates.filter(entry => getSurfaceDistanceBetweenEntities(entity, entry.entity) <= approachMeters);
     const reachable = inRange.length ? inRange : candidates;
     for (const entry of reachable) {
       const typeID = Number(entry.state.yieldTypeID) || 0;
-      if (!values.has(typeID)) values.set(typeID, await estimateOreValuePerVolume(bot, marketStationID, typeID));
+      if (!values.has(typeID)) values.set(typeID, await estimateOreValuePerVolume(bot, marketStationID, typeID, fundedInputs));
       if (!valid()) return interrupted();
       entry.marketValuePerVolume = values.get(typeID);
     }
@@ -2831,6 +2899,7 @@ module.exports = {
   getBotPresenceInfo,
   peekSightSession,
   getConnectedBotCharacterIDs,
+  keepAllBotsOnline,
   getConnectionPlan: (bots, options) => buildConnectionPlan(bots || playerBots.listBots(), options || {}),
   isBotConnectedForWork,
   admitForWork,

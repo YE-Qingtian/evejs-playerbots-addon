@@ -213,6 +213,7 @@ function builtinPortrait(id) {
 
 async function openMigration(profiles) {
   if (process.env.EVEJS_PLAYER_BOTS_REFRESH_EXISTING_PORTRAITS === "0") return null;
+  if (require("./playerBotStashCatalog").isStrictModeEnabled()) return null;
   const backup = path.join(path.dirname(getPoolDir()), "PlayerBotPortraitBackup-v1");
   const journal = path.join(backup, "refresh.log");
   let history = "";
@@ -285,6 +286,28 @@ async function copyPortrait(id, source, destination) {
 async function ensurePortrait(characterID) {
   const id = Number(characterID);
   if (!Number.isSafeInteger(id) || id <= 0) throw new TypeError("PLAYERBOT_PORTRAIT_INVALID_CHARACTER_ID");
+  const stashCatalog = require("./playerBotStashCatalog");
+  const botRecord = require("./playerBotRuntime").getBotByCharacterID(id);
+  const characterName = botRecord?.characterName || require("../character/characterState").getCharacterRecord(id)?.characterName;
+  const stashSources = stashCatalog.getPortraitSources(characterName);
+  if (stashSources && (stashSources.path256 || stashSources.path512)) {
+    let wrote = false;
+    if (stashSources.path256) {
+      const target256 = getCharacterPortraitFilePath(id, 256, "jpg");
+      wrote = (await copyPortrait(id, stashSources.path256, target256)) || wrote;
+    }
+    if (stashSources.path512) {
+      const target512 = getCharacterPortraitFilePath(id, 512, "jpg");
+      try {
+        await fs.promises.mkdir(path.dirname(target512), { recursive: true });
+        await fs.promises.copyFile(stashSources.path512, target512, fs.constants.COPYFILE_EXCL);
+        wrote = true;
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+      }
+    }
+    return wrote;
+  }
   const target = getCharacterPortraitFilePath(id, 256, "jpg");
   const agents = await (poolPromise ||= listPoolAgents()).catch(() => []);
   // One source file is sufficient. Stock EveJS serves it for every portrait

@@ -1,0 +1,13 @@
+# syntax=docker/dockerfile:1.7
+FROM rust:1.95-bookworm AS builder
+WORKDIR /build
+COPY --from=stock . .
+COPY tools/playerbots/villager-market-unlimited.patch /tmp/villager-market-unlimited.patch
+RUN git apply /tmp/villager-market-unlimited.patch
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target \
+    cargo test --locked --release --bin market-server seed_sell_fill \
+    && cargo build --locked --release --bin market-server \
+    && cp target/release/market-server /market-server
+
+FROM evejs-local:villager-candidate-261130-2
+COPY --from=builder /market-server /usr/local/bin/market-server

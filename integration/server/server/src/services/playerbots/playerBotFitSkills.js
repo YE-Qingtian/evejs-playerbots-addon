@@ -15,11 +15,16 @@ const TABLE = "playerBots";
 const RECORD_PREFIX = "_playerBotSkillEvo_";
 
 const CHECK_INTERVAL_MS = 15 * 60 * 1000;
-const MIN_INJECTOR_WALLET_FLOOR_ISK = 350_000_000;
+const MIN_INJECTOR_WALLET_FLOOR_ISK = (() => {
+  const configured = Number(process.env.EVEJS_PLAYER_BOTS_INJECTOR_WALLET_FLOOR_ISK?.trim() || NaN);
+  return Number.isFinite(configured) && configured >= 0 ? configured : 350_000_000;
+})();
 const MAX_INJECTORS_PER_STOP = 3;
 const MAX_INJECTOR_UNIT_PRICE_ISK = 2_500_000_000;
 
 const lastCheckedAt = new Map();
+const lastCheckedStation = new Map();
+const lastTripRequestedAt = new Map();
 const evoStateCache = new Map();
 const inFlightPurchases = new Set();
 let repository = null;
@@ -219,7 +224,7 @@ function allocateAvailableSpToSkills(characterID, bot, options = {}) {
   if (!record) return { levelsTrained: 0, spAllocated: 0, remainingGoals: 0 };
 
   let freeSp = Math.max(0, Math.trunc(Number(record.freeSkillPoints) || 0));
-  const curriculum = getCurriculumForBot(bot, options);
+  const curriculum = options.goals || getCurriculumForBot(bot, options);
   const skillMap = skillState.getCharacterBaseSkillMap(characterID, { skipBootstrap: false });
 
   let remainingGoals = 0;
@@ -333,11 +338,11 @@ function computeInjectorSurplusBudget(bot, balance) {
     if (nextRung && Number(nextRung.minBalance) > 0) {
       reserve = Math.max(reserve, Number(nextRung.minBalance) * 1.35);
     } else {
-      reserve = Math.max(reserve, 500_000_000);
+      reserve = Math.max(reserve, 80_000_000);
     }
   } catch (_) {}
   const surplus = balance - reserve;
-  return surplus > 50_000_000 ? Math.floor(surplus * 0.4) : 0;
+  return surplus > 10_000_000 ? Math.floor(surplus * 0.4) : 0;
 }
 
 async function purchaseAndInjectAsync(bot, stationID, budgetIsk, evoState, options = {}) {
@@ -351,7 +356,7 @@ async function purchaseAndInjectAsync(bot, stationID, budgetIsk, evoState, optio
     let totalBought = 0;
 
     for (const typeID of [TYPE_LARGE_SKILL_INJECTOR, TYPE_SMALL_SKILL_INJECTOR]) {
-      if (totalBought >= MAX_INJECTORS_PER_STOP || remainingBudget < 50_000_000) break;
+      if (totalBought >= MAX_INJECTORS_PER_STOP || remainingBudget < 15_000_000) break;
       const quote = await trade.readQuote(bot.characterName, typeID);
       if (!quote || !quote.success) continue;
       if (quote.bestAsk && Number(quote.bestAsk.price) > 0 && Number(quote.bestAsk.price) <= MAX_INJECTOR_UNIT_PRICE_ISK) {
@@ -385,14 +390,85 @@ async function purchaseAndInjectAsync(bot, stationID, budgetIsk, evoState, optio
   }
 }
 
+function isInjectorPurchaseInFlight(characterID) {
+  return inFlightPurchases.has(Math.trunc(Number(characterID) || 0));
+}
+
+function hasRemainingCurriculumGoals(characterID, bot, options = {}) {
+  try {
+    const curriculum = options.goals || getCurriculumForBot(bot, options);
+    if (!Array.isArray(curriculum) || !curriculum.length) return false;
+    const skillState = require("../skills/skillState");
+    const skillMap = skillState.getCharacterSkillMap(characterID) || new Map();
+    for (const entry of curriculum) {
+      const skillID = Number(Array.isArray(entry) ? entry[0] : (entry && (entry.typeID || entry.skillTypeID)));
+      const targetLevel = Number(Array.isArray(entry) ? entry[1] : (entry && (entry.level || entry.targetLevel)));
+      if (!(skillID > 0 && targetLevel > 0)) continue;
+      const rec = skillMap instanceof Map ? skillMap.get(skillID) : skillMap[skillID];
+      const current = Number(rec?.trainedSkillLevel ?? rec?.skillLevel ?? rec?.effectiveSkillLevel ?? 0);
+      if (current < targetLevel) return true;
+    }
+  } catch (_) {
+    return false;
+  }
+  return false;
+}
+
+function findInjectorTripStation(bot, options = {}) {
+  if (options.skillInjectorsEnabled === false) return 0;
+  const characterID = Math.trunc(Number(bot && bot.characterID) || 0);
+  if (!characterID || inFlightPurchases.has(characterID)) return 0;
+  const now = Number(options.nowMs) || Date.now();
+  if (!options.force && (now - (lastTripRequestedAt.get(characterID) || 0)) < CHECK_INTERVAL_MS) return 0;
+
+  const charState = require("../character/characterState");
+  const readChar = charState.peekCharacterRecord || charState.readSharedCharacterRecord || charState.getCharacterRecord;
+  const record = readChar(characterID);
+  const stationID = Number(record && (record.stationID || record.structureID)) || 0;
+  if (!stationID) return 0;
+
+  const economy = require("./playerBotEconomyRuntime");
+  if (typeof economy.isJitaStation === "function" && economy.isJitaStation(stationID)) return 0;
+
+  const balance = Number(require("../account/walletState").getCharacterWallet(characterID)?.balance) || 0;
+  const budget = computeInjectorSurplusBudget(bot, balance);
+  if (budget < 15_000_000) return 0;
+  if (!hasRemainingCurriculumGoals(characterID, bot, options)) return 0;
+
+  let bestJitaOffer = null;
+  for (const typeID of [TYPE_LARGE_SKILL_INJECTOR, TYPE_SMALL_SKILL_INJECTOR]) {
+    const offers = (economy.listSellOffers(typeID) || []).filter((offer) =>
+      Number(offer.quantity) > 0 && Number(offer.price) > 0 &&
+      Number(offer.price) <= MAX_INJECTOR_UNIT_PRICE_ISK && Number(offer.price) <= budget &&
+      Number(offer.ownerID) !== characterID,
+    );
+    if (offers.some((offer) => Number(offer.stationID) === stationID)) return 0;
+    const jitaOffers = offers
+      .filter((offer) => typeof economy.isJitaStation === "function" && economy.isJitaStation(offer.stationID))
+      .sort((a, b) => Number(Number(b.stationID) === 60003760) - Number(Number(a.stationID) === 60003760) ||
+        Number(a.price) - Number(b.price));
+    if (jitaOffers[0] && (!bestJitaOffer || Number(jitaOffers[0].price) < Number(bestJitaOffer.price))) {
+      bestJitaOffer = jitaOffers[0];
+    }
+  }
+  if (!bestJitaOffer) return 0;
+
+  const jitaStationID = Number(bestJitaOffer.stationID) || 0;
+  const jitaSystemID = Number(bestJitaOffer.solarSystemID) || 30000142;
+  try {
+    const route = require("./playerBotSpaceRuntime").previewSystemRoute(bot, jitaSystemID);
+    if (!route || !route.success) return 0;
+  } catch (_) {
+    return 0;
+  }
+  lastTripRequestedAt.set(characterID, now);
+  return jitaStationID;
+}
+
 function tickPilotSkillEvolution(bot, options = {}) {
   const characterID = Math.trunc(Number(bot && bot.characterID) || 0);
   if (!characterID) return null;
   const now = Number(options.nowMs) || Date.now();
-  if (!options.force && (now - (lastCheckedAt.get(characterID) || 0)) < CHECK_INTERVAL_MS) {
-    return null;
-  }
-  lastCheckedAt.set(characterID, now);
 
   const charState = require("../character/characterState");
   const readChar = charState.peekCharacterRecord || charState.readSharedCharacterRecord || charState.getCharacterRecord;
@@ -400,6 +476,13 @@ function tickPilotSkillEvolution(bot, options = {}) {
   if (!record) return null;
   const stationID = Number(record.stationID || record.structureID) || 0;
   if (!stationID) return null;
+
+  if (!options.force && (now - (lastCheckedAt.get(characterID) || 0)) < CHECK_INTERVAL_MS &&
+      lastCheckedStation.get(characterID) === stationID) {
+    return null;
+  }
+  lastCheckedAt.set(characterID, now);
+  lastCheckedStation.set(characterID, stationID);
 
   const evoState = readEvoState(characterID, now);
   let dirty = false;
@@ -416,7 +499,7 @@ function tickPilotSkillEvolution(bot, options = {}) {
   if (options.skillInjectorsEnabled !== false && allocated.remainingGoals > 0 && !inFlightPurchases.has(characterID)) {
     const balance = Number(require("../account/walletState").getCharacterWallet(characterID)?.balance) || 0;
     const budget = computeInjectorSurplusBudget(bot, balance);
-    if (budget >= 80_000_000) {
+    if (budget >= 15_000_000) {
       void purchaseAndInjectAsync(bot, stationID, budget, evoState, options);
     }
   }
@@ -435,10 +518,15 @@ module.exports = {
   allocateAvailableSpToSkills,
   computeInjectorSurplusBudget,
   consumeHangarInjectors,
+  findInjectorTripStation,
+  requiredSkillsRecursive,
   getCurriculumForBot,
+  isInjectorPurchaseInFlight,
   tickPilotSkillEvolution,
   _testing: {
     lastCheckedAt,
+    lastCheckedStation,
+    lastTripRequestedAt,
     evoStateCache,
     curriculumCache,
   },

@@ -272,22 +272,35 @@ function loadFromContainer(bot, containerID) {
     }
   }
   let moved = 0;
+  const movedByType = {};
+  const movedBlueprintIDs = [];
   let error = null;
   for (const stack of stacks) {
     const free = getCargoBayFree(bot);
     const volume = getUnitVolume(stack);
     const quantity = Math.min(unitsOf(stack), volume > 0 ? Math.floor((free + 1e-9) / volume) : unitsOf(stack));
     if (quantity <= 0) break;
+    const copy = Number(stack.categoryID) === 9 && Number(stack.singleton) === 2;
+    const priorCopies = copy ? new Set(listCargo(bot, stack.typeID).map(item => Number(item.itemID))) : null;
     const before = countCargo(bot, stack.typeID);
     try {
       withBoundInventory(session,
         (broker) => broker.Handle_GetInventoryFromId([shipID], session, null),
         (broker) => broker.Handle_Add([Number(stack.itemID), numericContainerID], session, { flag: FLAG_CARGO, qty: quantity }));
     } catch (cause) {
-      error = String(cause && cause.message || cause).slice(0, 180);
+      error = require("./playerBotSpaceRuntime").describeError(cause).slice(0, 180);
       break;
     }
-    moved += Math.max(0, countCargo(bot, stack.typeID) - before);
+    const added = Math.max(0, countCargo(bot, stack.typeID) - before);
+    moved += added;
+    if (added) movedByType[stack.typeID] = (movedByType[stack.typeID] || 0) + added;
+    if (added && priorCopies) {
+      for (const item of listCargo(bot, stack.typeID)) {
+        if (!priorCopies.has(Number(item.itemID)) && Number(item.singleton) === 2) {
+          movedBlueprintIDs.push(Number(item.itemID));
+        }
+      }
+    }
   }
   const remaining = itemStore.listContainerItems(null, numericContainerID).length ||
     (() => {
@@ -295,50 +308,38 @@ function loadFromContainer(bot, containerID) {
       catch (_) { return 0; }
     })();
   if (!error && moved <= 0 && remaining > 0) error = "NO_CARGO_CAPACITY_OR_TRANSFER";
-  return { moved, remaining, error };
+  return { moved, movedByType, movedBlueprintIDs, remaining, error };
 }
 
 function loadToDroneBay(bot, itemID, quantity = null) {
-  const session = getActorSession(bot);
-  const stationID = getDockedStationID(session);
-  const shipID = Number(session.shipID) || 0;
-  const item = itemStore.findItemById(itemID);
-  if (!stationID || !shipID) return { success: false, message: "The bot must be docked with an active ship." };
-  if (!item || Number(item.ownerID) !== Number(bot.characterID) ||
-      Number(item.locationID) !== stationID || Number(item.flagID) !== FLAG_HANGAR) {
-    return { success: false, message: `Item ${itemID} is not in ${bot.characterName}'s personal hangar at ${stationID}.` };
-  }
-  const requested = quantity == null ? unitsOf(item) : Math.min(unitsOf(item), Math.max(1, Math.trunc(Number(quantity) || 0)));
-  const before = listItemsAtLocation(itemStore, bot.characterID, shipID, FLAG_DRONE_BAY)
-    .reduce((total, entry) => total + unitsOf(entry), 0);
-  withBoundInventory(session,
-    (broker) => broker.Handle_GetInventoryFromId([shipID], session, null),
-    (broker) => broker.Handle_Add([Number(itemID), stationID], session, { flag: FLAG_DRONE_BAY, qty: requested }));
-  const bay = listItemsAtLocation(itemStore, bot.characterID, shipID, FLAG_DRONE_BAY);
-  const moved = bay.reduce((total, entry) => total + unitsOf(entry), 0) - before;
-  return { success: moved > 0, moved, message: moved > 0 ? `Loaded ${moved} drone(s) into the drone bay.` : "The inventory service did not load the drone bay." };
+  return loadToSpecialHold(bot, itemID, quantity, FLAG_DRONE_BAY);
 }
 
 function loadToFighterBay(bot, itemID, quantity = null) {
+  return loadToSpecialHold(bot, itemID, quantity, itemStore.ITEM_FLAGS.FIGHTER_BAY);
+}
+
+function loadToSpecialHold(bot, itemID, quantity, flagID) {
   const session = getActorSession(bot);
   const stationID = getDockedStationID(session);
   const shipID = Number(session.shipID) || 0;
   const item = itemStore.findItemById(itemID);
-  const flagID = itemStore.ITEM_FLAGS.FIGHTER_BAY;
   if (!stationID || !shipID) return { success: false, message: "The bot must be docked with an active ship." };
   if (!item || Number(item.ownerID) !== Number(bot.characterID) ||
       Number(item.locationID) !== stationID || Number(item.flagID) !== FLAG_HANGAR) {
     return { success: false, message: `Item ${itemID} is not in ${bot.characterName}'s personal hangar at ${stationID}.` };
   }
-  const requested = quantity == null ? unitsOf(item) : Math.min(unitsOf(item), Math.max(1, Math.trunc(Number(quantity) || 0)));
-  const before = listItemsAtLocation(itemStore, bot.characterID, shipID, flagID)
+  const requested = quantity == null ? unitsOf(item) : Math.min(unitsOf(item), Math.trunc(Number(quantity) || 0));
+  if (requested < 1) return { success: false, moved: 0, message: "No units requested." };
+  const count = () => listItemsAtLocation(itemStore, bot.characterID, shipID, flagID, item.typeID)
     .reduce((total, entry) => total + unitsOf(entry), 0);
-  withBoundInventory(session,
+  const before = count();
+  withBoundInventory(
+    session,
     (broker) => broker.Handle_GetInventoryFromId([shipID], session, null),
     (broker) => broker.Handle_Add([Number(itemID), stationID], session, { flag: flagID, qty: requested }));
-  const bay = listItemsAtLocation(itemStore, bot.characterID, shipID, flagID);
-  const moved = bay.reduce((total, entry) => total + unitsOf(entry), 0) - before;
-  return { success: moved > 0, moved, message: moved > 0 ? `Loaded ${moved} fighter(s) into the fighter bay.` : "The inventory service did not load the fighter bay." };
+  const moved = count() - before;
+  return { success: moved > 0, moved, message: moved > 0 ? `Loaded ${moved} unit(s) into hold ${flagID}.` : "The inventory service did not move the item." };
 }
 
 function unloadExcessDroneBay(bot, desiredCounts = new Map()) {
@@ -371,21 +372,26 @@ function unloadExcessDroneBay(bot, desiredCounts = new Map()) {
   return { success: true, moved };
 }
 
-// Unload every cargo stack (optionally of one type) into the station hangar.
-function unloadCargo(bot, typeID = null) {
+// Unload cargo into the station hangar, optionally limited by type and units.
+function unloadCargo(bot, typeID = null, maxUnits = Infinity, onlyItemID = null) {
   const session = getActorSession(bot);
   const stationID = getDockedStationID(session);
   const shipID = Number(session.shipID) || 0;
   if (!stationID || !shipID) return { success: false, unloaded: {}, message: "The bot must be docked to unload." };
   const unloaded = {};
+  let remaining = maxUnits;
   for (const item of listCargo(bot, typeID)) {
+    if (onlyItemID && Number(item.itemID) !== onlyItemID) continue;
+    const units = Math.min(remaining, unitsOf(item));
+    if (units <= 0) break;
     const before = countHangar(bot, stationID, item.typeID);
     withBoundInventory(
       session,
       (broker) => broker.Handle_GetInventory([stationID], session, null),
-      (broker) => broker.Handle_Add([Number(item.itemID), shipID], session, { flag: FLAG_HANGAR, qty: unitsOf(item) }),
+      (broker) => broker.Handle_Add([Number(item.itemID), shipID], session, { flag: FLAG_HANGAR, qty: units }),
     );
     const moved = Math.max(0, countHangar(bot, stationID, item.typeID) - before);
+    remaining -= moved;
     unloaded[String(item.typeID)] = (unloaded[String(item.typeID)] || 0) + moved;
   }
   return { success: true, unloaded, message: `Unloaded to station ${stationID}: ${JSON.stringify(unloaded)}.` };
@@ -476,6 +482,7 @@ module.exports = {
   loadFromContainer,
   stackHangar,
   loadToDroneBay,
+  loadToSpecialHold,
   loadToFighterBay,
   unloadExcessDroneBay,
   getUnitVolume,

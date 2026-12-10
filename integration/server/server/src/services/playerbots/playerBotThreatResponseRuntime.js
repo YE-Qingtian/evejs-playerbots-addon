@@ -152,7 +152,12 @@ async function handleIncomingThreat(payload, dependencies = {}) {
     wake(bot.characterID);
     return { handled: true, action: "fleet-duty-wake", attackerEntityID };
   }
-  const pirateNPC = require("./playerBotCombatPolicy").isPirateNpc(attacker);
+  const policy = require("./playerBotCombatPolicy");
+  if (attacker.dungeonSiteInstanceID && policy.isPveEncounterNpc(operation, attacker)) {
+    wake(bot.characterID);
+    return { handled: true, action: "wake-pve-response", attackerEntityID };
+  }
+  const pirateNPC = policy.isPirateNpc(attacker);
   const localSettings = require("./playerBotLocalDefenseConfig").get();
   if (localSettings.enabled && localDefenseCovers(localSettings, Number(payload.scene?.systemID))) {
     if (require("./playerBotLocalDefenseAdapter").hasLease(bot.characterID)) {
@@ -319,6 +324,14 @@ function scheduleThreatResponse(payload) {
   return true;
 }
 
+function reportDefenseThreat(scene, attacker, targetEntity, characterID, kind) {
+  const settings = require("./playerBotLocalDefenseConfig").get();
+  if (!settings.enabled || !settings.systemIDs.includes(Number(scene?.systemID))) return;
+  if (attacker.dungeonSiteInstanceID && require("./playerBotCombatPolicy").isPveEncounterNpc(
+    require("./playerBotOperationRuntime").getOperation(characterID), attacker)) return;
+  require("./playerBotLocalDefenseAdapter").reportThreat(scene, attacker, targetEntity, kind);
+}
+
 function noteIncomingDamage(scene, attackerEntity, targetEntity, targetSession, damageResult, whenMs) {
   if (!targetSession || targetSession._playerBotActor !== true || !targetEntity ||
       String(targetEntity.kind || "").toLowerCase() !== "ship") return false;
@@ -335,7 +348,7 @@ function noteIncomingDamage(scene, attackerEntity, targetEntity, targetSession, 
     ? damageResult.data.perLayer.reduce((sum, layer) => sum + Math.max(0, Number(layer && layer.appliedEffective) || 0), 0)
     : 1);
   if (!characterID || !attackerID || !(amount > 0)) return false;
-  require("./playerBotLocalDefenseAdapter").reportThreat(scene, attacker, targetEntity, "damage");
+  reportDefenseThreat(scene, attacker, targetEntity, characterID, "damage");
   // Another corporation's pilot shooting a bot is a grievance (see
   // playerBotGrievanceRuntime.js); NPCs have no pilot and never count.
   try {
@@ -367,7 +380,7 @@ module.exports = {
     const attacker = resolveAttacker(scene, attackerEntity);
     const characterID = characterIDForEntity(targetEntity), attackerID = positiveID(attacker?.itemID);
     if (!characterID || !attackerID) return false;
-    require("./playerBotLocalDefenseAdapter").reportThreat(scene, attacker, targetEntity, kind);
+    reportDefenseThreat(scene, attacker, targetEntity, characterID, kind);
     const key = `${characterID}:${attackerID}`, now = Date.now();
     if (now - Number(lastResponseByKey.get(key) || 0) < RESPONSE_COOLDOWN_MS) return true;
     lastResponseByKey.set(key, now);

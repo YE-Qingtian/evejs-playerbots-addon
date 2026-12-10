@@ -143,12 +143,12 @@ function napOf(id, work, systemID, now = Date.now()) {
 function check(characterID, { operation = null, cycle = null, record = null, watched = null } = {}) {
   const id = positive(characterID);
   if (!id || (!operation && !cycle)) return null;
-  let character = record;
-  if (!character) {
+  if (!record) {
     const chars = deps.characters();
     const readChar = chars && (chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord);
-    character = (typeof readChar === "function" ? readChar(id) : null) || {};
+    record = (typeof readChar === "function" ? readChar(id) : null) || {};
   }
+  const character = record;
   // Only a docked pilot logs off; a ship in space stays.
   if (!positive(character.stationID || character.structureID)) return null;
   const systemID = positive(character.solarSystemID);

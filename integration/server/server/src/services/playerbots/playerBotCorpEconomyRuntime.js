@@ -553,6 +553,7 @@ function fundMembers(bots = []) {
 
 async function fundMembersInOrder(bots) {
   const summary = { grants: 0, granted: 0, refused: 0 };
+  if (require("./playerBotVillagerEconomyRuntime").enabled()) return summary;
   const corporations = new Map();
   for (const bot of bots) {
     const corporationID = Number(bot.corporationID) || 0;
