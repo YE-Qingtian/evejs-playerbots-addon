@@ -8775,15 +8775,30 @@ function boardBestOwnedHaulerShip(bot, options = {}) {
   if (!stationID) return false;
   const haulerIDs = require("./playerBotTransportHulls").HAULER_TYPE_IDS || [657];
   const currentHull = normalizePositiveInteger(character.shipTypeID);
-  if (haulerIDs.includes(currentHull)) return false;
+  const requiredVolume = Number(options.requiredVolume) || 0;
+  if (haulerIDs.includes(currentHull)) {
+    if (!(requiredVolume > 0)) return false;
+    // Already in a hauler, but too small for the package being carried:
+    // keep looking for a bigger owned hauler instead of giving up here.
+    let free = 0;
+    try { free = Number(require("./playerBotInventoryRuntime").getCargoBayFree(bot)) || 0; } catch (_) {}
+    if (free >= requiredVolume) return false;
+  }
   const itemStore = require("../inventory/itemStore");
   const rankHull = (typeID) => (Number(typeID) === 657 ? 1_000_000 : Number(typeID)); // prefer Iteron Mark V (657)
+  const hullCapacity = (item) => {
+    try { return Number(require("../inventory/itemTypeRegistry").resolveItemByTypeID(Number(item && item.typeID))?.capacity) || 0; }
+    catch (_) { return 0; }
+  };
+  const byPreference = requiredVolume > 0
+    ? (a, b) => hullCapacity(b) - hullCapacity(a) || rankHull(b.typeID) - rankHull(a.typeID)
+    : (a, b) => rankHull(b.typeID) - rankHull(a.typeID);
   // 1. Personal hangar at current station
   const personalHaulers = (itemStore.listCharacterItems(bot.characterID, {
     locationID: stationID,
     flagID: itemStore.ITEM_FLAGS.HANGAR,
   }) || []).filter((item) => haulerIDs.includes(normalizePositiveInteger(item && item.typeID)) && Number(item.singleton) === 1);
-  personalHaulers.sort((a, b) => rankHull(b.typeID) - rankHull(a.typeID));
+  personalHaulers.sort(byPreference);
   for (const hull of personalHaulers) {
     if (typeof hasRequiredSkillsForType === "function" && !hasRequiredSkillsForType(bot, Number(hull.typeID))) continue;
     const boarded = boardShip(bot, hull);
@@ -8802,7 +8817,7 @@ function boardBestOwnedHaulerShip(bot, options = {}) {
       for (const divFlag of [120, 117]) {
         const corpHaulers = (itemStore.listContainerItems(corpID, officeID, divFlag) || [])
           .filter((item) => haulerIDs.includes(normalizePositiveInteger(item && item.typeID)));
-        corpHaulers.sort((a, b) => rankHull(b.typeID) - rankHull(a.typeID) || Number(b.singleton || 0) - Number(a.singleton || 0));
+        corpHaulers.sort((a, b) => byPreference(a, b) || Number(b.singleton || 0) - Number(a.singleton || 0));
         for (const hull of corpHaulers) {
           if (typeof hasRequiredSkillsForType === "function" && !hasRequiredSkillsForType(bot, Number(hull.typeID))) continue;
           const isPackagedStack = Number(hull.singleton) !== 1 && Number(hull.stacksize || hull.quantity || 1) > 1;

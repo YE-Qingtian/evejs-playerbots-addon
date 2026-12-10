@@ -1988,7 +1988,9 @@ function chooseAssignment(bot, options = {}) {
   }) : null;
   let packageFits = Boolean(packageItem && structureRuntime.canCarryStructurePackage(bot, packageItem));
   if (packageItem && !packageFits && typeof operations.boardBestOwnedHaulerShip === "function") {
-    operations.boardBestOwnedHaulerShip(bot, { allowMiningCommandShip: true });
+    let requiredVolume = 0;
+    try { requiredVolume = Number(require("./playerBotInventoryRuntime").getUnitVolume(packageItem)) || 0; } catch (_) {}
+    operations.boardBestOwnedHaulerShip(bot, { allowMiningCommandShip: true, requiredVolume });
     packageFits = Boolean(structureRuntime.canCarryStructurePackage(bot, packageItem));
   }
   if (packageItem && !packageFits) {
