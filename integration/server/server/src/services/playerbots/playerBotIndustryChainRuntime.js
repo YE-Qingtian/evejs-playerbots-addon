@@ -2565,6 +2565,9 @@ module.exports = {
   describe,
   ensureBuilderRoles,
   getPlan,
+  corpStock,
+  headquarters,
+  officeLocationID,
   reserveShipKit,
   miningReserve: () => Object.fromEntries(Object.entries(MINERAL_RESERVE_BASELINE)
     .map(([id, units]) => [id, units * mineralReserveMultiplier()])),

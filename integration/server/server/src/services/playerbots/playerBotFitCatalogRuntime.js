@@ -525,9 +525,16 @@ function doctrine(role) {
     const byFamily = {};
     for (const group of groups) {
       for (const entry of (catalog.get(group) || []).slice(0, 120)) {
-        const rung = rungFor(entry.index, tierIndex + 1, role === "logistics" ? "trade" : role);
+        let rung = rungFor(entry.index, tierIndex + 1, role === "logistics" ? "trade" : role);
         if (!rung) continue;
-        if (![rung.hullTypeID, ...rung.moduleTypeIDs, ...rung.droneTypeIDs].every(plainTech)) continue;
+        if (![rung.hullTypeID, ...rung.moduleTypeIDs, ...rung.droneTypeIDs].every(plainTech)) {
+          // Logistics killmail fits almost always carry a deadspace or
+          // faction piece, which emptied every logistics tier. Their
+          // plain-module twin stays buildable from market stock.
+          const plain = role === "logistics" ? plainOf(rung, "trade") : null;
+          if (!plain || ![plain.hullTypeID, ...plain.moduleTypeIDs, ...plain.droneTypeIDs].every(plainTech)) continue;
+          rung = plain;
+        }
         if (role === "logistics" && !rung.moduleTypeIDs.some(isRemoteRepair)) continue;
         const family = role === "logistics" ? "logistics" : weaponFamily(rung);
         if (byFamily[family]) continue;

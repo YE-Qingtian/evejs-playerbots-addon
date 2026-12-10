@@ -774,6 +774,14 @@ function createDashboardServer(options = {}) {
       }
       return proxyApi(response, "/v1/dashboard/war-economy");
     }
+    if (url.pathname === "/api/ship-roadmap") {
+      if (request.method !== "GET") {
+        send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET" });
+        return;
+      }
+      const corp = positiveInteger(url.searchParams.get("corporationID"), 0, 9_000_000_000);
+      return proxyApi(response, "/v1/dashboard/ship-roadmap", corp > 0 ? `?corporationID=${corp}` : "");
+    }
     // The Brain page's setup: turn on the local Ollama container (CPU or
     // NVIDIA GPU) by adding its profile to COMPOSE_PROFILES in the project's
     // .env. Takes effect at the next rebuild. Other lines are kept as they are.

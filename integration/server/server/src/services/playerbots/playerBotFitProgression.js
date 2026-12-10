@@ -46,7 +46,7 @@ const T = Object.freeze({
   phasedPlasmaM: 192, empM: 193,
   phasedPlasmaL: 200, empL: 201, phasedPlasmaXL: 17674,
   // Weapons: Hybrid
-  neutronBlaster: 564, electronBlasterLarge: 571, railgun200: 12344, railgun350: 12354, megaNeutronBlaster: 7783, ionSiegeBlaster: 20450, dual1000Railgun: 20448,
+  neutronBlaster: 564, electronBlasterLarge: 571, railgun200: 12344, railgun350: 12354, megaNeutronBlaster: 573, ionSiegeBlaster: 20450, dual1000Railgun: 20448,
   antimatterS: 222, leadS: 218,
   antimatterM: 230, leadM: 226,
   antimatterL: 238, leadL: 234, antimatterXL: 17648, leadXL: 17654,
@@ -627,6 +627,15 @@ const MINING_RUNGS = Object.freeze([
   { name: "Orca", miningBranch: "command", miningTier: 4, hullTypeID: T.orca, moduleTypeIDs: [T.ab100mn, T.largeExtender2, T.multiShieldHardener2, T.dc2], droneTypeIDs: [...times(5, T.miningDrone1)], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 1_800_000_000 },
 ]);
 
+// The reviewed pure-Tech-I master fit for a hull, when the catalog has one
+// (playerBotFitResolver). Lazy: the resolver reads tier limits back from
+// this module when it materializes fits.
+function masterFitFor(role, hullTypeID, options = {}) {
+  try {
+    return require("./playerBotFitResolver").getMasterFitForHull(role, hullTypeID, options) || null;
+  } catch (_) { return null; }
+}
+
 function materializeCombatRung(doctrine, spec, role) {
   const tier = Number(spec.tier) || 1;
   const limits = role === "piracy" ? PIRACY_TIERS[tier] || PIRACY_TIERS[4] : COMBAT_TIERS[tier] || COMBAT_TIERS[5];
@@ -656,6 +665,20 @@ function materializeCombatRung(doctrine, spec, role) {
     minBalance: limits.minBalance,
     ...(limits.minEarnedProfit ? { minEarnedProfit: limits.minEarnedProfit } : {}),
   };
+  const master = masterFitFor(role, spec.hullTypeID, { doctrine, capitalBranch: spec.capitalBranch || null });
+  if (master) {
+    // The reviewed pure-T1 master fit (exact slots incl. rigs, drones,
+    // fighters and cargo) is what corporations build and pilots buy.
+    base.progressionFit = true;
+    base.moduleTypeIDs = [...master.moduleTypeIDs];
+    base.droneTypeIDs = [...master.droneTypeIDs];
+    base.fighterTypeIDs = [...master.fighterTypeIDs];
+    base.fitSlotPlan = master.fitSlotPlan.map((entry) => ({ ...entry }));
+    base.fitCargoPlan = master.fitCargoPlan.map((entry) => ({ ...entry }));
+    base.droneDamageTypeByID = buildDroneDamageMap(base.droneTypeIDs, base.fighterTypeIDs);
+    base.droneDamageByName = {};
+    for (const [id, dt] of Object.entries(base.droneDamageTypeByID)) base.droneDamageByName[String(id)] = dt;
+  }
   if (role === "piracy") return Object.freeze(base);
   return Object.freeze({
     ...base,
@@ -691,11 +714,23 @@ function getDoctrineCatalog() {
   cachedCatalog = Object.freeze({
     security: Object.freeze(security),
     piracy: Object.freeze(piracy),
-    mining: Object.freeze(MINING_RUNGS.map((r) => Object.freeze({
-      ...r,
-      smartAiRung: true,
-      droneDamageTypeByID: buildDroneDamageMap(r.droneTypeIDs || [], r.fighterTypeIDs || []),
-    }))),
+    mining: Object.freeze(MINING_RUNGS.map((r) => {
+      const master = masterFitFor("mining", r.hullTypeID, { branch: r.miningBranch });
+      const merged = master ? {
+        ...r,
+        progressionFit: true,
+        moduleTypeIDs: [...master.moduleTypeIDs],
+        droneTypeIDs: [...master.droneTypeIDs],
+        fighterTypeIDs: [...master.fighterTypeIDs],
+        fitSlotPlan: master.fitSlotPlan.map((entry) => ({ ...entry })),
+        fitCargoPlan: master.fitCargoPlan.map((entry) => ({ ...entry })),
+      } : r;
+      return Object.freeze({
+        ...merged,
+        smartAiRung: true,
+        droneDamageTypeByID: buildDroneDamageMap(merged.droneTypeIDs || [], merged.fighterTypeIDs || []),
+      });
+    })),
   });
   return cachedCatalog;
 }
@@ -943,6 +978,8 @@ function selectPilotLadder(resolvedLadder, bot, role, currentHullTypeID, options
       return r.miningBranch === preferredBranch;
     }).sort((a, b) => (Number(a.miningTier) || 0) - (Number(b.miningTier) || 0))
       .map((r) => {
+        // The fleet branch flies the reviewed progression fits when the
+        // resolved ladder carries them (fitSlotPlan, exact slot flags).
         const reviewed = r.miningBranch === "fleet"
           ? resolvedLadder.find((fit) => fit.hullTypeID === r.hullTypeID && fit.progressionFit)
           : null;
@@ -1124,6 +1161,7 @@ module.exports = {
   DOCTRINES,
   COMBAT_ROLES,
   COMBAT_TIERS,
+  PIRACY_TIERS,
   T,
   MODULE_SUBSTITUTIONS,
   ammunitionTypeIDs,
