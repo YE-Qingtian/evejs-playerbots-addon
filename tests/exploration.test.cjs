@@ -536,8 +536,7 @@ test("the dashboard's Wormholes tab draws one corporation's chain map", async ()
   assert.match(html, /<td class="mono">W2-101<span class="sub">far side W31000001-102/, "connections carry their signature IDs");
   const picker = wormholePicker([{ corporationID: 77, corporationName: "Scouts & Co", botCount: 5 }, { corporationID: 78, corporationName: "Empty", botCount: 0 }], 77);
   assert.match(picker, /Scouts &amp; Co/, "corporation names are escaped");
-  assert.match(picker, /All corporations/);
-  assert.doesNotMatch(picker, /Empty/);
+  assert.doesNotMatch(picker, /All corporations|Empty/, "one corporation at a time, only ones with pilots");
   assert.match(wormholesHtml({ stats: {}, links: [], systems: [], explorers: [] }), /No explorers in this corporation/);
 });
 

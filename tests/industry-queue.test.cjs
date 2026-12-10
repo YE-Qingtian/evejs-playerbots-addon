@@ -29,19 +29,6 @@ function setup() {
   return () => { Object.assign(d, saved); chains._testing.reset(); };
 }
 
-test("a delegated off-site purchase can only be claimed by the haul-only shift", () => {
-  const restore = setup();
-  try {
-    const shipment = { id: 1, productTypeID: 24698, status: "queued",
-      haulerProcurement: [{ typeID: 34, quantity: 5000 }] };
-    const plan = { corporationID: 98000004, jobs: [shipment] };
-    assert.equal(chains._testing.claimJob(plan, 1), null);
-    assert.equal(chains._testing.claimJob(plan, 2, true), shipment);
-    assert.equal(chains._testing.claimJob(plan, 3, true), null);
-    assert.equal(shipment.claimedBy, 2);
-  } finally { restore(); }
-});
-
 test("items are queued by name or type ID; raw materials and unknown names are refused", () => {
   const restore = setup();
   try {
@@ -64,8 +51,7 @@ test("items are queued by name or type ID; raw materials and unknown names are r
 
 test("the plan puts the queue first and never sells queued builds", () => {
   const source = fs.readFileSync(file, "utf8");
-  assert.match(source, /const targets = botRun \? \[\.\.\.queued,[\s\S]*?\] : \[\.\.\.queued\];/);
-  assert.match(source, /\.\.\.shipStock, \.\.\.doctrineTargets\(corp, members, stock\)/, "standard bot corporations prioritize ship stock before doctrine");
+  assert.match(source, /const targets = botRun \? \[\.\.\.queued, \.\.\.shipStock, \.\.\.doctrineTargets\(corp, members, stock\)\] : \[\.\.\.queued\];/);
   assert.match(source, /if \(target\.reason === "queue" \|\| target\.reason === "stock"\) continue;/, "queued builds and the ship stock are never sold");
   assert.match(source, /const wanted = Number\(entry\.baseline \|\| 0\) \+ entry\.quantity;/, "stock already held is not counted");
 });
@@ -101,24 +87,23 @@ test("a player corporation with a queue and bot members is planned; a missing of
   assert.match(source, /\^catalog:\(\\d\+\)\$/, "community fits can be queued whole");
 });
 
-test("an untrained builder leaves a ship-kit rig available for a qualified builder", () => {
+test("an untrained builder leaves a skill-gated job queued for a qualified builder", () => {
   const restore = setup();
   const deps = chains._testing.deps;
   const previous = { industryStaticData: deps.industryStaticData, skillState: deps.skillState };
   const skill = { typeID: 26252, level: 1 };
   deps.industryStaticData = () => ({
-    getBlueprintDefinitionByTypeID: (id) => id === 501 ? { activities: { manufacturing: { skills: [skill] } } } : null,
+    getBlueprintDefinitionByTypeID: (id) => (id === 501 ? { activities: { manufacturing: { skills: [skill] } } } : null),
   });
   deps.skillState = () => ({
-    getCharacterSkillMap: (id) => id === 2 ? new Map([[skill.typeID, { trainedSkillLevel: 1 }]]) : new Map(),
+    getCharacterSkillMap: (characterID) => (characterID === 2 ? new Map([[26252, { trainedSkillLevel: 1 }]]) : new Map()),
   });
   try {
-    const job = { id: 1, blueprintTypeID: 501, productTypeID: 500, activity: "manufacturing", reason: "ship-kit", status: "queued" };
+    const job = { id: 1, blueprintTypeID: 501, productTypeID: 500, activity: "manufacturing", reason: "queue", status: "queued" };
     const plan = { corporationID: 98000004, jobs: [job] };
     assert.equal(chains._testing.claimJob(plan, 1), null);
     assert.deepEqual(job.missingSkills, [skill]);
     assert.equal(job.status, "queued");
-    assert.equal(job.retryAt, undefined);
     assert.equal(chains._testing.claimJob(plan, 2), job);
     assert.equal(job.claimedBy, 2);
     assert.equal(job.missingSkills, undefined);

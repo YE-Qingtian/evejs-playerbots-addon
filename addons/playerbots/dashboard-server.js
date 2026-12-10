@@ -588,34 +588,6 @@ function createDashboardServer(options = {}) {
       }
       return proxyApi(response, "/v1/dashboard/bots", `?${query}`);
     }
-    if (url.pathname === "/api/manufacturing" && request.method === "GET") {
-      return proxyApi(response, "/v1/dashboard/manufacturing");
-    }
-    if (url.pathname === "/api/industry") {
-      if (request.method !== "GET") {
-        send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET" });
-        return;
-      }
-      const query = new URLSearchParams({
-        offset: String(positiveInteger(url.searchParams.get("offset"), 0, 10_000_000)),
-        limit: String(positiveInteger(url.searchParams.get("limit"), 30, 100) || 30),
-      });
-      return proxyApi(response, "/v1/dashboard/industry", `?${query}`);
-    }
-    if (url.pathname === "/api/market") {
-      if (request.method !== "GET") {
-        send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET" });
-        return;
-      }
-      const view = url.searchParams.get("view");
-      const query = new URLSearchParams({
-        view: view === "sell" || view === "trades" ? view : "buy",
-        search: String(url.searchParams.get("search") || "").trim().slice(0, 80),
-        offset: String(positiveInteger(url.searchParams.get("offset"), 0, 10_000_000)),
-        limit: String(positiveInteger(url.searchParams.get("limit"), 30, 100) || 30),
-      });
-      return proxyApi(response, "/v1/dashboard/market", `?${query}`);
-    }
     if (url.pathname === "/api/activity") {
       if (request.method !== "GET") {
         send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET" });

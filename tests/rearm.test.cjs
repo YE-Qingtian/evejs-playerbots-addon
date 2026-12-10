@@ -30,7 +30,6 @@ function setup(extra = {}) {
   deps.itemStore = () => ({ ITEM_FLAGS: { CARGO_HOLD: 5 }, listCharacterItems: () => world.cargo, grantItemsToOwnerLocation: (owner, locationID, flagID, grants) => { world.granted.push({ owner, locationID, flagID, ...grants[0] }); return { success: true }; } });
   deps.characters = () => ({ getCharacterRecord: () => ({ shipID: 900, stationID: world.docked ? 60000001 : 0 }) });
   deps.inventory = () => ({ getCargoCapacity: () => ({ free: world.free }) });
-  deps.supply = () => ({ compatibleWeaponCharges: () => [] });
   deps.economy = () => ({ getJitaReferencePrice: (typeID) => ({ 238: 100, 204: 500 }[typeID] || 0) });
   deps.wallet = () => ({ getCharacterWallet: () => ({ balance: world.balance }), adjustCharacterBalanceAsync: async (id, delta) => { world.charged.push(delta); } });
   deps.logger = () => ({ info() {} });

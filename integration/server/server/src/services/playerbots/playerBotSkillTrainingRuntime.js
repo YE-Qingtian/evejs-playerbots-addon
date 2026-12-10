@@ -190,12 +190,12 @@ function defaultDeps() {
 let deps = defaultDeps();
 
 function industryDemandGoals(bot) {
-  const corporationID = positive(bot?.corporationID);
+  const corporationID = positive(bot && bot.corporationID);
   if (!corporationID) return [];
   const goals = new Map();
   try {
-    const priority = reason => ({ queue: 3, "ship-kit": 2, stock: 1 }[reason] || 0);
-    const jobs = (deps.industryChain().getPlan(corporationID)?.jobs || [])
+    const priority = (reason) => (reason === "queue" ? 2 : reason === "stock" ? 1 : 0);
+    const jobs = ((deps.industryChain().getPlan(corporationID) || {}).jobs || [])
       .filter((job) => job.status === "queued" || job.status === "claimed")
       .sort((a, b) => priority(b.reason) - priority(a.reason));
     if (!jobs.length) return [];
@@ -203,7 +203,7 @@ function industryDemandGoals(bot) {
     for (const job of jobs) {
       const blueprint = (staticData.getBlueprintByTypeID || staticData.getBlueprintDefinitionByTypeID)
         .call(staticData, job.blueprintTypeID);
-      for (const skill of blueprint?.activities?.[job.activity]?.skills || []) {
+      for (const skill of (blueprint && blueprint.activities && blueprint.activities[job.activity] && blueprint.activities[job.activity].skills) || []) {
         const typeID = positive(skill.typeID);
         const level = positive(skill.level);
         if (typeID && level) goals.set(typeID, Math.max(level, goals.get(typeID) || 0));
@@ -381,8 +381,7 @@ async function trainBot(bot) {
   const room = Math.min(MAX_NEW_LEVELS, MAX_QUEUE_LENGTH - queued.length);
   if (room <= 0) return { skipped: "queue at its limit" };
   const skillMap = deps.skillState().getCharacterSkillMap(characterID);
-  const goals = require("./playerBotShipKitRuntime").trainingGoals(bot);
-  const planned = nextLevels([...goals, ...planFor(bot)], skillMap, queued, room);
+  const planned = nextLevels(planFor(bot), skillMap, queued, room);
   const { additions, bought } = await buyBooks(bot, planned.additions, planned.books);
   if (!additions.length) {
     if (!active && queued.length) {

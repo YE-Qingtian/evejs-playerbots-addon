@@ -25,25 +25,11 @@ const REGIONAL_HUB_STATION_IDS = Object.freeze({
 });
 
 function hubStationForRace(raceID) {
-  try {
-    const regionPolicy = require("./playerBotRegionPolicy");
-    const world = economyWorldDataRef || (economyWorldDataRef = require("../../space/worldData"));
-    if (regionPolicy.isConvergenceActiveForWorld(world)) return BOT_HUB_STATION_ID;
-  } catch (_) {
-    // Fall back to race hub.
-  }
   return REGIONAL_HUB_STATION_IDS[Number(raceID)] || BOT_HUB_STATION_ID;
 }
 
 // A bot's own hub; pilots created before hubs existed keep New Caldari.
 function getHubStationIDForBot(botOrCharacterID) {
-  try {
-    const regionPolicy = require("./playerBotRegionPolicy");
-    const world = economyWorldDataRef || (economyWorldDataRef = require("../../space/worldData"));
-    if (regionPolicy.isConvergenceActiveForWorld(world)) return BOT_HUB_STATION_ID;
-  } catch (_) {
-    // Fall back to bot hub.
-  }
   let bot = botOrCharacterID && typeof botOrCharacterID === "object" ? botOrCharacterID : null;
   if (!bot || !Number(bot.hubStationID)) {
     const characterID = Number(bot ? bot.characterID : botOrCharacterID) || 0;
@@ -101,18 +87,6 @@ function openMarketDatabase() {
 }
 
 function getMarketSupplyRegionIDs() {
-  try {
-    const regionPolicy = require("./playerBotRegionPolicy");
-    const world = economyWorldDataRef || (economyWorldDataRef = require("../../space/worldData"));
-    if (regionPolicy.isConvergenceActiveForWorld(world)) {
-      const allowed = regionPolicy.getAllowedRegionIDs();
-      if (allowed && allowed.size) {
-        return [0, ...allowed].sort((left, right) => left - right);
-      }
-    }
-  } catch (_) {
-    // Fall back to all regions.
-  }
   if (marketSupplyRegionIDs) return marketSupplyRegionIDs;
   const systems = (economyWorldDataRef || (economyWorldDataRef = require("../../space/worldData"))).getSolarSystems();
   marketSupplyRegionIDs = [...new Set([
@@ -329,10 +303,10 @@ function listPlayerBuyPriceQuotes(limit = 50, typeID = null, regionID = null) {
 // Read-only supply used to plan a bot's shopping destination. The trade
 // authority still validates the live order when a purchase is submitted; this
 // query prevents a pilot from routing to a hub that does not stock its kit.
-function listSellOffers(typeID, { fresh = false } = {}) {
+function listSellOffers(typeID) {
   const numericTypeID = Math.trunc(Number(typeID)) || 0;
   if (!numericTypeID) return [];
-  const cached = fresh ? null : readMarketSupplyCache(marketSupplyCache, numericTypeID);
+  const cached = readMarketSupplyCache(marketSupplyCache, numericTypeID);
   if (cached) return cached;
   try {
     // Market indexes lead with region_id. A type-only scan walks the complete
@@ -345,6 +319,42 @@ function listSellOffers(typeID, { fresh = false } = {}) {
   } catch (_) {
     return [];
   }
+}
+
+function getListingReferencePrice(options = {}) {
+  const targetStationID = Math.trunc(Number(options.stationID)) || 0;
+  const targetRegionID = Math.trunc(Number(options.regionID)) || 0;
+  const botOwners = options.botOwnerIDs instanceof Set
+    ? options.botOwnerIDs
+    : new Set(Array.isArray(options.botOwnerIDs) ? options.botOwnerIDs.map(Number) : []);
+  const stationIsJita = typeof options.stationIsJita === "function"
+    ? options.stationIsJita
+    : isJitaStation;
+  const eligible = (offer) => {
+    const stationID = Math.trunc(Number(offer && offer.stationID)) || 0;
+    const regionID = Math.trunc(Number(offer && offer.regionID)) || 0;
+    const ownerID = Math.trunc(Number(offer && offer.ownerID)) || 0;
+    return stationID > 0 && Number(offer && offer.price) > 0 && Number(offer && offer.quantity) > 0 &&
+      !botOwners.has(ownerID) && !stationIsJita(stationID) &&
+      (!targetRegionID || !regionID || regionID === targetRegionID);
+  };
+  const asks = (Array.isArray(options.asks) ? options.asks : []).filter(eligible);
+  const bids = (Array.isArray(options.bids) ? options.bids : []).filter(eligible);
+  const localAsks = asks.filter((offer) => Number(offer.stationID) === targetStationID);
+  const ask = (localAsks.length ? localAsks : asks)
+    .sort((left, right) => Number(left.price) - Number(right.price))[0];
+  if (ask) return { price: Number(ask.price), side: "ask", stationID: Number(ask.stationID) };
+
+  const localBids = bids.filter((offer) => Number(offer.stationID) === targetStationID);
+  const bid = (localBids.length ? localBids : bids)
+    .sort((left, right) => Number(right.price) - Number(left.price))[0];
+  if (bid) return { price: Number(bid.price), side: "bid", stationID: Number(bid.stationID) };
+
+  const fallbackBid = Number(options.fallbackBid) || 0;
+  if (fallbackBid > 0) return { price: fallbackBid, side: "fallback-bid", stationID: targetStationID };
+  const basePrice = Number(options.basePrice) || 0;
+  if (basePrice > 0) return { price: basePrice, side: "base", stationID: targetStationID };
+  return null;
 }
 
 function scoreSellStationsForPackage(needs, offersByType, stationIsJita = isJitaStation) {
@@ -467,7 +477,7 @@ function listBotSellOrdersInJita() {
 function listOpenSellOrders(ownerID, stationID, typeID) {
   try {
     const orders = openMarketDatabase().prepare(
-      "SELECT order_id, owner_id, station_id, type_id, price, vol_entered, vol_remaining, issued_at, updated_at " +
+      "SELECT order_id, owner_id, station_id, type_id, price, vol_entered, vol_remaining, updated_at " +
       "FROM market_orders WHERE owner_id = ? AND station_id = ? AND type_id = ? AND bid = 0 AND state = 'open'",
     ).all(Number(ownerID), Number(stationID), Number(typeID));
     return { success: true, orders };
@@ -527,73 +537,6 @@ function getOpenOrder(orderID) {
   }
 }
 
-function fundedBuyer(order, sellerID = 0, sellerWalletID = sellerID) {
-  if (!order || Number(order.bid) !== 1 || order.state !== "open" || Number(order.vol_remaining) <= 0 ||
-      Number(order.solar_system_id) === JITA_SYSTEM_ID) return false;
-  const escrow = require("../market/marketEscrowState").getEscrowRecord(order.order_id);
-  return Boolean(escrow && !escrow.pendingFill && Number(escrow.ownerId) > 0 &&
-    Number(escrow.ownerId) !== Number(sellerID) &&
-    Number(escrow.walletOwnerId || escrow.ownerId) !== Number(sellerWalletID) &&
-    Number(escrow.escrowAmount) + 0.01 >= Number(order.price) * Number(order.vol_remaining));
-}
-
-const BUY_ORDER_FIELDS = "order_id, owner_id, is_corp, station_id, solar_system_id, region_id, type_id, price, vol_remaining, min_volume, range_value, bid, state";
-
-function listFundedBuyOrders(typeID, sellerID, sellerWalletID = sellerID) {
-  try {
-    return openMarketDatabase().prepare(
-      `SELECT ${BUY_ORDER_FIELDS} FROM market_orders WHERE type_id = ? AND bid = 1 AND state = 'open' AND vol_remaining > 0 AND solar_system_id != ? ORDER BY price DESC, issued_at`,
-    ).all(Number(typeID), JITA_SYSTEM_ID).filter(order => fundedBuyer(order, sellerID, sellerWalletID));
-  } catch (_) {
-    return [];
-  }
-}
-
-function listAllFundedBuyOrders(regionIDs = null, sellerID = 0, sellerWalletID = sellerID) {
-  try {
-    const regions = [...new Set((Array.isArray(regionIDs) ? regionIDs : [])
-      .map((id) => Math.trunc(Number(id)))
-      .filter((id) => Number.isSafeInteger(id) && id > 0))];
-    const db = openMarketDatabase();
-    const rows = regions.length
-      ? db.prepare(
-        `SELECT ${BUY_ORDER_FIELDS} FROM market_orders WHERE bid = 1 AND state = 'open' AND vol_remaining > 0 AND solar_system_id != ? AND region_id IN (${regions.map(() => "?").join(",")}) ORDER BY price DESC, issued_at`,
-      ).all(JITA_SYSTEM_ID, ...regions)
-      : db.prepare(
-        `SELECT ${BUY_ORDER_FIELDS} FROM market_orders WHERE bid = 1 AND state = 'open' AND vol_remaining > 0 AND solar_system_id != ? ORDER BY price DESC, issued_at`,
-      ).all(JITA_SYSTEM_ID);
-    return rows.filter(order => fundedBuyer(order, sellerID, sellerWalletID));
-  } catch (_) {
-    return [];
-  }
-}
-
-function getFundedBuyOrder(orderID, sellerID, sellerWalletID = sellerID) {
-  try {
-    const order = openMarketDatabase().prepare(`SELECT ${BUY_ORDER_FIELDS} FROM market_orders WHERE order_id = ?`).get(Number(orderID));
-    return fundedBuyer(order, sellerID, sellerWalletID) ? order : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-function getJitaBidPrice(typeID) {
-  try {
-    const result = openMarketDatabase().prepare(
-      "SELECT MAX(price) AS price FROM seed_buy_orders WHERE type_id = ? AND solar_system_id = ? AND quantity > 0",
-    ).get(Number(typeID), JITA_SYSTEM_ID);
-    return Number(result?.price) || 0;
-  } catch (_) {
-    return 0;
-  }
-}
-
-function listStandingOrders() {
-  return openMarketDatabase().prepare(
-    "SELECT order_id, owner_id, is_corp, station_id, solar_system_id, type_id, price, bid, vol_remaining, issued_at FROM market_orders WHERE state = 'open' AND source = 'player' AND vol_remaining > 0 ORDER BY order_id",
-  ).all();
-}
-
 function getPlayerBuyOrder(orderID) {
   try {
     const row = openMarketDatabase().prepare(
@@ -617,11 +560,6 @@ module.exports = {
   JITA_BUY_STATION_ID,
   JITA_SYSTEM_ID,
   getOpenOrder,
-  getFundedBuyOrder,
-  listFundedBuyOrders,
-  listAllFundedBuyOrders,
-  getJitaBidPrice,
-  listStandingOrders,
   getPlayerBuyOrder,
   isJitaStation,
   findSellStationsForPackage,
@@ -634,9 +572,11 @@ module.exports = {
   listPlayerBuyOrders,
   listPlayerBuyPriceQuotes,
   getBotOwnerIDs,
+  getListingReferencePrice,
   _testing: {
     scoreSellStationsForPackage,
     selectBestJitaSeedStation,
+    getListingReferencePrice,
     readMarketSupplyCache,
     writeMarketSupplyCache,
     getMarketSupplyRegionIDs,

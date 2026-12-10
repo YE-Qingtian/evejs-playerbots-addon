@@ -30,9 +30,9 @@ test("EVEJS_PLAYER_BOTS_COMBAT_JOBS_ONLY=0 turns the rule off", () => {
 test("combat pilots skip chores in both assignment paths", () => {
   const choose = source.slice(source.indexOf("function chooseAssignment("), source.indexOf("function chooseByWorkOrder("));
   for (const gate of [
-    "combatJob || playerManaged || emptySaleCoolingDown(lastOperation) ? null : operations.findSellableGoodsStation(bot)",
+    "combatJob || emptySaleCoolingDown(lastOperation) ? null : operations.findSellableGoodsStation(bot)",
     "const expiredCorporateOutput = !combatJob",
-    "const packageItem = !combatJob && structuresEnabled",
+    "const packageItem = combatJob ? null",
     "const serviceProvisionPlan = !combatJob",
     "const structurePurchasePlan = !combatJob",
     "if (!combatJob && workOrder[0] !== primaryKind)",

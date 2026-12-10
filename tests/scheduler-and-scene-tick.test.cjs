@@ -17,7 +17,7 @@ function cloneJson(value) {
   return value === undefined || value === null ? value : JSON.parse(JSON.stringify(value));
 }
 
-function loadSchedulerWorker({ env = {}, nowMs = 1_000_000, initialJobs = {}, flushJobs } = {}) {
+function loadSchedulerWorker({ env = {}, nowMs = 1_000_000, initialJobs = {} } = {}) {
   const filename = path.join(schedulerDir, "durableSchedulerProcess.worker.js");
   const source = fs.readFileSync(filename, "utf8");
   const rows = cloneJson(initialJobs);
@@ -26,8 +26,6 @@ function loadSchedulerWorker({ env = {}, nowMs = 1_000_000, initialJobs = {}, fl
   let currentNow = nowMs;
   let host = null;
   const published = [];
-  const signals = new Map();
-  let closed;
 
   class FakeDate extends Date {
     constructor(...args) {
@@ -62,7 +60,6 @@ function loadSchedulerWorker({ env = {}, nowMs = 1_000_000, initialJobs = {}, fl
       return { success: true };
     },
     async flushTableDurable() {
-      if (flushJobs) await flushJobs();
       return { success: true };
     },
     isShutdownInProgress: () => false,
@@ -73,7 +70,7 @@ function loadSchedulerWorker({ env = {}, nowMs = 1_000_000, initialJobs = {}, fl
   const sandbox = {
     __dirname: schedulerDir,
     __filename: filename,
-    process: { env: { ...env }, on(name, callback) { signals.set(name, callback); } },
+    process: { env: { ...env } },
     Date: FakeDate,
     structuredClone,
     console,
@@ -101,13 +98,10 @@ function loadSchedulerWorker({ env = {}, nowMs = 1_000_000, initialJobs = {}, fl
       if (spec.startsWith("node:")) return require(spec);
       if (spec.endsWith("processLifecycle")) return { installProcessLifecycleLogging() {} };
       if (spec.endsWith("ownerProcessShutdown")) {
-        return { SHUTDOWN_SIGNALS: ["SIGTERM"], installOwnerProcessShutdown: () => ({ shutdownAndExit() {} }) };
+        return { installOwnerProcessShutdown: () => ({ shutdownAndExit() {} }) };
       }
       if (spec.endsWith("orderedProcessHost")) {
-        return { createOrderedProcessHost: (cfg) => {
-          host = cfg;
-          return { close() { closed ||= host.onShutdown(); return closed; } };
-        } };
+        return { createOrderedProcessHost: (cfg) => { host = cfg; } };
       }
       if (spec.endsWith("gameStore")) return db;
       if (spec.endsWith("utils/logger")) return { info() {}, warn() {}, error() {}, debug() {} };
@@ -124,7 +118,6 @@ function loadSchedulerWorker({ env = {}, nowMs = 1_000_000, initialJobs = {}, fl
     rows,
     timers,
     published,
-    closeOnSignal() { signals.get("SIGTERM")(); return closed; },
     setNow(next) { currentNow = next; },
     activeTimer() {
       for (let i = timers.length - 1; i >= 0; i -= 1) {
@@ -139,25 +132,6 @@ function loadSchedulerWorker({ env = {}, nowMs = 1_000_000, initialJobs = {}, fl
     },
   };
 }
-
-test("scheduler signal waits for an in-flight lease flush without publishing work after close", async () => {
-  let startFlush;
-  let finishFlush;
-  const started = new Promise(resolve => { startFlush = resolve; });
-  const flushing = new Promise(resolve => { finishFlush = resolve; });
-  const worker = loadSchedulerWorker({
-    initialJobs: { due: { jobID: "due", type: "test.job", state: "scheduled", dueAtMs: 1, payload: {} } },
-    flushJobs: () => { startFlush(); return flushing; },
-  });
-  worker.activeTimer().fn();
-  await started;
-  const shutdown = worker.closeOnSignal();
-  assert.equal(worker.published.length, 0);
-  finishFlush();
-  await shutdown;
-  assert.equal(worker.rows.due.state, "running");
-  assert.equal(worker.published.length, 0);
-});
 
 function loadDurableScheduler({ env = {} } = {}) {
   const filename = path.join(schedulerDir, "durableScheduler.js");

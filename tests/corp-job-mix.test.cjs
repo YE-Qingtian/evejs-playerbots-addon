@@ -27,7 +27,6 @@ function world(size = 100, standing = [{ id: "planetary", text: "Develop our pla
       setBotSpecialty: (id, specialty) => {
         const bot = bots.find((entry) => entry.characterID === id);
         changed.push([id, specialty]);
-        bot.specialty = specialty; // the persisted profile changes; the roster rebuild sees it next pass
         return { success: true, bot: { ...bot, specialty } };
       },
     }),
@@ -47,13 +46,13 @@ function world(size = 100, standing = [{ id: "planetary", text: "Develop our pla
 
 test("job targets: one in every job, the rest by order weight, summing to the corporation", () => {
   const targets = orders.jobTargets(98000003, 100, { specialty: "planetary", orders: [{ id: "planetary" }], priorityIDs: [] });
-  assert.deepEqual(targets, { trade: 12, industry: 12, mining: 12, planetary: 34, security: 12, sovereignty: 12, exploration: 6 });
+  assert.deepEqual(targets, { trade: 14, industry: 14, planetary: 39, security: 13, sovereignty: 13, exploration: 7 });
   const tiny = orders.jobTargets(1, 3, { specialty: "trade", orders: [{ id: "trade" }], priorityIDs: [] });
   assert.equal(Object.values(tiny).reduce((a, b) => a + b, 0), 3);
   assert.equal(tiny.trade, 1);
   const pirates = orders.jobTargets(2, 10, { specialty: "piracy", orders: [], priorityIDs: [] });
   assert.equal(pirates.security, undefined);
-  assert.equal(pirates.piracy, 1);
+  assert.equal(pirates.piracy, 2);
 });
 
 test("a planetary corporation spreads its pilots over every job by its orders", () => {
@@ -62,15 +61,13 @@ test("a planetary corporation spreads its pilots over every job by its orders", 
   for (let pass = 0; pass < 5; pass += 1) total += mix.pass().changes;
   const counts = {};
   for (const bot of w.bots.filter((entry) => entry.corporationID === 98000003)) counts[bot.specialty] = (counts[bot.specialty] || 0) + 1;
-  // Planetary stops six over its target of 34: every other job's remaining
-  // gap is inside the mix's tolerance, so no more pilots convert.
+  // Planetary stops one over its target of 39: within the mix's tolerance.
   assert.equal(counts.planetary, 40);
-  assert.equal(counts.security, 11);
-  assert.equal(counts.sovereignty, 11);
-  assert.equal(counts.trade, 10);
-  assert.equal(counts.industry, 11);
-  assert.equal(counts.mining, 11);
-  assert.equal(counts.exploration, 6);
+  assert.equal(counts.security, 13);
+  assert.equal(counts.sovereignty, 13);
+  assert.equal(counts.trade, 13);
+  assert.equal(counts.industry, 14);
+  assert.equal(counts.exploration, 7);
   assert.equal(total, 60);
   assert.equal(w.reprofiled.length, 60, "each pilot gets its new job's skills");
   assert.ok(w.bots.every((bot) => bot.corporationID === bot.specialtyCorporationID));

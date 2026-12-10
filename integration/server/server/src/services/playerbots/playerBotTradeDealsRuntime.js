@@ -31,6 +31,7 @@
 
 const TABLE = "playerBots";
 const PATH = "/_tradeDeals";
+const MAX_DEALS = 3;
 const MAX_OPEN_ORDERS = 5; // per side of a deal
 const MARKUP = 1.15;
 const STANDING_PER_DELIVERY = 2;
@@ -42,18 +43,11 @@ const PROPOSAL_DAYS = 3;
 const ASSIGNMENT_MS = 6 * 60 * 60_000;
 const PASS_MS = 30 * 60_000;
 const BRIEF_HOUR = 8;
-const FLAG_HANGAR = 4;
 const FLAG_CORP_DELIVERIES = 62;
 const FLAG_CORP_HANGAR_1 = 115;
 
 const lazy = (path) => { let cached; return () => (cached ||= require(path)); };
 const deps = {
-  configuration: lazy("./playerBotConfigurationRuntime"),
-  home: lazy("./playerBotHomeBaseRuntime"),
-  world: lazy("../../space/worldData"),
-  structures: lazy("../structure/structureState"),
-  graph: lazy("./playerBotIndustryGraph"),
-  villager: lazy("./playerBotVillagerEconomyRuntime"),
   bots: lazy("./playerBotRuntime"),
   corporations: lazy("../corporation/corporationState"),
   characters: lazy("../character/characterState"),
@@ -98,13 +92,6 @@ function enabled() {
   return String(process.env.EVEJS_PLAYER_BOTS_TRADE_DEALS || "1").trim() !== "0";
 }
 
-function setting(key, fallback) {
-  try { return deps.configuration().getSettings()[key] ?? fallback; } catch (_) { return fallback; }
-}
-
-const maxJumps = () => setting("tradeDealMaxJumps", 8);
-const maxDeals = () => setting("tradeDealMaxDeals", 4);
-
 function load() {
   if (state) return state;
   state = { deals: {}, nextDealID: 1, nextOrderID: 1, standing: {}, lastBrief: {}, allianceAt: {}, proposedAt: {} };
@@ -138,12 +125,7 @@ function corpName(corporationID) {
 }
 
 function isBotCorporation(corporationID) {
-  try {
-    if (deps.villager().isPlayerManaged?.(corporationID)) return false;
-    if (deps.orders().managedSpecialty(corporationID)) return true;
-    const record = corporation(corporationID);
-    return Boolean(record && !record.deleted && !record.isNPC && deps.bots().hasBotProfile?.(record.ceoID));
-  } catch (_) { return false; }
+  try { return Boolean(deps.orders().managedSpecialty(corporationID)); } catch (_) { return false; }
 }
 
 function validCorporation(corporationID) {
@@ -198,8 +180,8 @@ function open(fromCorporationID, toCorporationID, options = {}) {
   const existing = dealBetween(a, b);
   if (existing) return { success: false, message: existing.status === "active" ? "These two already have a trade deal." : "A proposal between these two is already waiting for an answer." };
   if (hostile(a, b)) return { success: false, message: `${corpName(b)} and ${corpName(a)} are hostile or at war; settle that on the Reputation page first.` };
-  if (dealsOf(a, ["active"]).length >= maxDeals()) return { success: false, message: `${corpName(a)} already has ${maxDeals()} trade deals.` };
-  if (dealsOf(b, ["active"]).length >= maxDeals()) return { success: false, message: `${corpName(b)} already has ${maxDeals()} trade deals.` };
+  if (dealsOf(a, ["active"]).length >= MAX_DEALS) return { success: false, message: `${corpName(a)} already has ${MAX_DEALS} trade deals.` };
+  if (dealsOf(b, ["active"]).length >= MAX_DEALS) return { success: false, message: `${corpName(b)} already has ${MAX_DEALS} trade deals.` };
   const data = load();
   const accepts = isBotCorporation(b);
   const deal = {
@@ -230,7 +212,7 @@ function answer(dealID, corporationID, accept) {
   const id = positive(corporationID);
   if (!deal || deal.status !== "proposed") return { success: false, message: "No such proposal is waiting." };
   if (id !== deal.b) return { success: false, message: "Only the corporation that was asked can answer." };
-  if (accept && (dealsOf(deal.a, ["active"]).length >= maxDeals() || dealsOf(deal.b, ["active"]).length >= maxDeals())) return { success: false, message: `One side already has ${maxDeals()} trade deals.` };
+  if (accept && (dealsOf(deal.a, ["active"]).length >= MAX_DEALS || dealsOf(deal.b, ["active"]).length >= MAX_DEALS)) return { success: false, message: `One side already has ${MAX_DEALS} trade deals.` };
   deal.status = accept ? "active" : "declined";
   deal.answeredAt = deps.now();
   if (accept) { deal.openedAt = deps.now(); stats.opened += 1; notifyOpened(deal); }
@@ -320,108 +302,6 @@ function headquartersStation(corporationID) {
   return positive((corporation(corporationID) || {}).stationID);
 }
 
-function corpHomeSystemID(corporationID) {
-  try {
-    const stationID = headquartersStation(corporationID);
-    return positive((deps.world().getStationByID(stationID) ||
-      deps.structures().getStructureByID(stationID, { refresh: false }))?.solarSystemID);
-  } catch (_) { return 0; }
-}
-
-function jumpsBetweenCorps(a, b) {
-  const from = corpHomeSystemID(a);
-  const to = corpHomeSystemID(b);
-  return from && to ? deps.home().jumpsBetween(from, to) : Infinity;
-}
-
-function nearestCorps(corporationID, candidates, range, randomizeTies = false) {
-  return candidates.map(id => ({
-    id, jumps: jumpsBetweenCorps(corporationID, id), tie: randomizeTies ? deps.random() : id,
-  })).filter(row => row.jumps <= range)
-    .sort((a, b) => a.jumps - b.jumps || a.tie - b.tie).map(row => row.id);
-}
-
-function officeItems(corporationID, officeID, typeID, blueprint) {
-  if (!officeID) return [];
-  try {
-    const type = deps.registry().resolveItemByTypeID(typeID);
-    if (!type || [9, 34].includes(Number(type.categoryID)) !== blueprint) return [];
-    return deps.itemStore().listContainerItems(null, officeID, null).filter(item =>
-      Number(item.ownerID) === corporationID && Number(item.typeID) === typeID &&
-      Number(item.flagID) >= FLAG_CORP_HANGAR_1 && Number(item.flagID) <= FLAG_CORP_HANGAR_1 + 6 &&
-      (blueprint || !(Number(type.categoryID) === 6 && item.singleton)) &&
-      deps.inventory().unitsOf(item) > 0);
-  } catch (_) { return []; }
-}
-
-function headquartersOffice(corporationID, stationID = headquartersStation(corporationID)) {
-  const bay = receivingBay(corporationID, stationID);
-  return bay.flagID === FLAG_CORP_HANGAR_1 ? bay.locationID : 0;
-}
-
-function supplyOffices(corporationID, hqStationID = headquartersStation(corporationID)) {
-  let productionStationID = 0;
-  try { productionStationID = positive(deps.chains().getPlan(corporationID)?.hubStationID); }
-  catch (_) { /* industry planning is optional */ }
-  return [...new Set([hqStationID, productionStationID].filter(Boolean))].map(stationID => ({
-    stationID, officeID: headquartersOffice(corporationID, stationID),
-  })).filter(office => office.officeID > 0);
-}
-
-function corpOwnsBlueprint(corporationID, blueprintTypeID) {
-  return supplyOffices(corporationID).some(({ officeID }) =>
-    officeItems(corporationID, officeID, blueprintTypeID, true).length > 0);
-}
-
-function corpHasFinishedStock(corporationID, typeID) {
-  return supplyOffices(corporationID).some(({ officeID }) =>
-    officeItems(corporationID, officeID, typeID, false).length > 0);
-}
-
-function findNearbyBlueprintPartner(buyer, blueprintTypeID, productTypeID) {
-  if (!enabled()) return null;
-  const active = dealsOf(buyer, ["active"]).map(deal => otherSide(deal, buyer));
-  const supplies = id => !hostile(buyer, id) &&
-    (corpOwnsBlueprint(id, blueprintTypeID) || (productTypeID && corpHasFinishedStock(id, productTypeID)));
-  const range = maxJumps();
-  const partner = nearestCorps(buyer, active.filter(supplies), range)[0];
-  if (partner || dealsOf(buyer).length >= maxDeals()) return partner || null;
-  return nearestCorps(buyer, botCorporationIDs().filter(id => id !== buyer &&
-    !dealBetween(buyer, id) && dealsOf(id).length < maxDeals() && supplies(id)), range)[0] || null;
-}
-
-function hasNearbyBlueprintSupplier(buyer, blueprintTypeID) {
-  return Boolean(findNearbyBlueprintPartner(buyer, blueprintTypeID));
-}
-
-function orderFromPartnerWithBlueprint(buyer, typeID, quantity, options = {}) {
-  if (!enabled()) return null;
-  for (const deal of dealsOf(buyer, ["active"])) {
-    const order = openOrdersOf(deal, buyer).find(entry => entry.typeID === typeID && entry.delivered < entry.quantity);
-    if (order) return { success: true, order, existing: true };
-  }
-  const partner = findNearbyBlueprintPartner(buyer, options.blueprintTypeID, typeID);
-  if (!partner) return null;
-  const balance = Number(deps.corpWallet().getCorporationWalletBalance(buyer, 1000)) || 0;
-  const spendable = Math.max(0, balance - setting("corpMinOperatingReserveMillions", 20) * 1e6);
-  const unitPrice = Math.round(referencePrice(typeID) * MARKUP * 100) / 100;
-  const units = Math.min(positive(quantity), 100_000_000, Math.floor(spendable * 0.25 / unitPrice));
-  if (!(unitPrice > 0) || units < 1) return null;
-  const deal = dealBetween(buyer, partner, ["active"]) || open(buyer, partner, { by: "auto-bpo" }).deal;
-  return deal ? placeOrder(deal.id, buyer, typeID, units, { by: "bpo-delegate" }) : null;
-}
-
-function openSellerOrdersFor(seller) {
-  if (!enabled()) return [];
-  return dealsOf(seller, ["active"]).flatMap(deal => deal.orders.filter(order =>
-    order.seller === seller && ["open", "assigned"].includes(order.status) && order.quantity > order.delivered));
-}
-
-function blueprintForProduct(typeID) {
-  try { return deps.graph().getServerGraph().producers.get(typeID)?.blueprintTypeID || 0; }
-  catch (_) { return 0; }
-}
-
 // A delivery run for a hauler of the selling side, as a trade-run plan, or
 // null when no order waits for its corporation.
 function planDelivery(bot, options = {}) {
@@ -438,93 +318,29 @@ function planDelivery(bot, options = {}) {
       const reference = referencePrice(order.typeID);
       if (!(reference > 0)) continue;
       const need = order.quantity - order.delivered;
-      if (need < 1) continue;
-      const pickup = supplyOffices(seller).map(office => ({
-        ...office,
-        units: officeItems(seller, office.officeID, order.typeID, false)
-          .reduce((sum, item) => sum + deps.inventory().unitsOf(item), 0),
-      })).find(office => office.units > 0);
-      const fromCorpStock = Boolean(pickup);
       const budget = Math.max(0, Number(options.balance) || 0) * 0.8;
-      let sourceStationID = pickup?.stationID || 0;
-      if (!fromCorpStock) {
-        const blueprint = blueprintForProduct(order.typeID);
-        if ((blueprint && corpOwnsBlueprint(seller, blueprint)) || budget < reference) continue;
-        try { sourceStationID = positive(deps.economy().findBestJitaSeedStation([{ typeID: order.typeID, quantity: need }])) || positive(deps.economy().JITA_BUY_STATION_ID); }
-        catch (_) { continue; }
-      }
+      if (need < 1 || budget < reference) continue;
+      let sourceStationID = 0;
+      try { sourceStationID = positive(deps.economy().findBestJitaSeedStation([{ typeID: order.typeID, quantity: need }])) || positive(deps.economy().JITA_BUY_STATION_ID); } catch (_) { sourceStationID = 0; }
       if (!sourceStationID) continue;
       order.status = "assigned";
       order.assignedTo = positive(bot.characterID);
       order.assignedAt = now;
       save();
       return {
-        hubStationID, sourceStationID, maxSpend: fromCorpStock ? 0 : Math.round(Math.min(budget, need * reference * 1.2) * 100) / 100,
-        items: [{ typeID: order.typeID, quantity: fromCorpStock ? Math.min(need, pickup.units) : need, referencePrice: reference }],
-        deal: { dealID: deal.id, orderID: order.id, buyer: order.buyer, seller,
-          ...(fromCorpStock ? { fromCorpStock, pickupOfficeID: pickup.officeID, pickupStationID: sourceStationID, assignedAt: now } : {}) },
+        hubStationID, sourceStationID, maxSpend: Math.round(Math.min(budget, need * reference * 1.2) * 100) / 100,
+        items: [{ typeID: order.typeID, quantity: need, referencePrice: reference }],
+        deal: { dealID: deal.id, orderID: order.id, buyer: order.buyer, seller },
       };
     }
   }
   return null;
 }
 
-async function pickUpCorpStock(operation, bot, kit) {
-  const ref = operation.deal;
-  const item = operation.items[0];
-  const store = deps.itemStore();
-  const inventory = deps.inventory();
-  const order = findDeal(ref.dealID)?.orders.find(entry => entry.id === ref.orderID);
-  if (!order || order.assignedAt !== ref.assignedAt || order.assignedTo !== positive(bot.characterID) ||
-      ref.seller !== positive(bot.corporationID)) return 0;
-  const save = kit.saveDurable || kit.save;
-  if (!item.pickups) {
-    const stacks = officeItems(ref.seller, ref.pickupOfficeID, item.typeID, false);
-    const volume = stacks.length ? inventory.getUnitVolume(stacks[0]) : 0;
-    let remaining = Math.min(item.quantity, volume > 0 ? Math.floor(inventory.getCargoBayFree(bot) / volume) : item.quantity);
-    item.pickups = [];
-    for (const stack of stacks) {
-      const quantity = Math.min(remaining, inventory.unitsOf(stack));
-      if (quantity < 1) break;
-      item.pickups.push({ itemID: stack.itemID, quantity, flagID: stack.flagID });
-      remaining -= quantity;
-    }
-    await save(operation);
-  }
-  let moved = 0;
-  for (const pickup of item.pickups) {
-    const receiptKey = `playerbot-trade-deal:pickup:${operation.operationID}:${pickup.itemID}`;
-    const source = store.findItemById(pickup.itemID);
-    if (source?.ownerID !== ref.seller || source.locationID !== ref.pickupOfficeID ||
-        source.flagID !== pickup.flagID || source.typeID !== item.typeID ||
-        inventory.unitsOf(source) < pickup.quantity) {
-      if (!store.getIdempotentGrantReceipt(receiptKey).found) continue;
-    }
-    const result = store.transferItemToOwnerLocationIdempotent(pickup.itemID, bot.characterID,
-      ref.pickupStationID, FLAG_HANGAR, pickup.quantity, {
-        receiptKey, fingerprint: { ...pickup, seller: ref.seller, officeID: ref.pickupOfficeID,
-          characterID: bot.characterID, stationID: ref.pickupStationID },
-      });
-    if (result?.ambiguous) return null;
-    if (!result?.success) continue;
-    const changes = result.data?.committedChanges || result.data?.changes || [];
-    const stack = changes.find(({ item: row }) => row?.ownerID === bot.characterID &&
-      row.locationID === ref.pickupStationID && row.flagID === FLAG_HANGAR)?.item;
-    if (!stack) return null;
-    pickup.haulItemID = stack.itemID;
-    moved += pickup.quantity;
-  }
-  return moved;
-}
-
 function releaseOrder(dealRef) {
   const deal = dealRef && findDeal(dealRef.dealID);
   const order = deal && deal.orders.find((entry) => entry.id === positive(dealRef.orderID));
-  if (order && order.status === "assigned" && (dealRef.assignedAt == null || dealRef.assignedAt === order.assignedAt)) {
-    order.status = "open";
-    order.assignedTo = 0;
-    save();
-  }
+  if (order && order.status === "assigned") { order.status = "open"; order.assignedTo = 0; save(); }
 }
 
 // Where the buyer corporation takes goods at a station: its office hangar
@@ -532,7 +348,7 @@ function releaseOrder(dealRef) {
 function receivingBay(buyerCorporationID, stationID) {
   try {
     const offices = deps.offices().getCorporationOffices(positive(buyerCorporationID)) || [];
-    const office = Object.values(offices).find(entry => positive(entry?.stationID) === positive(stationID) && !entry.impounded);
+    const office = offices.find((entry) => positive(entry && entry.stationID) === positive(stationID));
     const locationID = office && (positive(office.officeID) || positive(office.officeFolderID) || positive(office.itemID));
     if (locationID) return { locationID, flagID: FLAG_CORP_HANGAR_1, label: "corporation hangar", fallback: { locationID: positive(stationID), flagID: FLAG_CORP_DELIVERIES, label: "Corporation Deliveries" } };
   } catch (_) { /* deliveries */ }
@@ -549,68 +365,34 @@ async function deliver(operation, bot, kit) {
   const itemStore = deps.itemStore();
   const stationID = positive(operation.hubStationID);
   if (!deal || !order) return kit.finish(operation, "Trade deal delivery: the order no longer exists; the goods stay with the hauler.");
-  if (operation.operationID != null && order.lastDeliveryOperationID === operation.operationID) {
-    return kit.finish(operation, "Trade deal delivery already settled.");
-  }
   const buyer = positive(order.buyer);
   const bay = receivingBay(buyer, stationID);
-  const receiptKeyFor = itemID => 'playerbot-trade-deal:' + operation.operationID + ':' + itemID;
-  const pickups = ref.fromCorpStock ? operation.items?.[0]?.pickups?.filter(row => row.haulItemID) : null;
-  const stacks = inventory.listHangar(bot, stationID, order.typeID);
   let units = 0;
-  if (pickups) {
-    // A previous attempt can have moved the stack before saving the payment.
-    for (const pickup of pickups) {
-      if (!stacks.some(stack => stack.itemID === pickup.haulItemID) &&
-          itemStore.getIdempotentGrantReceipt(receiptKeyFor(pickup.haulItemID)).found) units += pickup.quantity;
-    }
-  }
-  for (const stack of stacks) {
-    if (pickups && !pickups.some(row => row.haulItemID === stack.itemID)) continue;
+  for (const stack of inventory.listHangar(bot, stationID, order.typeID)) {
     let target = bay;
     let result = null;
     for (let attempt = 0; attempt < 2 && target; attempt += 1) {
       result = itemStore.transferItemToOwnerLocationIdempotent(Number(stack.itemID), buyer, target.locationID, target.flagID, null, {
-        receiptKey: receiptKeyFor(stack.itemID),
+        receiptKey: `playerbot-trade-deal:${operation.operationID}:${stack.itemID}`,
         fingerprint: { itemID: Number(stack.itemID), corporationID: buyer, locationID: target.locationID, flagID: target.flagID },
       });
-      if (result?.ambiguous) return kit.block(operation, "review", "Could not reconcile the trade-deal delivery.");
-      if (result?.success) break;
+      if (result && result.success) break;
       target = attempt === 0 ? target.fallback : null;
     }
-    if (result?.success) units += inventory.unitsOf(stack);
+    if (result && result.success) units += inventory.unitsOf(stack);
   }
   if (units < 1) { releaseOrder(ref); return kit.finish(operation, "Trade deal delivery: nothing could be handed over; the order is open again."); }
   const due = Math.round(units * Number(order.unitPrice) * 100) / 100;
   let paid = 0;
   try {
-    if (operation.dealPayment == null) {
-      const available = Number(deps.corpWallet().getCorporationWalletBalance(buyer, 1000)) || 0;
-      const reserve = order.by === "bpo-delegate" ? setting("corpMinOperatingReserveMillions", 20) * 1e6 : 0;
-      const amount = Math.round(Math.min(Math.max(0, available - reserve), due) * 100) / 100;
-      operation.dealPayment = amount >= 1 ? amount : 0;
-      if (pickups) await (kit.saveDurable || kit.save)(operation);
-    }
-    paid = operation.dealPayment;
+    const available = Number(deps.corpWallet().getCorporationWalletBalance(buyer, 1000)) || 0;
+    paid = Math.round(Math.min(available, due) * 100) / 100;
     if (paid >= 1) {
-      const debit = await deps.corpWallet().adjustCorporationWalletDivisionBalance(buyer, 1000, -paid, {
-        description: `Trade deal: ${units} ${order.name} from ${corpName(order.seller)}`.slice(0, 100),
-        idempotencyKey: `trade-deal:buyer:${operation.operationID}`,
-      });
-      if (debit?.success === false) throw new Error("Trade-deal debit refused.");
-      const description = `Trade deal delivery to ${corpName(buyer)}`.slice(0, 100);
-      const credit = ref.fromCorpStock || deps.villager().enabled()
-        ? await deps.corpWallet().adjustCorporationWalletDivisionBalance(order.seller, 1000, paid,
-          { description, idempotencyKey: `trade-deal:seller:${operation.operationID}` })
-        : await deps.wallet().adjustCharacterBalanceAsync(positive(bot.characterID), paid, { description },
-          { source: "playerbot-trade-deal", idempotencyKey: `trade-deal:${operation.operationID}` });
-      if (credit?.success === false) throw new Error("Trade-deal credit refused.");
+      await deps.corpWallet().adjustCorporationWalletDivisionBalance(buyer, 1000, -paid, { description: `Trade deal: ${units} ${order.name} from ${corpName(order.seller)}`.slice(0, 100) });
+      await deps.wallet().adjustCharacterBalanceAsync(positive(bot.characterID), paid, { description: `Trade deal delivery to ${corpName(buyer)}`.slice(0, 100) },
+        { source: "playerbot-trade-deal", idempotencyKey: `trade-deal:${operation.operationID}` });
     }
-  } catch (_) {
-    if (pickups) return kit.block(operation, "review", "Trade deal goods were delivered. The wallet settlement needs to be retried.");
-    paid = 0;
-  }
-  order.lastDeliveryOperationID = operation.operationID;
+  } catch (_) { /* delivered; payment could not be booked */ }
   order.delivered += units;
   order.assignedTo = 0;
   order.status = order.delivered >= order.quantity ? "delivered" : "open";
@@ -655,13 +437,8 @@ function botOf(characterID) {
   try { return deps.bots().getBotByCharacterID(positive(characterID)) || null; } catch (_) { return null; }
 }
 
-function allianceChangesEnabled() {
-  return String(process.env.EVEJS_PLAYER_BOTS_TRADE_DEAL_ALLIANCES ?? "1").trim() !== "0";
-}
-
 // At ALLY_AT the two corporations are brought into one alliance.
 function allianceStep(deal) {
-  if (!allianceChangesEnabled()) return null;
   if (standingOf(deal.a, deal.b) < ALLY_AT) return null;
   const key = pairKey(deal.a, deal.b);
   const data = load();
@@ -730,7 +507,6 @@ function allianceStep(deal) {
 
 // Applications from trusted partners to bot-led alliances are accepted.
 function acceptPartnerApplications() {
-  if (!allianceChangesEnabled()) return;
   for (const deal of Object.values(load().deals)) {
     if (deal.status !== "active" || standingOf(deal.a, deal.b) < ALLY_AT) continue;
     for (const [member, joiner] of [[deal.a, deal.b], [deal.b, deal.a]]) {
@@ -886,21 +662,19 @@ async function pass(now = deps.now()) {
   }
   // A couple of bot corporations look for a partner each pass.
   const bots = botCorporationIDs();
-  const limit = maxDeals();
-  const seekers = bots.filter((id) => dealsOf(id).length < limit).sort(() => deps.random() - 0.5).slice(0, 2);
+  const seekers = bots.filter((id) => dealsOf(id).length < 2).sort(() => deps.random() - 0.5).slice(0, 2);
   const players = playerCorporationIDs();
   for (const seeker of seekers) {
-    const range = maxJumps();
-    const eligible = id => id !== seeker && !dealBetween(seeker, id) && !hostile(seeker, id) &&
-      dealsOf(id, ["active"]).length < limit;
-    if (dealsOf(seeker).length >= limit) continue;
+    // A player corporation first, at most one proposal a day to each.
     const day = new Date(now).toISOString().slice(0, 10);
-    const candidates = [...new Set([...bots, ...players.filter(id => data.proposedAt[String(id)] !== day)])];
-    const partner = nearestCorps(seeker, candidates.filter(eligible), range * 2, true)[0];
-    if (partner && open(seeker, partner, { by: "bot" }).success) {
-      if (!isBotCorporation(partner)) data.proposedAt[String(partner)] = day;
-      changed = true;
+    const player = players.find((id) => !dealBetween(seeker, id) && !hostile(seeker, id) && dealsOf(id, ["active"]).length < MAX_DEALS && data.proposedAt[String(id)] !== day);
+    if (player && deps.random() < 0.5) {
+      const result = open(seeker, player, { by: "bot" });
+      if (result.success) { data.proposedAt[String(player)] = day; changed = true; continue; }
     }
+    const partner = bots.filter((id) => id !== seeker && !dealBetween(seeker, id) && !hostile(seeker, id) && dealsOf(id, ["active"]).length < MAX_DEALS)
+      .sort(() => deps.random() - 0.5)[0];
+    if (partner && open(seeker, partner, { by: "bot" }).success) changed = true;
   }
   let placed = 0;
   for (const deal of Object.values(data.deals)) {
@@ -946,7 +720,7 @@ function describeDeal(deal, corporationID = 0) {
 function describe(corporationID) {
   const id = positive(corporationID);
   return {
-    enabled: enabled(), maxDeals: maxDeals(), allyAt: ALLY_AT,
+    enabled: enabled(), maxDeals: MAX_DEALS, allyAt: ALLY_AT,
     deals: dealsOf(id).map((deal) => describeDeal(deal, id)),
     standings: Object.entries(load().standing).filter(([key, value]) => key.split(":").map(Number).includes(id) && Number(value) > 0)
       .map(([key, value]) => { const other = key.split(":").map(Number).find((entry) => entry !== id); return { corporationID: other, name: corpName(other), standing: Number(value) }; })
@@ -958,7 +732,7 @@ function describe(corporationID) {
 function overview() {
   const data = load();
   return {
-    enabled: enabled(), maxDeals: maxDeals(), allyAt: ALLY_AT, markup: MARKUP,
+    enabled: enabled(), maxDeals: MAX_DEALS, allyAt: ALLY_AT, markup: MARKUP,
     deals: Object.values(data.deals).filter((deal) => ["active", "proposed"].includes(deal.status)).slice(-200).map((deal) => describeDeal(deal)),
     standings: Object.entries(data.standing).filter(([, value]) => Number(value) > 0).map(([key, value]) => {
       const [a, b] = key.split(":").map(Number);
@@ -983,12 +757,5 @@ module.exports = {
   ALLY_AT, answer, brief, cancelOrder, deliver, describe, end, isPartner, open,
   partnersOf: (corporationID) => (enabled() ? dealsOf(corporationID, ["active"]).map((deal) => otherSide(deal, corporationID)) : []), openFromChat, overview, pass, placeOrder, planDelivery, releaseOrder, setAuto, standingOf, start, stop,
   status: () => ({ enabled: enabled(), ...stats, deals: Object.values(load().deals).filter((deal) => deal.status === "active").length }),
-  corpOwnsBlueprint,
-  corpHasFinishedStock,
-  findNearbyBlueprintPartner,
-  hasNearbyBlueprintSupplier,
-  orderFromPartnerWithBlueprint,
-  openSellerOrdersFor,
-  pickUpCorpStock,
-  _testing: { deps, jumpsBetweenCorps, stats, addStanding, allianceStep, autoOrders, reset() { state = null; repo = null; }, state: () => load() },
+  _testing: { deps, stats, addStanding, allianceStep, autoOrders, reset() { state = null; repo = null; }, state: () => load() },
 };

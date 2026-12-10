@@ -150,26 +150,11 @@ test("miners get their corporation's or alliance's ore field, until it is taken 
 test("the mining job, the structure job and the world seed use it", { skip: !ready }, () => {
   const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
   const operation = read("playerBotOperationRuntime.js");
-  assert.match(operation, /const belt = moonField \? \{ itemID: moonField\.rockID \} : anomaly \|\| pickBelt\(operation\);/);
+  assert.match(operation, /const belt = moonField \? \{ itemID: moonField\.rockID \} : pickBelt\(operation\);/);
   assert.match(operation, /startSimulatedMiningTrip\(operation, bot, belt, moonField\)/);
   assert.match(operation, /nextRock\(operation\.moonFieldID/);
   assert.match(read("playerBotStructureRuntime.js"), /const selected = \(moonStep && moonStep\.selected\) \|\| chooseDeploymentOffset\(bot, operation\.typeID\);/);
   const seed = read("playerBotWorldSeedRuntime.js");
   assert.match(seed, /playerBotMoonMiningRuntime"\)\.seedSpot\(systemID, typeIDValue\)/);
   assert.match(seed, /"Standup Reprocessing Facility I", "Standup Moon Drill I"/);
-});
-
-test("Villager can disable moon anchoring, extraction and field selection", { skip: !ready }, (t) => {
-  const { runtime, world } = setup({ gm: true });
-  const previous = process.env.EVEJS_PLAYER_BOTS_MOON_MINING;
-  process.env.EVEJS_PLAYER_BOTS_MOON_MINING = "0";
-  t.after(() => {
-    if (previous === undefined) delete process.env.EVEJS_PLAYER_BOTS_MOON_MINING;
-    else process.env.EVEJS_PLAYER_BOTS_MOON_MINING = previous;
-  });
-  assert.equal(runtime.seedSpot(30, 35835), null);
-  assert.equal(runtime.fieldFor({ corporationID: 7 }, 30), null);
-  assert.deepEqual(runtime.pass(), { skipped: true });
-  assert.deepEqual(world.started, []);
-  assert.deepEqual(world.granted, []);
 });

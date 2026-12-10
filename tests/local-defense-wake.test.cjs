@@ -46,7 +46,7 @@ vm.runInNewContext(
   ),
   {
     __dirname: schedulerDir,
-    process: { env: { EVEJS_SCHEDULER_START_PAUSED: "1" }, on() {} },
+    process: { env: { EVEJS_SCHEDULER_START_PAUSED: "1" } },
     Date,
     structuredClone,
     setTimeout: () => 1,
@@ -57,7 +57,7 @@ vm.runInNewContext(
       if (id.endsWith("processLifecycle"))
         return { installProcessLifecycleLogging() {} };
       if (id.endsWith("ownerProcessShutdown"))
-        return { SHUTDOWN_SIGNALS: ["SIGTERM"], installOwnerProcessShutdown: () => ({ shutdownAndExit() {} }) };
+        return { installOwnerProcessShutdown: () => ({ shutdownAndExit() {} }) };
       if (id.endsWith("orderedProcessHost"))
         return {
           createOrderedProcessHost: (v) => {

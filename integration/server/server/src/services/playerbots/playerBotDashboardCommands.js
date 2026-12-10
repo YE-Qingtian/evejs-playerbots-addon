@@ -57,26 +57,13 @@ function createDashboardCommands(deps = {}) {
         try { corpCommands().releasePilots(bot.corporationID, [bot.characterID]); } catch { /* recall bookkeeping is optional */ }
         return { success: true, message: `${name} resumed.` };
       }
-      case "stop": {
-        const opRes = operations().stopOperation(name);
-        try {
-          const cycles = require("./playerBotIndustryCycleRuntime");
-          const activeCycle = cycles.getCycle(bot.characterID);
-          if (activeCycle && (["active", "holding", "review", "blocked"].includes(activeCycle.status) || activeCycle.loadSheddingPaused === true)) {
-            return cycles.stopCycle(name);
-          }
-        } catch (_) { /* ignore */ }
-        return opRes;
-      }
+      case "stop":
+        return operations().stopOperation(name);
       case "resume-op":
         return operations().resumeOperation(name);
       case "mine":
         return operations().startMining(name, Math.max(1, Math.min(20, positive(args.trips) || 1)), {
           stationID: positive(args.station) || null,
-          requiredOreTypeID: positive(args.requiredOreTypeID) || null,
-          guardedBeltID: positive(args.guardedBeltID) || null,
-          preferredEscortIDs: Array.isArray(args.preferredEscortIDs)
-            ? [...new Set(args.preferredEscortIDs.map(positive).filter(Boolean))].slice(0, 8) : [],
           refine: args.refine !== false,
           sell: args.sell !== false,
         });

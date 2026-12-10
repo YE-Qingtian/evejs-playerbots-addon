@@ -62,7 +62,6 @@ function roster(t) {
       const id = nextID++; characters.set(id, { characterID: id, characterName: name });
       return { success: true, data: { characterID: id, characterName: name } };
     } },
-    "./playerBotStashCatalog": { isStrictModeEnabled: () => false },
     "./playerBotPortraitRuntime": { ensurePortrait() {}, queuePortrait() {} },
     "./playerBotEconomyRuntime": { hubStationForRace: () => 60000001 },
     "./playerBotProvisioningRuntime": { reconcileManagedCorporationMemberLimits() {} },
@@ -75,7 +74,7 @@ function roster(t) {
   return { api, context, names, authority, bots, characters, corporations };
 }
 
-test("roster seeding retains the six public specialties and founding identities", (t) => {
+test("real roster seeding retains all six specialties and founding identities while using custom names", (t) => {
   const h = roster(t);
   const first = h.api.seedRoster(30, 6); assert.equal(first.created, 6, first.error);
   assert.equal(h.corporations.size, 6);
@@ -92,18 +91,6 @@ test("roster seeding retains the six public specialties and founding identities"
   const next = h.api.seedRoster(30, 6); assert.equal(next.created, 6, next.error);
   assert.deepEqual([...h.corporations.keys()], ids);
   assert.equal(Object.keys(h.bots).length, 12);
-});
-
-test("loading a Planetary pilot retains the specialty, identity and corporation", (t) => {
-  const h = roster(t);
-  h.bots["42"] = { characterID: 42, specialty: "planetary", corporationID: 9, specialtyCorporationID: 8 };
-  const profiles = h.api.listBotProfiles();
-  assert.equal(profiles.length, 1);
-  assert.equal(profiles[0].characterID, 42);
-  assert.equal(profiles[0].corporationID, 9);
-  assert.equal(profiles[0].specialtyCorporationID, 8);
-  assert.equal(profiles[0].specialty, "planetary");
-  assert.ok(h.api.SPECIALTIES.some(specialty => specialty.id === "planetary"));
 });
 
 test("without library names, new corporations take famous sci-fi names and random emblems", (t) => {
@@ -226,22 +213,17 @@ test("the unchanged director makes the same six specialty decisions when only th
     "../character/characterState": { getCharacterRecord: () => ({ corporationID: 2000, corporationName }) },
     "../account/walletState": { getCharacterWallet: () => ({ balance: 100_000 }) },
     "./playerBotCapacityRuntime": {},
-    "./playerBotConfigurationRuntime": { getSettings: () => ({ planetaryEnabled: true, maxConcurrentColonySetups: 10 }) },
     "./playerBotEconomyRuntime": { BOT_HUB_STATION_ID: 60000001 },
     "./playerBotOperationRuntime": { nextPlanetaryLaunch: () => null, getOperation: () => null,
       // Every role's fit but a trade hauler: a trader without one still mines.
       findSellableGoodsStation: () => null, nextShipUpgrade: () => null, hasRoleShipFit: (bot, role) => role !== "trade" },
     "./playerBotMiningEscortRuntime": { findPendingMiningEscortRequest: () => null },
-    "./playerBotHomeBaseRuntime": { securityHome: () => null, chooseReturnHome: () => null },
-    "./playerBotCorpDepositRuntime": { pickMiningShipment: () => null },
     "./playerBotStructureRuntime": { findStructurePackage: () => null },
     "./playerBotWarMobilizationRuntime": { getActiveWarCombatAssignment: () => null, getCombatUpgradeSupport: () => null },
     "../planet/planetRuntimeStore": { listColoniesForCharacter: () => [] },
-    "./playerBotColonyRuntime": { hasColonySkill: () => false },
+    "./playerBotColonyRuntime": { hasColonySkill: (bot) => bot.specialty === "planetary" },
     "./playerBotIndustryCycleRuntime": { getCycle: () => null },
-    "./playerBotIndustryChainRuntime": { shouldAssign: () => false, shouldAssignHauler: () => false },
     "./playerBotCorpEconomyRuntime": { getCumulativeNetProfit: () => ({ reinvestableProfit: 0 }) },
-    "./playerBotVillagerEconomyRuntime": { isPlayerManaged: () => false },
     "../corporation/warRuntimeState": { hasActiveWarForCharacter: () => true },
     "./playerBotAllianceRuntime": { getAllianceFoundingPlan: () => null },
     "./playerBotSovereigntyRuntime": { findSovereigntyObjective: () => ({ systemID: 42 }) },
@@ -250,7 +232,7 @@ test("the unchanged director makes the same six specialty decisions when only th
   });
   // Specialty-first for every pilot here: the test is about names only.
   process.env.EVEJS_PLAYER_BOTS_SECONDARY_WORK_SHARE = "0";
-  for (const [specialty, expected] of [["trade", "mine"], ["industry", "industry"],
+  for (const [specialty, expected] of [["trade", "mine"], ["industry", "industry"], ["planetary", "colony"],
     ["security", "combat"], ["piracy", "combat"], ["sovereignty", "sovereignty"]]) {
     const bot = { characterID: 1000, corporationID: 2000, specialtyCorporationID: 2000, specialty };
     corporationName = `EVEJS ${specialty}`;

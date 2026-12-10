@@ -134,17 +134,6 @@ function engage(bot, attackerEntityID) {
   try { return deps.fightBack().engage(bot, attackerEntityID, { force: true }); } catch (_) { return { engaged: false }; }
 }
 
-const DRONE_RECALL_WAIT_MS = 45_000;
-
-// Whether to keep waiting on grid for combat drones to dock after a fight.
-// Only while drones are still out and the wait window has not expired;
-// sorting this into a pure check keeps the mining loop's wait resumable
-// across polls without holding the ship hostage to a stuck drone.
-function shouldWaitForDroneRecall(startedAtMs, nowMs, stillOut, timeoutMs = DRONE_RECALL_WAIT_MS) {
-  const started = Number(startedAtMs) || 0;
-  return stillOut > 0 && started > 0 && Number.isFinite(nowMs) && nowMs - started < timeoutMs;
-}
-
 // Combat drones home before mining drones go back out.
 function recallCombatDrones(bot) {
   try {
@@ -157,4 +146,4 @@ function recallCombatDrones(bot) {
   }
 }
 
-module.exports = { FLEE_TANK, DRONE_RECALL_WAIT_MS, enabled, tankLeft, armed, respond, engage, recallCombatDrones, shouldWaitForDroneRecall, callForHelp, guarded, _testing: { lastCall, deps } };
+module.exports = { FLEE_TANK, enabled, tankLeft, armed, respond, engage, recallCombatDrones, callForHelp, guarded, _testing: { lastCall, deps } };

@@ -162,7 +162,7 @@ function siteEligibility(site, fit) {
       .find(([, damageType]) => normalized(damageType) === doctrine.preferredDroneDamage);
     // Gun, missile and carrier ships pick charges or fighters for damage
     // type; only drone boats need the right drones.
-    if (!preferredDrone && (number(fit.weapons, 0) > 0 || fit.weaponDoctrine || fit.isCarrier || fit.pveWeaponFit)) {
+    if (!preferredDrone && (number(fit.weapons, 0) > 0 || fit.weaponDoctrine || fit.isCarrier)) {
       return { eligible: true, difficulty, encounterLoad, doctrine, selectedDroneTypeID: 0, selectedDroneDamageType: null };
     }
     if (!preferredDrone) {
@@ -173,8 +173,8 @@ function siteEligibility(site, fit) {
       difficulty,
       encounterLoad,
       doctrine,
-      selectedDroneTypeID: number(preferredDrone?.[0]),
-      selectedDroneDamageType: preferredDrone ? doctrine.preferredDroneDamage : null,
+      selectedDroneTypeID: number(preferredDrone[0]),
+      selectedDroneDamageType: doctrine.preferredDroneDamage,
     };
   }
   return { eligible: true, difficulty, encounterLoad, doctrine };
@@ -203,15 +203,14 @@ function assessSafety(state, fit, liveDroneCount, dronesLaunched = true, options
   if (!state || state.inSpace !== true || state.isCapsule === true) {
     return { safe: false, action: "withdraw", reason: "ship-unavailable" };
   }
-  const shieldReserve = options.beltPve ? 0.45 : MIN_ENGAGE_SHIELD;
   if (state.hullDamage > 0 || state.armorDamage > 0) {
     return { safe: false, action: "withdraw", reason: "armor-or-hull-damage" };
   }
   if (state.warpScrambleStatus > 0 &&
-      (number(state.shield) < shieldReserve || number(state.capacitorRatio, 1) < MIN_ENGAGE_CAPACITOR)) {
+      (number(state.shield) < MIN_ENGAGE_SHIELD || number(state.capacitorRatio, 1) < MIN_ENGAGE_CAPACITOR)) {
     return { safe: false, action: "clear-tackle-and-withdraw", reason: "scrambled-under-pressure" };
   }
-  if (number(state.shield, 1) < shieldReserve) {
+  if (number(state.shield, 1) < MIN_ENGAGE_SHIELD) {
     return { safe: false, action: "withdraw", reason: "shield-reserve-low" };
   }
   if (number(state.capacitorRatio, 1) < MIN_ENGAGE_CAPACITOR) {
@@ -221,7 +220,7 @@ function assessSafety(state, fit, liveDroneCount, dronesLaunched = true, options
     if (fit && fit.ready === false) {
       return { safe: false, action: "withdraw", reason: (fit.readinessProblems || []).join("; ") || "combat-fit-readiness-failed" };
     }
-    if (dronesLaunched && fit && Number.isFinite(Number(fit.requiredDrones)) && liveDroneCount < (options.beltPve ? Math.max(1, Math.ceil(fit.requiredDrones / 2)) : Number(fit.requiredDrones))) {
+    if (dronesLaunched && Number.isFinite(Number(fit && fit.requiredDrones)) && liveDroneCount < Number(fit.requiredDrones)) {
       return { safe: false, action: "withdraw", reason: "combat-drone-casualty" };
     }
     if (fit && fit.capacitorStable === false) {
@@ -299,51 +298,7 @@ function decideDefensiveResponse(context = {}) {
   return { safe: true, action: "engage", reason: "legal-target-is-clearly-weaker-than-ready-combat-hull" };
 }
 
-
-function pveEngagementRange(weapons, droneControlRange, lockRange) {
-  const ranges = weapons.map((weapon) => weapon.maxVelocity > 0 && weapon.flightTimeMs > 0
-    ? 0.75 * weapon.maxVelocity * weapon.flightTimeMs / 1000
-    : Number(weapon.optimalRange || 0) + 0.5 * Number(weapon.falloff || 0))
-    .filter((range) => Number.isFinite(range) && range > 0);
-  // Stay within every fitted weapon's effective radius on a mixed fit.
-  const range = ranges.length ? Math.min(...ranges) : 0.7 * Number(droneControlRange);
-  return Number.isFinite(range) && range > 0 && Number(lockRange) > 0
-    ? Math.floor(Math.min(range, 0.9 * Number(lockRange)))
-    : 0;
-}
-
-function pveModuleCommands(state, range, distance, active, { fighting = true, retreating = false } = {}) {
-  const capacitor = number(state.capacitorRatio, 1);
-  const shield = number(state.shield, 1);
-  const armor = 1 - number(state.armorDamage);
-  const underPressure = fighting || retreating;
-  return {
-    propulsion: capacitor >= 0.35 && (retreating || (fighting && range > 0 &&
-      (distance > range * 1.3 || (active.propulsion && distance > range)))),
-    hardener: underPressure,
-    shieldRepair: underPressure && (shield < 0.75 || (active.shieldRepair && shield <= 0.95)),
-    armorRepair: underPressure && (armor < 0.80 || (active.armorRepair && armor <= 0.95)),
-  };
-}
-
-function assessPveSafety(state, fit) {
-  if (!state.inSpace || state.isCapsule || !fit) return { safe: false, action: "withdraw", reason: "pve-ship-unavailable" };
-  if (number(state.hullDamage) > 0 || number(state.armorDamage) >= 0.75) {
-    return { safe: false, action: "withdraw", reason: "pve-hull-or-armor-critical" };
-  }
-  if (number(state.capacitorRatio, 1) < 0.20) {
-    return { safe: false, action: "withdraw", reason: "pve-capacitor-reserve-low" };
-  }
-  const armorTank = fit.groups.armorRepair.length > 0;
-  const shieldTank = fit.groups.shieldRepair.length > 0;
-  if ((!armorTank && number(state.armorDamage) > 0) ||
-      (!armorTank && !shieldTank && number(state.shield, 1) < MIN_ENGAGE_SHIELD)) {
-    return { safe: false, action: "withdraw", reason: "pve-tank-reserve-low" };
-  }
-  return { safe: true, action: "continue" };
-}
 module.exports = {
-  pveEngagementRange, pveModuleCommands, assessPveSafety,
   FACTION_DOCTRINES,
   MIN_ENGAGE_SHIELD,
   MIN_ENGAGE_CAPACITOR,

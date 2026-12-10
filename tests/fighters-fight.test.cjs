@@ -108,8 +108,7 @@ test("off-job work of fighters and sovereignty pilots is released at once", () =
   assert.equal(offJobForFighter("piracy", { kind: "sell" }), true);
   assert.equal(offJobForFighter("security", { kind: "combat" }), false);
   assert.equal(offJobForFighter("security", { kind: "upgrade" }), false);
-  assert.equal(offJobForFighter("sovereignty", { kind: "combat" }), false);
-  assert.equal(offJobForFighter("sovereignty", { kind: "mine" }), true);
+  assert.equal(offJobForFighter("sovereignty", { kind: "combat" }), true);
   assert.equal(offJobForFighter("sovereignty", { kind: "sovereignty" }), false);
   assert.equal(offJobForFighter("trade", { kind: "mine" }), false);
 });

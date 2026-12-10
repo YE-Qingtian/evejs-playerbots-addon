@@ -580,10 +580,10 @@ const PIRACY_LINES = Object.freeze({
     },
     {
       tier: 4, hull: "Talos", hullTypeID: T.talos, tankProfile: "shield",
-      moduleTypeIDs: [...times(6, T.electronBlasterLarge), T.mwd50mn, T.disruptor1, T.web1, T.mediumExtender2,
+      moduleTypeIDs: [...times(6, T.railgun200), T.mwd50mn, T.disruptor1, T.web1, T.mediumExtender2,
         T.dc2, T.magStab2, T.magStab2],
       droneTypeIDs: [...LIGHT_FLIGHT],
-      fitCargoPlan: stock(T.antimatterL, 3600),
+      fitCargoPlan: stock(T.antimatterM, 3600),
     },
   ],
   laser: [
@@ -616,12 +616,12 @@ const PIRACY_LINES = Object.freeze({
 
 // Mining specialization branches beyond Venture & Procurer.
 const MINING_RUNGS = Object.freeze([
-  { name: "Venture", miningBranch: "starter", miningTier: 1, hullTypeID: T.venture, moduleTypeIDs: [T.miner1, T.miner1, T.ab1mn, T.smallExtender1, T.mlu1], droneTypeIDs: [T.hobgoblin, T.hobgoblin], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 600_000 },
+  { name: "Venture", miningBranch: "starter", miningTier: 1, hullTypeID: T.venture, moduleTypeIDs: [T.miner1, T.miner1, T.ab1mn], droneTypeIDs: [], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 600_000 },
   { name: "Retriever", miningBranch: "yield", miningTier: 2, hullTypeID: T.retriever, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.dc1, T.mlu1, T.mlu1], droneTypeIDs: [T.hobgoblin, T.hobgoblin], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 55_000_000, requiredSkills: [[17940, 1]] },
   { name: "Procurer", miningBranch: "tank", miningTier: 2, hullTypeID: T.procurer, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.mediumExtender2, T.multiShieldHardener1, T.dc1, T.mlu1], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 60_000_000, requiredSkills: [[17940, 1]] },
   { name: "Covetor", miningBranch: "fleet", miningTier: 2, hullTypeID: T.covetor, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.dc1, T.mlu1, T.mlu1], droneTypeIDs: [T.hobgoblin, T.hobgoblin], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 60_000_000, requiredSkills: [[17940, 1]] },
   { name: "Mackinaw", miningBranch: "yield", miningTier: 3, hullTypeID: T.mackinaw, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.mediumExtender2, T.multiShieldHardener2, T.dc2, T.mlu2, T.mlu2], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 360_000_000 },
-  { name: "Skiff", miningBranch: "tank", miningTier: 3, hullTypeID: T.skiff, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.mediumExtender2, T.multiShieldHardener2, T.dc2, T.mlu2], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 360_000_000 },
+  { name: "Skiff", miningBranch: "tank", miningTier: 3, hullTypeID: T.skiff, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.largeExtender2, T.multiShieldHardener2, T.dc2, T.mlu2], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 360_000_000 },
   { name: "Hulk", miningBranch: "fleet", miningTier: 3, hullTypeID: T.hulk, moduleTypeIDs: [T.stripMiner1, T.stripMiner1, T.mediumExtender2, T.multiShieldHardener2, T.dc2, T.mlu2, T.mlu2], droneTypeIDs: [...LIGHT_FLIGHT], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 380_000_000 },
   { name: "Porpoise", miningBranch: "command", miningTier: 3, hullTypeID: T.porpoise, moduleTypeIDs: [T.ab10mn, T.largeExtender2, T.multiShieldHardener2, T.dc2], droneTypeIDs: [...times(5, T.miningDrone1)], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 220_000_000 },
   { name: "Orca", miningBranch: "command", miningTier: 4, hullTypeID: T.orca, moduleTypeIDs: [T.ab100mn, T.largeExtender2, T.multiShieldHardener2, T.dc2], droneTypeIDs: [...times(5, T.miningDrone1)], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 1_800_000_000 },
@@ -958,8 +958,11 @@ function selectPilotLadder(resolvedLadder, bot, role, currentHullTypeID, options
     if (line.some((r) => Number(r.hullTypeID) === currentHull)) {
       return line.map((r) => (Number(r.hullTypeID) === currentHull ? { ...r, minBalance: currentExisting.minBalance } : r));
     }
-    const transitionLine = line.map((r, idx) => (idx === 0 ? { ...r, minEarnedProfit: 0 } : r));
-    return [currentExisting, ...transitionLine];
+    const existingTier = Number(currentExisting.weaponTier || currentExisting.maxSiteDifficulty) || 1;
+    const ahead = line
+      .filter((r) => (Number(r.weaponTier) || 1) >= existingTier)
+      .map((r, idx) => (idx === 0 && Number(r.weaponTier) === existingTier ? { ...r, minEarnedProfit: 0 } : r));
+    return [currentExisting, ...ahead];
   }
 
   if (role === "mining") {

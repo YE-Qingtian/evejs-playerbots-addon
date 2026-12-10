@@ -186,7 +186,6 @@ function defend(bot, depot, note, now) {
 
 // Merge stacks of the same item in each corporation hangar division at the HQ.
 function tidy(bot, depot, note, now) {
-  if (require("./playerBotVillagerEconomyRuntime").isPlayerManaged(bot.corporationID)) return 0;
   if (now - note.tidiedAt < TIDY_MS) return 0;
   note.tidiedAt = now;
   const corp = positive(bot.corporationID);

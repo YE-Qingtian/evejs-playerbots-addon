@@ -549,7 +549,6 @@ test("MiningEscort empty responderIDs does not exclude security pilots", () => {
       hasPending: () => false,
       isBusy: () => false,
     },
-    "./playerBotHomeBaseRuntime": { securityHome: () => null },
     "./playerBotLocalDefenseConfig": {
       get: () => ({ enabled: true, systemIDs: [], responderIDs: [] }),
     },

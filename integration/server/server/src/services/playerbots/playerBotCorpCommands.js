@@ -613,10 +613,7 @@ function startMiningFor(bot, job) {
   const hqSystemID = positive(job.headquarters && !job.headquarters.error && job.headquarters.systemID);
   if (hqSystemID) {
     let field = null;
-    try {
-      const range = require("./playerBotConfigurationRuntime").setting("workOrderMoonRangeJumps", 3);
-      field = require("./playerBotMoonMiningRuntime").nearestField(bot, hqSystemID, Number(range));
-    } catch (_) { field = null; }
+    try { field = require("./playerBotMoonMiningRuntime").nearestField(bot, hqSystemID, (() => { try { return Number(require("./playerBotConfigurationRuntime").setting("workOrderMoonRangeJumps", 3)); } catch (_) { return 3; } })()); } catch (_) { field = null; }
     if (field && positive(field.structureID)) {
       const atField = operations.startMining(bot.characterName, job.trips, { ...territorial, stationID: positive(field.structureID) });
       if (atField && atField.success) return atField;
@@ -1076,9 +1073,6 @@ function commandHeadquarters(parsed, session, corporationID, options = {}) {
       if (!parsed.hqTarget) return "Usage: /bots corp hq [corporationID] set <structureOrStationID>.";
       const described = describeDestination(parsed.hqTarget, corporationID);
       if (described.error) return described.error;
-      if (!require("./playerBotRegionPolicy").canEstablishBase(described.systemID, corporationID, state.deps.worldData())) {
-        return "The selected system is unavailable for this corporation's base.";
-      }
       saved[String(corporationID)] = parsed.hqTarget;
     }
     try {
@@ -1117,7 +1111,6 @@ const BOTS_HELP_ADDENDUM = [
   "/bots corp hq [corporationID] set <structureOrStationID> - save the HQ that recall, work and status use (CEO or staff only; a structure must be corporation-owned with docking online)",
   "/bots corp hq [corporationID] clear - go back to the corporation's own NPC station HQ (CEO or staff only)",
   "/bots corp deposit [corporationID] [status | on | off | auto | deliveries | hangar <1-7>] - deposit mining and PI output at the corporation HQ instead of selling; CEO or staff changes settings",
-  "/bots corp hulls [status | hangar <1-7> | off] - authorize packaged hulls from one HQ division; CEO or staff changes settings",
   "Omit corporationID to use your own corporation. Staff/admin may use any corporation. Braces are accepted, e.g. /bots corp recall {98000123}.",
   "HQ choice, first match wins: station|structure <id> on the command (that order only); the HQ saved with /bots corp hq set; the corporation's headquarters NPC station from the corporation window. A saved HQ that is destroyed, unanchoring, no longer owned or without docking blocks recall with a message instead of diverting pilots.",
   "Recall to an NPC station uses the durable relocate operation (undock, route, warp, dock) and pauses each pilot once docked. Recall to a structure pauses the pilot at once and steps it there with the same stargate-route and dock helpers; docking permission is checked first, and pilots in an industry cycle are reported rather than pulled away.",
@@ -1223,22 +1216,7 @@ function handleStyleOrVoice(session, argumentText, reply) {
 function handle(session, argumentText, chatHub, options = {}) {
   const replies = state.deps.replies();
   const reply = (message) => replies.handledResult(chatHub, session, options, message);
-  const hullCommand = /^\s*hulls(?:\s+(status|hangar|off)(?:\s+([1-7]))?)?\s*$/i.exec(String(argumentText || ""));
-  if (hullCommand) {
-    const corporationID = positive(session && (session.corporationID || session.corpid));
-    const stock = require("./playerBotIndustryStock");
-    const action = String(hullCommand[1] || "status").toLowerCase();
-    if (action === "status") {
-      const source = stock.playerHullSupply(corporationID);
-      return reply(source ? `Hull supply: division ${source.division} at ${source.stationID}.` : "Hull supply is disabled.");
-    }
-    if (!canManageHeadquarters(session, corporationID)) return reply("Only the CEO or staff can change hull supply.");
-    const division = Number(hullCommand[2] || 0);
-    if (action === "hangar" && !division) return reply("Usage: /bots corp hulls hangar <1-7>.");
-    const stationID = positive(resolveHeadquarters(corporationID, 0).stationID);
-    return reply(stock.setPlayerHullSupply(corporationID, stationID, action === "off" ? 0 : division).message);
-  }
-  if (/^\s*(ships|voice)\b/i.test(String(argumentText || ""))) return handleStyleOrVoice(session, argumentText, reply);
+  if (/^\s*(ships|voice|news)\b/i.test(String(argumentText || ""))) return handleStyleOrVoice(session, argumentText, reply);
   const parsed = parseArguments(argumentText);
   if (parsed.subcommand === "help" || parsed.error) {
     return reply(parsed.error ? `${parsed.error}\n${HELP}` : BOTS_HELP_ADDENDUM);
@@ -1623,23 +1601,6 @@ function restoreStandingOrders() {
   return restored;
 }
 
-function setSavedHeadquartersID(corporationID, stationID) {
-  const corp = positive(corporationID);
-  const station = positive(stationID);
-  if (!corp) return false;
-  if (station) {
-    const destination = describeDestination(station, corp);
-    if (destination.error ||
-        !require("./playerBotRegionPolicy").canEstablishBase(destination.systemID, corp, state.deps.worldData())) return false;
-  }
-  const next = { ...savedHeadquarters() };
-  if (station) next[String(corp)] = station;
-  else delete next[String(corp)];
-  state.hq = next;
-  state.deps.hqStore().write(next);
-  return true;
-}
-
 module.exports = {
   runCorporationCommand,
   restoreStandingOrders,
@@ -1650,7 +1611,6 @@ module.exports = {
   listStandingRecalls,
   releasePilots,
   getSavedHeadquartersID,
-  setSavedHeadquartersID,
   listHeadquartersCandidates,
   handle,
   hasSavedHeadquarters,

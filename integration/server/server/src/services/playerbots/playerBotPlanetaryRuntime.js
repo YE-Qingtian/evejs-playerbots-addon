@@ -578,10 +578,6 @@ async function executeAutoExportTask(task, provider) {
     return { skipped: true, reason: "policy-disabled-or-replaced", launchedUnits: 0, taxSpent: 0 };
   }
 
-  if (operationRuntime.nextPlanetaryLaunch(provider)) {
-    return { skipped: true, reason: "existing-launch", launchedUnits: 0, taxSpent: 0 };
-  }
-
   const unitValues = await readExportUnitValues(provider, planetID);
   const freeCargo = require("./playerBotInventoryRuntime").getCargoBayFree(provider);
   const plan = buildExportPlan(characterID, planetID, policy.maxUnitsPerCycle, unitValues, freeCargo);

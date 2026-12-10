@@ -46,8 +46,7 @@ test("route and cycle steps are scheduled through the retry, and routes are repa
   assert.match(autonomyText, /durableScheduler = scheduler;\s*startNavigationRepair\(\);/);
   assert.match(autonomyText, /const repaired = await ensurePendingNavigationTasks\(\);/);
   const scheduler = fs.readFileSync(path.join(ROOT, "scheduler/durableScheduler.js"), "utf8");
-  assert.match(scheduler, /const DEFAULT_MAX_PENDING = 2048;/);
-  assert.match(scheduler, /positiveInteger\(process\.env\.EVEJS_SCHEDULER_MAX_PENDING, DEFAULT_MAX_PENDING\)/);
+  assert.match(scheduler, /const DEFAULT_MAX_PENDING = 256;/);
 });
 
 test("a capsule pilot buys at the nearest market selling the whole package, at any security", () => {

@@ -18,8 +18,8 @@ installProcessLifecycleLogging({
 });
 
 const database = require(path.join(__dirname, "../../gameStore"));
-const { installOwnerProcessShutdown, SHUTDOWN_SIGNALS } = require(path.join(__dirname, "../../gameStore/ownerProcessShutdown"));
-const { shutdownAndExit } = installOwnerProcessShutdown(database, { signals: [] });
+const { shutdownAndExit } = require(path.join(__dirname, "../../gameStore/ownerProcessShutdown"))
+  .installOwnerProcessShutdown(database);
 const log = require(path.join(__dirname, "../../utils/logger"));
 const { createOrderedProcessHost } = require(path.join(
   __dirname,
@@ -223,8 +223,9 @@ function setWakeTimer(wakeAtMs) {
     armedWakeAtMs = null;
     void dispatchDueJobs().catch((error) => {
       setImmediate(() => {
-        if (closing || database.isShutdownInProgress() || database.isPersistenceOwnerFailure(error)) return;
+        if (database.isPersistenceOwnerFailure(error)) return;
         if (error?.code !== "SCHEDULED_JOB_COMMIT_AMBIGUOUS") throw error;
+        if (database.isShutdownInProgress()) return;
         log.error(`[DurableScheduler] Stopping after an unconfirmed job commit: ${error.message}`);
         void shutdownAndExit(error.code, 1);
       });
@@ -336,11 +337,24 @@ function saveLeasesSoon() {
 }
 
 async function publishLeasedJobs(leasedJobs) {
-  if (leasedJobs === null || closing || database.isShutdownInProgress()) return;
+  if (leasedJobs === null) return;
+  const early = leasedJobs.filter(publishesBeforeSave);
+  if (early.length > 0) {
+    for (const leased of early) {
+      const current = readJob(leased.jobID);
+      if (!current || current.state !== "running" || current.leaseToken !== leased.leaseToken) continue;
+      if (publishEvent) publishEvent("scheduler.due", cloneValue(leased));
+    }
+    leasedJobs = leasedJobs.filter((job) => !publishesBeforeSave(job));
+    if (leasedJobs.length === 0) {
+      saveLeasesSoon();
+      armTimer();
+      return;
+    }
+  }
   // A lease reaches disk, with the store's next group, before the game hears of it: after a
   // crash a delivered job is never handed out again under a lease nobody saved.
   if (leasedJobs.length > 0) await commitJobs();
-  if (closing || database.isShutdownInProgress()) return;
   // A cancel, schedule or retry during the wait may have replaced the lease. Only a lease still
   // held now is published: lease tokens are never reused, so one still held was held through the
   // save above and is on disk.
@@ -552,7 +566,7 @@ async function handleCommand(command, payload = {}, { metadata }) {
   throw error;
 }
 
-const host = createOrderedProcessHost({
+createOrderedProcessHost({
   authorityName: "scheduler",
   onStart({ publish }) {
     database.ensureTable(TABLE_NAME);
@@ -571,7 +585,3 @@ const host = createOrderedProcessHost({
     return database.shutdown("scheduler-host");
   },
 });
-
-for (const signal of SHUTDOWN_SIGNALS) {
-  process.on(signal, () => { void host.close(); });
-}

@@ -36,11 +36,7 @@ async function exerciseRepair(t, migrate) {
       getCharacterPortraitFilePath: (id, size, ext) => path.join(current, `${id}_${size}.${ext}`),
       listCharacterPortraitRoots: () => [current, legacy],
     },
-    "./playerBotStashCatalog": { isStrictModeEnabled: () => false, getPortraitSources: () => null },
-    "./playerBotRuntime": {
-      hasBotProfile: id => profileIDs.has(id),
-      getBotByCharacterID: id => profileIDs.has(id) ? { characterName: `Pilot ${id}` } : null,
-    },
+    "./playerBotRuntime": { hasBotProfile: id => profileIDs.has(id) },
     "./playerBotLoadController": { getPlayerBotLoadController: () => ({ shouldPauseLowPriorityWork: () => highLoad }) },
     "../../utils/logger": { warn: message => { throw Error(message); } },
   };

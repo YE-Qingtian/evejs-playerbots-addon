@@ -174,7 +174,7 @@ function signatureList(system) {
 
 export function wormholePicker(corporations, selected) {
   const list = (corporations || []).filter((c) => Number(c.botCount) > 0);
-  return `<select class="field" data-wh="corp" aria-label="Corporation"><option value="all"${selected === "all" ? " selected" : ""}>All corporations</option>${list.map((c) =>
+  return `<select class="field" data-wh="corp" aria-label="Corporation">${list.map((c) =>
     `<option value="${esc(c.corporationID)}"${String(c.corporationID) === String(selected) ? " selected" : ""}>${esc(c.corporationName || c.corporationID)}</option>`).join("")}</select>`;
 }
 
@@ -193,7 +193,7 @@ export function wormholesHtml(data) {
     ? verdict("idle", "No explorers in this corporation", "Corporations staff exploration through their job mix; give one the \"Chart the unknown\" order to lean into it.")
     : !links.length
     ? verdict("idle", "Nothing charted yet", `${explorers.length} explorer(s) in this corporation. Charted wormholes appear here after their first scan.`)
-    : verdict("good", `${num(alive)} open wormhole${alive === 1 ? "" : "s"} charted`, `${num(explorers.length)} explorer(s) report into this map. Hover a link or system for details.`);
+    : verdict("good", `${num(alive)} open wormhole${alive === 1 ? "" : "s"} charted`, `${num(explorers.length)} explorer(s) report into this corporation's map. Hover a link or system for details.`);
   return `${head}
   <div class="stats">${stat("Wormholes", num(links.length), `${num(alive)} open · ${num(links.length - alive)} collapsed`, "violet", "link")}${stat("Systems scanned", num(stats.systemsScanned), `${num(systems.filter((s) => s.wormholeSpace).length)} in wormhole space`, "cyan", "map-pin")}${stat("Sites hacked", num(stats.sitesHacked), `${num(stats.containersOpened)} containers opened`, "amber", "target")}${stat("Explorers", num(explorers.length), `${num(explorers.reduce((sum, e) => sum + Number(e.filaments || 0), 0))} filaments carried · ${num(stats.strandings)} strandings`, "", "users")}</div>
   ${stranded.length ? `<div class="panel"><div class="panel-head"><h2>${icon("alert")}Stranded explorers</h2></div><div class="table-wrap"><table><thead><tr><th>Pilot</th><th>System</th><th>Since</th><th class="num">Scans</th><th class="num">Filaments</th><th>Where</th></tr></thead><tbody>
@@ -259,15 +259,16 @@ export async function render(ctx) {
     }
     body = killboardHtml(killboard);
   } else if (tab === "wormholes") {
+    // One corporation at a time: each sees only what its own explorers charted.
     const corps = (summary.corporations || []).filter((c) => Number(c.botCount) > 0);
-    if (wormholesCorp !== "all" && !corps.some((c) => String(c.corporationID) === wormholesCorp)) {
+    if (!corps.some((c) => String(c.corporationID) === wormholesCorp)) {
       let remembered = "";
       try { remembered = String(prefs().wormholeCorp || ""); } catch (_) { remembered = ""; }
-      wormholesCorp = corps.some((c) => String(c.corporationID) === remembered) ? remembered : "all";
+      wormholesCorp = corps.some((c) => String(c.corporationID) === remembered) ? remembered : String(corps[0]?.corporationID || "");
       wormholes = null;
     }
     if (!wormholes || ctx.fresh || Date.now() - wormholesAt > 30_000) {
-      wormholes = await getJSON(wormholesCorp === "all" ? "/api/wormholes" : `/api/wormholes?corp=${encodeURIComponent(wormholesCorp)}`);
+      wormholes = wormholesCorp ? await getJSON(`/api/wormholes?corp=${encodeURIComponent(wormholesCorp)}`) : { stats: {}, links: [], systems: [], explorers: [], stranded: [] };
       wormholesAt = Date.now();
     }
     actions = wormholePicker(corps, wormholesCorp);

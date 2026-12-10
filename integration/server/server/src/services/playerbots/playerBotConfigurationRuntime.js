@@ -62,8 +62,7 @@ function defaults() {
     // is allowed to keep online; director mutations themselves stay batched.
     maxConcurrentWork: envInteger("EVEJS_PLAYER_BOTS_MAX_CONCURRENT_WORK", rosterTarget, 1, MAX_ROSTER),
     maxConcurrentRelocations: envInteger("EVEJS_PLAYER_BOTS_MAX_CONCURRENT_CAPACITY_RELOCATIONS", 100, 1, 1_000),
-    maxConcurrentColonySetups: envInteger("EVEJS_PLAYER_BOTS_MAX_CONCURRENT_COLONY_SETUPS", 10, 0, 500),
-    planetaryEnabled: String(process.env.EVEJS_PLAYER_BOTS_PI_ENABLED ?? "1").trim() !== "0",
+    maxConcurrentColonySetups: envInteger("EVEJS_PLAYER_BOTS_MAX_CONCURRENT_COLONY_SETUPS", 10, 1, 500),
     colonySearchHops: envInteger("EVEJS_PLAYER_BOTS_COLONY_SEARCH_HOPS", 5, 0, 10),
     directorThinkMinMs: envInteger("EVEJS_PLAYER_BOTS_DIRECTOR_THINK_MIN_MS", 90_000, 15_000, 60 * 60 * 1000),
     directorThinkMaxMs: envInteger("EVEJS_PLAYER_BOTS_DIRECTOR_THINK_MAX_MS", 210_000, 15_000, 60 * 60 * 1000),
@@ -105,13 +104,8 @@ function defaults() {
     botFleetSize: envInteger("EVEJS_PLAYER_BOTS_BOT_FLEET_SIZE", 5, 2, 10),
     // Bots work within this many jumps of their corporation's headquarters; 0 lets them roam.
     homeRangeJumps: envInteger("EVEJS_PLAYER_BOTS_HOME_RANGE_JUMPS", 5, 0, 30),
-    securityRangeJumps: envInteger("EVEJS_PLAYER_BOTS_SECURITY_RANGE_JUMPS", 2, 0, 30),
     riskTolerance: envInteger("EVEJS_PLAYER_BOTS_RISK_TOLERANCE", 2, 0, 2),
     allianceMode: envInteger("EVEJS_PLAYER_BOTS_ALLIANCE_MODE", 1, 0, 2),
-    mineralReserveMultiplier: envInteger("EVEJS_PLAYER_BOTS_MINERAL_RESERVE_MULTIPLIER", 1, 1, 20),
-    // Per-job staff weights for CorpMix (mining/industry/trade/...), set by
-    // the operator through the settings API; null keeps the built-in mix.
-    jobMixWeights: null,
     coalitionMaxCorps: envInteger("EVEJS_PLAYER_BOTS_COALITION_MAX_CORPS", 12, 2, 40),
     // Population
     // Below the living floor, the shortfall is filled within this many minutes.
@@ -162,16 +156,6 @@ function defaults() {
     makerSwitchSpreadHours: envInteger("EVEJS_PLAYER_BOTS_MAKER_SWITCH_SPREAD_HOURS", 24, 0, 168),
     // Corporation stimulus: million ISK paid to a bot corporation whose
     // wallet is below the floor, at most once per interval. 0 = off.
-    corpMinOperatingReserveMillions: envInteger("EVEJS_PLAYER_BOTS_CORP_MIN_OPERATING_RESERVE_M", 20, 0, 10_000),
-    corpCashRecoveryThresholdMillions: envInteger("EVEJS_PLAYER_BOTS_CORP_CASH_RECOVERY_THRESHOLD_M", 50, 0, 100_000),
-    corpInstantSellThresholdMillions: envInteger("EVEJS_PLAYER_BOTS_CORP_INSTANT_SELL_THRESHOLD_M", 5, 0, 10_000),
-    corpBpoCheapMaxMillions: envInteger("EVEJS_PLAYER_BOTS_CORP_BPO_CHEAP_MAX_M", 2, 0, 1_000),
-    corpBpoMidMaxMillions: envInteger("EVEJS_PLAYER_BOTS_CORP_BPO_MID_MAX_M", 50, 1, 10_000),
-    corpBpoMidReserveMillions: envInteger("EVEJS_PLAYER_BOTS_CORP_BPO_MID_RESERVE_M", 100, 0, 100_000),
-    corpBpoExpensiveReserveMillions: envInteger("EVEJS_PLAYER_BOTS_CORP_BPO_EXPENSIVE_RESERVE_M", 300, 0, 1_000_000),
-    tradeDealMaxJumps: envInteger("EVEJS_PLAYER_BOTS_TRADE_DEAL_MAX_JUMPS", 8, 1, 40),
-    tradeDealMaxDeals: envInteger("EVEJS_PLAYER_BOTS_TRADE_DEAL_MAX_DEALS", 4, 1, 12),
-    tradeDealPreferPartnerOverBpo: process.env.EVEJS_PLAYER_BOTS_TRADE_DEAL_PREFER_PARTNER_OVER_BPO !== "0",
     corpStimulusMillions: envInteger("EVEJS_PLAYER_BOTS_CORP_STIMULUS_M", 0, 0, 100_000),
     corpStimulusBelowMillions: envInteger("EVEJS_PLAYER_BOTS_CORP_STIMULUS_BELOW_M", 500, 0, 1_000_000),
     corpStimulusEveryHours: envInteger("EVEJS_PLAYER_BOTS_CORP_STIMULUS_EVERY_H", 24, 1, 720),
@@ -205,7 +189,7 @@ const BOUNDS = Object.freeze({
   maxPerSystem: [1, MAX_PER_SYSTEM],
   maxConcurrentWork: [1, MAX_ROSTER],
   maxConcurrentRelocations: [1, 1_000],
-  maxConcurrentColonySetups: [0, 500],
+  maxConcurrentColonySetups: [1, 500],
   colonySearchHops: [0, 10],
   directorThinkMinMs: [15_000, 60 * 60 * 1000],
   directorThinkMaxMs: [15_000, 60 * 60 * 1000],
@@ -218,10 +202,8 @@ const BOUNDS = Object.freeze({
   maxBotFleets: [0, 1_000],
   botFleetSize: [2, 10],
   homeRangeJumps: [0, 30],
-  securityRangeJumps: [0, 30],
   riskTolerance: [0, 2],
   allianceMode: [0, 2],
-  mineralReserveMultiplier: [1, 20],
   coalitionMaxCorps: [2, 40],
   floorFillMinutes: [1, 120],
   noJobRetrySeconds: [15, 1800],
@@ -258,33 +240,10 @@ const BOUNDS = Object.freeze({
   hireTopMillions: [0, 10_000],
   botHireMax: [1, 1_000],
   makerSwitchSpreadHours: [0, 168],
-  corpMinOperatingReserveMillions: [0, 10_000],
-  corpCashRecoveryThresholdMillions: [0, 100_000],
-  corpInstantSellThresholdMillions: [0, 10_000],
-  corpBpoCheapMaxMillions: [0, 1_000],
-  corpBpoMidMaxMillions: [1, 10_000],
-  corpBpoMidReserveMillions: [0, 100_000],
-  corpBpoExpensiveReserveMillions: [0, 1_000_000],
-  tradeDealMaxJumps: [1, 40],
-  tradeDealMaxDeals: [1, 12],
   corpStimulusMillions: [0, 100_000],
   corpStimulusBelowMillions: [0, 1_000_000],
   corpStimulusEveryHours: [1, 720],
 });
-
-const JOB_MIX_JOBS = Object.freeze(["trade", "industry", "mining", "planetary", "combat", "security", "piracy", "sovereignty", "exploration"]);
-
-function sanitizeJobMixWeights(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const out = {};
-  for (const [key, raw] of Object.entries(value)) {
-    if (!JOB_MIX_JOBS.includes(key)) return null;
-    const weight = Number(raw);
-    if (!Number.isSafeInteger(weight) || weight < 0 || weight > 1000) return null;
-    out[key] = weight;
-  }
-  return Object.keys(out).length ? out : null;
-}
 
 function readStored() {
   repo.ensureTable(TABLE);
@@ -312,8 +271,6 @@ function getSettings() {
   if (typeof stored.capitalShipsEnabled === "boolean") settings.capitalShipsEnabled = stored.capitalShipsEnabled;
   if (typeof stored.convoysEnabled === "boolean") settings.convoysEnabled = stored.convoysEnabled;
   for (const key of ["salvageEnabled", "overheatEnabled", "bubblesEnabled"]) if (typeof stored[key] === "boolean") settings[key] = stored[key];
-  if (typeof stored.tradeDealPreferPartnerOverBpo === "boolean") settings.tradeDealPreferPartnerOverBpo = stored.tradeDealPreferPartnerOverBpo;
-  settings.jobMixWeights = sanitizeJobMixWeights(stored.jobMixWeights);
   const locked = launcherOverrides();
   Object.assign(settings, locked);
   settings.launcherManagedFields = Object.keys(locked);
@@ -360,10 +317,8 @@ function updateSettings(patch = {}) {
     "salvageEnabled",
     "overheatEnabled",
     "bubblesEnabled",
-    "tradeDealPreferPartnerOverBpo",
   ]);
-  const objectSettings = new Set(["jobMixWeights"]);
-  const unknown = Object.keys(patch).filter((key) => !Object.hasOwn(BOUNDS, key) && !booleanSettings.has(key) && !objectSettings.has(key));
+  const unknown = Object.keys(patch).filter((key) => !Object.hasOwn(BOUNDS, key) && !booleanSettings.has(key));
   if (unknown.length) return { success: false, message: `Unknown playerbot settings: ${unknown.join(", ")}.` };
   const next = { ...getSettings() };
   delete next.maximums;
@@ -381,13 +336,6 @@ function updateSettings(patch = {}) {
       next[key] = value;
       continue;
     }
-    if (objectSettings.has(key)) {
-      if (value !== null && sanitizeJobMixWeights(value) === null) {
-        return { success: false, message: `${key} must be null or an object of job weights (integers 0-1000) for: ${JOB_MIX_JOBS.join(", ")}.` };
-      }
-      next[key] = sanitizeJobMixWeights(value);
-      continue;
-    }
     const numeric = Number(value);
     const integer = Math.trunc(numeric);
     const [minimum, maximum] = BOUNDS[key];
@@ -395,12 +343,6 @@ function updateSettings(patch = {}) {
       return { success: false, message: `${key} must be an integer between ${minimum} and ${maximum}.` };
     }
     next[key] = integer;
-  }
-  if (next.corpBpoMidMaxMillions < next.corpBpoCheapMaxMillions) {
-    return { success: false, message: "The mid-tier blueprint ceiling must be at least the cheap blueprint ceiling." };
-  }
-  if (next.corpBpoExpensiveReserveMillions < next.corpBpoMidReserveMillions) {
-    return { success: false, message: "The expensive blueprint reserve must be at least the mid-tier blueprint reserve." };
   }
   if (next.rosterTarget > next.rosterCeiling) return { success: false, message: "Roster target cannot exceed its ceiling." };
   if (next.directorThinkMaxMs < next.directorThinkMinMs) return { success: false, message: "Director maximum think delay must be at least the minimum." };

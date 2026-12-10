@@ -28,14 +28,14 @@ const BRAIN_REVIEW_MS = 60 * 60_000;
 
 // Jobs every bot corporation staffs. "combat" is security for lawful
 // corporations and piracy for pirate ones.
-const JOBS = Object.freeze(["trade", "industry", "mining", "planetary", "combat", "sovereignty", "exploration"]);
+const JOBS = Object.freeze(["trade", "industry", "planetary", "combat", "sovereignty", "exploration"]);
 // Starting weight of each job before orders and priorities add theirs.
 // Exploration is a small trade: a few scouts serve a whole corporation.
 const BASE_WEIGHTS = Object.freeze({ exploration: 0.5 });
 
 const ORDERS = Object.freeze({
   expand: { label: "Expand our borders", jobs: { sovereignty: 2, combat: 1 }, kinds: ["sovereignty", "combat"], priorities: ["sovereignty", "stations"] },
-  industry: { label: "Work on industry tasks", jobs: { industry: 2, mining: 1, trade: 0.5 }, kinds: ["industry", "mining"], priorities: ["economy", "stations"] },
+  industry: { label: "Work on industry tasks", jobs: { industry: 2, trade: 0.5 }, kinds: ["industry", "mining"], priorities: ["economy", "stations"] },
   economy: { label: "Grow the economy", jobs: { trade: 1, planetary: 1, industry: 1 }, kinds: ["mining", "trade", "planetary"], priorities: ["economy"] },
   trade: { label: "Run the markets", jobs: { trade: 2 }, kinds: ["trade"], priorities: ["logistics"] },
   planetary: { label: "Develop our planets", jobs: { planetary: 2 }, kinds: ["planetary"], priorities: ["planetary"] },
@@ -208,50 +208,34 @@ function priorityIDs(corporationID) {
 // half a point to their jobs. Returns { specialty: count } using the
 // corporation's own specialty names (security or piracy for "combat").
 const PRIORITY_JOBS = Object.freeze({
-  economy: ["mining", "trade", "industry", "planetary"], logistics: ["trade"], planetary: ["planetary"], security: ["combat"],
+  economy: ["trade", "industry", "planetary"], logistics: ["trade"], planetary: ["planetary"], security: ["combat"],
   patrols: ["combat"], wars: ["combat"], sovereignty: ["sovereignty"], stations: ["industry", "sovereignty"], ships: ["combat"],
   exploration: ["exploration"],
 });
 function jobTargets(corporationID, size, options = {}) {
   const total = Math.max(0, Math.trunc(Number(size) || 0));
   const pirate = (options.specialty || managedSpecialty(corporationID)) === "piracy";
-  const jobs = String(process.env.EVEJS_PLAYER_BOTS_PI_ENABLED ?? "1").trim() === "0"
-    ? JOBS.filter((job) => job !== "planetary") : JOBS;
-  // Operator-configured job mix (see jobMixWeights setting): when set, it
-  // replaces the base weights per job; standing-order and priority additions
-  // still apply on top. Unset jobs keep their built-in base weight.
-  let configuredMix = null;
-  try { configuredMix = require("./playerBotConfigurationRuntime").getSettings().jobMixWeights; } catch (_) { /* built-in weights */ }
-  const weights = Object.fromEntries(jobs.map((job) => {
-    const configured = configuredMix && Number.isFinite(Number(configuredMix[job])) ? Number(configuredMix[job]) : null;
-    return [job, configured !== null && configured >= 0 ? configured : (BASE_WEIGHTS[job] ?? 1)];
-  }));
+  const weights = Object.fromEntries(JOBS.map((job) => [job, BASE_WEIGHTS[job] ?? 1]));
   for (const order of options.orders || getOrders(corporationID)) {
-    for (const [job, weight] of Object.entries((ORDERS[order.id] || {}).jobs || {})) {
-      if (Object.hasOwn(weights, job)) weights[job] += weight;
-    }
+    for (const [job, weight] of Object.entries((ORDERS[order.id] || {}).jobs || {})) weights[job] += weight;
   }
   let dashboard = options.priorityIDs;
   if (!dashboard) {
     try { dashboard = require("./playerBotCorporationPriorities").getCorporationPriorities(corporationID).priorityIDs; } catch (_) { dashboard = []; }
   }
-  for (const id of dashboard || []) {
-    for (const job of PRIORITY_JOBS[id] || []) {
-      if (Object.hasOwn(weights, job)) weights[job] += 0.5;
-    }
-  }
-  const counts = Object.fromEntries(jobs.map((job) => [job, 0]));
+  for (const id of dashboard || []) for (const job of PRIORITY_JOBS[id] || []) weights[job] += 0.5;
+  const counts = Object.fromEntries(JOBS.map((job) => [job, 0]));
   // One of each first, heaviest job first when there are fewer pilots than jobs.
-  const byWeight = [...jobs].sort((a, b) => weights[b] - weights[a] || JOBS.indexOf(a) - JOBS.indexOf(b));
+  const byWeight = [...JOBS].sort((a, b) => weights[b] - weights[a] || JOBS.indexOf(a) - JOBS.indexOf(b));
   let left = total;
   for (const job of byWeight) { if (left <= 0) break; counts[job] += 1; left -= 1; }
-  const sum = jobs.reduce((acc, job) => acc + weights[job], 0);
-  const shares = jobs.map((job) => ({ job, exact: left * weights[job] / sum }));
+  const sum = JOBS.reduce((acc, job) => acc + weights[job], 0);
+  const shares = JOBS.map((job) => ({ job, exact: left * weights[job] / sum }));
   for (const share of shares) { const whole = Math.floor(share.exact); counts[share.job] += whole; share.rest = share.exact - whole; }
-  let given = jobs.reduce((acc, job) => acc + counts[job], 0);
+  let given = JOBS.reduce((acc, job) => acc + counts[job], 0);
   for (const share of shares.sort((a, b) => b.rest - a.rest)) { if (given >= total) break; counts[share.job] += 1; given += 1; }
   const out = {};
-  for (const job of jobs) out[job === "combat" ? (pirate ? "piracy" : "security") : job] = counts[job];
+  for (const job of JOBS) out[job === "combat" ? (pirate ? "piracy" : "security") : job] = counts[job];
   return out;
 }
 
