@@ -486,7 +486,7 @@ function createPlayerBotAddonApiRuntime(options = {}) {
     if (request.method === "POST" && url.pathname === "/v1/dashboard/corp-command") {
       const body = await readBody(request);
       const result = corpCommands.runCorporationCommand(body.corporationID, body.action, body.args || {});
-      if (String(body.action || "").startsWith("industry-queue-")) {
+      if (String(body.action || "").startsWith("industry-queue-") || body.action === "ships-set" || body.action === "ships-clear") {
         try { require("./playerBotShipRoadmapRuntime").invalidate(); } catch (_) { /* roadmap not loaded yet */ }
       }
       if (typeof dashboard.invalidate === "function") dashboard.invalidate();

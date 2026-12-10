@@ -12,13 +12,16 @@ const SLOT_BASES = Object.freeze({ high: 27, med: 19, low: 11, rig: 92 });
 
 function fallback(base) {
   const fromCatalog = catalog.variants[base] || [];
-  let extra = 0;
+  const extra = [];
   try {
-    const sub = require("./playerBotFitProgression").T2_TO_T1_SUBSTITUTION;
-    if (sub && sub[base]) extra = Number(sub[base]);
+    // MODULE_SUBSTITUTIONS maps a typeID to its fallback typeIDs (arrays).
+    const subs = require("./playerBotFitProgression").MODULE_SUBSTITUTIONS?.[base];
+    for (const id of Array.isArray(subs) ? subs : (subs ? [subs] : [])) {
+      const typeID = Number(id);
+      if (typeID > 0 && !fromCatalog.includes(typeID) && !extra.includes(typeID)) extra.push(typeID);
+    }
   } catch (_) {}
-  if (extra > 0 && !fromCatalog.includes(extra)) return [...fromCatalog, extra];
-  return fromCatalog;
+  return [...fromCatalog, ...extra];
 }
 
 function ensureFitSlotPlan(rung) {
@@ -41,40 +44,116 @@ const rungCache = new Map();
 const techTwoDrones = new Map([[2454, 2456], [2486, 2488]]);
 
 function routes(role, raceID) {
-  return catalog.fittings.filter(fit => fit.role === role && (raceID === undefined || fit.raceID === undefined || fit.raceID === raceID));
+  const selected = catalog.fittings.filter(fit => fit.role === role && (raceID === undefined || fit.raceID === undefined || fit.raceID === raceID));
+  if (role === "security" && raceID !== undefined && selected.length) {
+    // One doctrine line per race (the line with the most reviewed fits):
+    // a pilot climbs a single racial line, not two interleaved doctrines.
+    const byDoctrine = new Map();
+    for (const fit of selected) {
+      const key = fit.doctrine || "";
+      byDoctrine.set(key, [...(byDoctrine.get(key) || []), fit]);
+    }
+    const best = [...byDoctrine.values()].sort((a, b) => b.length - a.length)[0];
+    if (best) return best;
+  }
+  return selected;
+}
+
+function tierLimitsFor(fit) {
+  const progression = require("./playerBotFitProgression");
+  if (fit.role === "security") return progression.COMBAT_TIERS?.[fit.tier] || null;
+  if (fit.role === "piracy") return progression.PIRACY_TIERS?.[fit.tier] || null;
+  return null;
+}
+
+const materializedCache = new Map();
+function materializeFit(fit) {
+  if (materializedCache.has(fit.id)) return materializedCache.get(fit.id);
+  let fitting = null;
+  try { fitting = require("../fitting/liveFittingState"); } catch (_) { fitting = null; }
+  const familyForSlot = (typeID, flagID) => {
+    const family = fitting?.getRequiredSlotFamily?.(typeID);
+    if (family) return family;
+    const flag = Number(flagID) || 0;
+    return flag >= 92 ? "rig" : flag >= 27 ? "high" : flag >= 19 ? "med" : "low";
+  };
+  const limits = tierLimitsFor(fit);
+  const budget = fit.role === "mining" ? miningBudget : combatBudget;
+  const profit = fit.role === "mining" ? miningProfit : combatProfit;
+  const minBalance = fit.minBalance ?? limits?.minBalance ?? budget[fit.tier - 1] ?? 10_000_000;
+  const minEarnedProfit = fit.minEarnedProfit ?? limits?.minEarnedProfit ?? profit[fit.tier - 1] ?? 0;
+  if (!Number.isFinite(minBalance) || !Number.isFinite(minEarnedProfit) ||
+      ((fit.role === "security" || fit.role === "piracy") && !limits)) {
+    throw new Error(`Invalid progression tier ${fit.tier} for ${fit.name} (${fit.role})`);
+  }
+  const rung = {
+    ...fit,
+    progressionFit: true,
+    minBalance,
+    minEarnedProfit,
+    ...(limits && {
+      maxSiteDifficulty: limits.maxSiteDifficulty,
+      maxWaveHostiles: limits.maxWaveHostiles,
+      maxWaveThreatScore: limits.maxWaveThreatScore,
+      maxSiteWaves: limits.maxSiteWaves,
+    }),
+    moduleTypeIDs: fit.slots.map(([id]) => id),
+    fitSlotPlan: fit.slots.map(([typeID, flagID]) => ({ typeID, flagID, family: familyForSlot(typeID, flagID) })),
+    droneTypeIDs: [...(fit.droneTypeIDs || [])],
+    fighterTypeIDs: [...(fit.fighterTypeIDs || [])],
+    fitCargoPlan: (fit.cargo || []).map(([typeID, quantity, flagID]) => ({ typeID, quantity, ...(flagID && { flagID }) })),
+  };
+  materializedCache.set(fit.id, rung);
+  return rung;
+}
+
+// Master-fit indexes: by roadmap node key, and by hull for role lookups.
+const fitsByNodeKey = new Map();
+const fitsByHull = new Map();
+for (const fit of catalog.fittings) {
+  for (const nodeKey of fit.nodeKeys || []) fitsByNodeKey.set(nodeKey, fit);
+  const byHull = fitsByHull.get(fit.hullTypeID) || [];
+  byHull.push(fit);
+  fitsByHull.set(fit.hullTypeID, byHull);
+}
+
+function getMasterFitByNodeKey(nodeKey) {
+  const fit = fitsByNodeKey.get(nodeKey);
+  return fit ? materializeFit(fit) : null;
+}
+
+const ROLE_GROUPS = {
+  security: ["security"], piracy: ["piracy"],
+  mining: ["mining", "mining-command", "ore-hauler", "salvage"],
+  "mining-command": ["mining-command"], "ore-hauler": ["ore-hauler"], salvage: ["salvage"],
+  trade: ["trade"], exploration: ["exploration"],
+  sovlogi: ["logistics-fleet", "sovereignty", "cyno"],
+  sovereignty: ["sovereignty"], cyno: ["cyno"],
+  logistics: ["logistics-fleet"], "logistics-fleet": ["logistics-fleet"],
+};
+
+function getMasterFitForHull(role, hullTypeID, options = {}) {
+  const candidates = fitsByHull.get(Number(hullTypeID)) || [];
+  if (!candidates.length) return null;
+  const group = ROLE_GROUPS[role] || [role];
+  let best = null;
+  let bestScore = -Infinity;
+  for (const fit of candidates) {
+    let score = 0;
+    if (group.includes(fit.role)) score += 40;
+    if (options.doctrine && fit.doctrine === options.doctrine) score += 20;
+    if (options.branch && (fit.branch === options.branch || fit.capitalBranch === options.branch)) score += 10;
+    if (options.capitalBranch && fit.capitalBranch === options.capitalBranch) score += 10;
+    if (options.raceID !== undefined && fit.raceID === options.raceID) score += 5;
+    if (score > bestScore) { bestScore = score; best = fit; }
+  }
+  return best ? materializeFit(best) : null;
 }
 
 function getRungs(role, raceID) {
   const key = role + ":" + raceID;
   if (rungCache.has(key)) return rungCache.get(key);
-  const selected = routes(role, raceID);
-  if (!selected.length) return [];
-  const fitting = require("../fitting/liveFittingState");
-  const rungs = selected.map(fit => {
-    const budget = role === "mining" ? miningBudget : combatBudget;
-    const profit = role === "mining" ? miningProfit : combatProfit;
-    const limits = role === "security" ? require("./playerBotFitProgression").COMBAT_TIERS[fit.tier] : null;
-    const minBalance = fit.minBalance ?? budget[fit.tier - 1] ?? limits?.minBalance;
-    const minEarnedProfit = fit.minEarnedProfit ?? profit[fit.tier - 1] ?? limits?.minEarnedProfit;
-    if (!Number.isFinite(minBalance) || !Number.isFinite(minEarnedProfit) || (role === "security" && !limits)) {
-      throw new Error(`Invalid progression tier ${fit.tier} for ${fit.name} (${role})`);
-    }
-    return {
-      ...fit,
-      progressionFit: true,
-      minBalance,
-      minEarnedProfit,
-      ...(limits && {
-        maxSiteDifficulty: limits.maxSiteDifficulty,
-        maxWaveHostiles: limits.maxWaveHostiles,
-        maxWaveThreatScore: limits.maxWaveThreatScore,
-        maxSiteWaves: limits.maxSiteWaves,
-      }),
-      moduleTypeIDs: fit.slots.map(([id]) => id),
-      fitSlotPlan: fit.slots.map(([typeID, flagID]) => ({ typeID, flagID, family: fitting.getRequiredSlotFamily(typeID) })),
-      fitCargoPlan: fit.cargo.map(([typeID, quantity, flagID]) => ({ typeID, quantity, ...(flagID && { flagID }) })),
-    };
-  });
+  const rungs = routes(role, raceID).map(materializeFit);
   rungCache.set(key, rungs);
   return rungs;
 }
@@ -85,11 +164,15 @@ function isProgressionHull(hullID, role) {
 }
 
 function onlineSlots(fitted, plan, isOnline) {
-  const byFlag = new Map(fitted.filter(isOnline).map(item => [Number(item.flagID), item]));
+  const byFlag = new Map(fitted.map(item => [Number(item.flagID), item]));
   return plan.map(slot => {
     const actual = byFlag.get(slot.flagID);
-    const typeID = Number(actual?.typeID);
-    return typeID === slot.typeID || fallback(slot.typeID).includes(typeID) ? actual : null;
+    if (!actual) return null;
+    const typeID = Number(actual.typeID);
+    if (!(typeID === slot.typeID || fallback(slot.typeID).includes(typeID))) return null;
+    // Rigs are passive: fitted in the slot is enough, no online state.
+    const passiveRig = slot.family === "rig" || (Number(slot.flagID) >= 92 && Number(slot.flagID) <= 94);
+    return passiveRig || isOnline(actual) ? actual : null;
   });
 }
 
@@ -100,7 +183,7 @@ function chooseSlots(plan, options) {
     byType.get(slot.typeID).push(index);
   }
   const groups = [...byType].map(([base, indices]) => {
-    const candidates = [...fallback(base), base].filter(id => options.compatible(base, id)).map(id => ({
+    const candidates = [...new Set([...fallback(base), base])].filter(id => options.compatible(base, id)).map(id => ({
       id, cost: options.cost(id, indices.length),
     })).filter(candidate => Number.isFinite(candidate.cost));
     return { indices, candidates, minimum: Math.min(...candidates.map(candidate => candidate.cost)) };
@@ -157,16 +240,16 @@ function resolveAtStation(operation, bot, inventory, budget) {
     return quoteCost(offers, quantity - owned);
   };
   const drones = new Map();
-  for (const type of operation.droneTypeIDs) drones.set(type, (drones.get(type) || 0) + 1);
+  for (const type of operation.droneTypeIDs || []) drones.set(type, (drones.get(type) || 0) + 1);
   for (const [typeID, qty] of [
     ...(operation.replenishOnly ? [] : [[operation.hullTypeID, 1]]),
     ...drones,
-    ...operation.fitCargoPlan.map(({ typeID, quantity }) => [typeID, quantity]),
+    ...(operation.fitCargoPlan || []).map(({ typeID, quantity }) => [typeID, quantity]),
   ]) budget -= cost(Number(typeID), qty);
   const options = {
     budget, cost,
     compatible(base, candidate) {
-      const plannedCharges = operation.fitCargoPlan.filter(({ typeID }) =>
+      const plannedCharges = (operation.fitCargoPlan || []).filter(({ typeID }) =>
         fitting.isChargeCompatibleWithModule(base, typeID));
       return fitting.getRequiredSlotFamily(base) === fitting.getRequiredSlotFamily(candidate) &&
         fitting.getMissingRequiredSkills(id, candidate).length === 0 &&
@@ -190,7 +273,7 @@ function resolveAtStation(operation, bot, inventory, budget) {
         result.upgradeLoad <= result.upgradeCapacity;
     },
   };
-  const slots = chooseSlots(operation.fitSlotPlan, options);
+  const slots = chooseSlots(operation.fitSlotPlan || [], options);
   if (!slots) return null;
   // Market-driven production (where present) learns about T2 replacements
   // pilots want; the resolver works without it.
@@ -198,7 +281,7 @@ function resolveAtStation(operation, bot, inventory, budget) {
   try { demand = require("./playerBotProductionDemand"); } catch (_) { demand = null; }
   const byBase = new Map();
   const selected = new Map();
-  for (const [index, slot] of operation.fitSlotPlan.entries()) {
+  for (const [index, slot] of (operation.fitSlotPlan || []).entries()) {
     if (!byBase.has(slot.typeID)) byBase.set(slot.typeID, []);
     byBase.get(slot.typeID).push(index);
     selected.set(slots[index].typeID, (selected.get(slots[index].typeID) || 0) + 1);
@@ -222,11 +305,12 @@ function resolveAtStation(operation, bot, inventory, budget) {
       upgradedDrones.set(base, wanted);
     }
   }
-  return { slots, droneTypeIDs: operation.droneTypeIDs.map(typeID => upgradedDrones.get(typeID) || typeID) };
+  return { slots, droneTypeIDs: (operation.droneTypeIDs || []).map(typeID => upgradedDrones.get(typeID) || typeID) };
 }
 
 module.exports = {
   VENTURE_TYPE_ID,
-  getRungs, isProgressionHull, onlineSlots, resolveAtStation, quoteCost, ensureFitSlotPlan,
-  _testing: { chooseSlots, quoteCost, ensureFitSlotPlan },
+  getRungs, getMasterFitByNodeKey, getMasterFitForHull,
+  isProgressionHull, onlineSlots, resolveAtStation, quoteCost, ensureFitSlotPlan,
+  _testing: { chooseSlots, quoteCost, ensureFitSlotPlan, materializeFit },
 };

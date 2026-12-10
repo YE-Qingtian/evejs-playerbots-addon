@@ -36,17 +36,17 @@ const T = Object.freeze({
 
   // Weapons: Missiles
   rocketLauncher: 10629, rapidLightLauncher: 1875, heavyLauncher: 501, cruiseLauncher: 13320, xlCruiseLauncher: 32444,
-  infernoRocket: 2514, novaRocket: 2516, scourgeRocket: 2512, mjolnirRocket: 2510,
-  infernoLightMissile: 211, scourgeLightMissile: 209, novaLightMissile: 213, mjolnirLightMissile: 207,
-  infernoHeavyMissile: 208, scourgeHeavyMissile: 207,
+  infernoRocket: 2514, novaRocket: 2516, scourgeRocket: 266, mjolnirRocket: 2512,
+  infernoLightMissile: 211, scourgeLightMissile: 210, novaLightMissile: 213, mjolnirLightMissile: 212,
+  infernoHeavyMissile: 208, scourgeHeavyMissile: 209,
   infernoCruiseMissile: 204, infernoXlCruiseMissile: 32440,
   // Weapons: Projectile
   autocannon200: 486, autocannon220: 490, artillery650: 492, artillery1200: 497, dual650Repeating: 495, quad800Repeating: 37289,
-  phasedPlasmaS: 184, empS: 182, fusionS: 183,
-  phasedPlasmaM: 192, empM: 190,
-  phasedPlasmaL: 200, empL: 198, phasedPlasmaXL: 17674,
+  phasedPlasmaS: 184, empS: 185, fusionS: 183,
+  phasedPlasmaM: 192, empM: 193,
+  phasedPlasmaL: 200, empL: 201, phasedPlasmaXL: 17674,
   // Weapons: Hybrid
-  neutronBlaster: 564, electronBlasterLarge: 571, railgun200: 12344, railgun350: 12354, megaNeutronBlaster: 7783, ionSiegeBlaster: 20450, dual1000Railgun: 20448,
+  neutronBlaster: 564, electronBlasterLarge: 571, railgun200: 12344, railgun350: 12354, megaNeutronBlaster: 573, ionSiegeBlaster: 20450, dual1000Railgun: 20448,
   antimatterS: 222, leadS: 218,
   antimatterM: 230, leadM: 226,
   antimatterL: 238, leadL: 234, antimatterXL: 17648, leadXL: 17654,
@@ -64,7 +64,7 @@ const T = Object.freeze({
   capRecharger1: 1195, capRecharger2: 2032, capPowerRelay1: 1445,
 
   // Damage & Mining Upgrades
-  dda1: 4403, dda2: 4405,
+  dda1: 4393, dda2: 4405,
   bcs1: 12274, bcs2: 22291,
   gyro1: 520, gyro2: 519,
   magStab1: 9944, magStab2: 10190,
@@ -80,8 +80,8 @@ const T = Object.freeze({
   multiShieldHardener1: 578, multiShieldHardener2: 2281,
   emShieldAmp1: 1808, emShieldAmp2: 2553,
   thermShieldAmp1: 2537, thermShieldAmp2: 2539,
-  kinShieldAmp1: 2541, kinShieldAmp2: 2543,
-  expShieldAmp1: 2549, expShieldAmp2: 2551,
+  kinShieldAmp1: 2545, kinShieldAmp2: 2547,
+  expShieldAmp1: 2529, expShieldAmp2: 2531,
   smallArmorRep1: 523, smallArmorRep2: 1183, mediumArmorRep1: 3528, largeArmorRep1: 3538, capitalArmorRep1: 20701,
   multiEnergized1: 11267, multiEnergized2: 11269,
   multiCoating1: 1304, multiCoating2: 1306,
@@ -627,6 +627,15 @@ const MINING_RUNGS = Object.freeze([
   { name: "Orca", miningBranch: "command", miningTier: 4, hullTypeID: T.orca, moduleTypeIDs: [T.ab100mn, T.largeExtender2, T.multiShieldHardener2, T.dc2], droneTypeIDs: [...times(5, T.miningDrone1)], fighterTypeIDs: [], cargoTypeIDs: [], minBalance: 1_800_000_000 },
 ]);
 
+// The reviewed pure-Tech-I master fit for a hull, when the catalog has one
+// (playerBotFitResolver). Lazy: the resolver reads tier limits back from
+// this module when it materializes fits.
+function masterFitFor(role, hullTypeID, options = {}) {
+  try {
+    return require("./playerBotFitResolver").getMasterFitForHull(role, hullTypeID, options) || null;
+  } catch (_) { return null; }
+}
+
 function materializeCombatRung(doctrine, spec, role) {
   const tier = Number(spec.tier) || 1;
   const limits = role === "piracy" ? PIRACY_TIERS[tier] || PIRACY_TIERS[4] : COMBAT_TIERS[tier] || COMBAT_TIERS[5];
@@ -656,6 +665,20 @@ function materializeCombatRung(doctrine, spec, role) {
     minBalance: limits.minBalance,
     ...(limits.minEarnedProfit ? { minEarnedProfit: limits.minEarnedProfit } : {}),
   };
+  const master = masterFitFor(role, spec.hullTypeID, { doctrine, capitalBranch: spec.capitalBranch || null });
+  if (master) {
+    // The reviewed pure-T1 master fit (exact slots incl. rigs, drones,
+    // fighters and cargo) is what corporations build and pilots buy.
+    base.progressionFit = true;
+    base.moduleTypeIDs = [...master.moduleTypeIDs];
+    base.droneTypeIDs = [...master.droneTypeIDs];
+    base.fighterTypeIDs = [...master.fighterTypeIDs];
+    base.fitSlotPlan = master.fitSlotPlan.map((entry) => ({ ...entry }));
+    base.fitCargoPlan = master.fitCargoPlan.map((entry) => ({ ...entry }));
+    base.droneDamageTypeByID = buildDroneDamageMap(base.droneTypeIDs, base.fighterTypeIDs);
+    base.droneDamageByName = {};
+    for (const [id, dt] of Object.entries(base.droneDamageTypeByID)) base.droneDamageByName[String(id)] = dt;
+  }
   if (role === "piracy") return Object.freeze(base);
   return Object.freeze({
     ...base,
@@ -691,11 +714,23 @@ function getDoctrineCatalog() {
   cachedCatalog = Object.freeze({
     security: Object.freeze(security),
     piracy: Object.freeze(piracy),
-    mining: Object.freeze(MINING_RUNGS.map((r) => Object.freeze({
-      ...r,
-      smartAiRung: true,
-      droneDamageTypeByID: buildDroneDamageMap(r.droneTypeIDs || [], r.fighterTypeIDs || []),
-    }))),
+    mining: Object.freeze(MINING_RUNGS.map((r) => {
+      const master = masterFitFor("mining", r.hullTypeID, { branch: r.miningBranch });
+      const merged = master ? {
+        ...r,
+        progressionFit: true,
+        moduleTypeIDs: [...master.moduleTypeIDs],
+        droneTypeIDs: [...master.droneTypeIDs],
+        fighterTypeIDs: [...master.fighterTypeIDs],
+        fitSlotPlan: master.fitSlotPlan.map((entry) => ({ ...entry })),
+        fitCargoPlan: master.fitCargoPlan.map((entry) => ({ ...entry })),
+      } : r;
+      return Object.freeze({
+        ...merged,
+        smartAiRung: true,
+        droneDamageTypeByID: buildDroneDamageMap(merged.droneTypeIDs || [], merged.fighterTypeIDs || []),
+      });
+    })),
   });
   return cachedCatalog;
 }
@@ -1128,6 +1163,8 @@ function substituteUnavailableModule(operation, unavailableTypeID) {
 module.exports = {
   DOCTRINES,
   COMBAT_ROLES,
+  COMBAT_TIERS,
+  PIRACY_TIERS,
   T,
   MODULE_SUBSTITUTIONS,
   ammunitionTypeIDs,

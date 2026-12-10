@@ -327,18 +327,18 @@ test("production, queue, stock and shortage math deduplicates by corporation and
 test("corporation custom doctrine lane is scoped to its owner", () => {
   const all = roadmap.getSnapshot({ corporationID: 0, now: 1_000_000 });
   const security = all.specializations.find((spec) => spec.id === "security");
-  const custom = security.lanes.find((lane) => lane.id === "sec-corp-custom");
+  const custom = security.lanes.find((lane) => lane.id.startsWith("sec-corp-custom"));
   assert.ok(custom, "custom lane present server-wide");
   assert.equal(custom.rungs[0].typeID, 621);
   assert.equal(custom.rungs[0].pilots, 1); // corp B's Caracal pilot
   assert.equal(nodeOn(all, "security", 621).pilots, 1); // corp A's off-lane Caracal pilot, missile lane
 
   const corpA = roadmap.getSnapshot({ corporationID: CORP_A, now: 1_000_000 });
-  assert.ok(!corpA.specializations.find((spec) => spec.id === "security").lanes.some((lane) => lane.id === "sec-corp-custom"));
+  assert.ok(!corpA.specializations.find((spec) => spec.id === "security").lanes.some((lane) => lane.id.startsWith("sec-corp-custom")));
   const corpB = roadmap.getSnapshot({ corporationID: CORP_B, now: 1_000_000 });
   assert.equal(corpB.totals.pilots, 2);
   assert.equal(corpB.totals.unmappedPilots, 0);
-  const customB = corpB.specializations.find((spec) => spec.id === "security").lanes.find((lane) => lane.id === "sec-corp-custom");
+  const customB = corpB.specializations.find((spec) => spec.id === "security").lanes.find((lane) => lane.id === `sec-corp-custom-${CORP_B}`);
   assert.equal(customB.rungs[0].pilots, 1);
 });
 
@@ -361,24 +361,17 @@ test("capital gates, logistics dedupe and exploration starters", () => {
 test("each node carries its fitting template grouped by slot with counts", () => {
   const snap = roadmap.getSnapshot({ corporationID: 0, now: 1_000_000 });
   const fitting = nodeOn(snap, "security", 593).fitting;
-  // T2 and faction modules are shown in their pure Tech I form (777 -> 999,
-  // 888 -> 112); the derivative fit a pilot buys is not the template.
-  assert.deepEqual(fitting.high, [
-    { typeID: 111, name: "Light Missile Launcher I", count: 2 },
-    { typeID: 112, name: "Light Ion Blaster I", count: 1 },
-  ]);
-  assert.deepEqual(fitting.med, [
-    { typeID: 222, name: "1MN Afterburner I", count: 1 },
-    { typeID: 999, name: "Large Shield Extender I", count: 1 },
-  ]);
-  assert.deepEqual(fitting.low, [{ typeID: 333, name: "Damage Control I", count: 1 }]);
-  // No slot effect on file: the name fallback still lands rigs in the rig group.
-  assert.deepEqual(fitting.rig, [{ typeID: 555, name: "Test Rig Module", count: 1 }]);
-  assert.deepEqual(fitting.drones, [
-    { typeID: 444, name: "Hobgoblin I", count: 2, kind: "drone" },
-    { typeID: 666, name: "Inferno Light Missile", count: 2000, kind: "cargo" },
-    { typeID: 668, name: "Antimatter Charge S", count: 100, kind: "cargo" },
-  ]);
+  // The sec-drone Tristan template is its pure-T1 master fit, slot-exact
+  // including rigs; derivative (T2/faction) replacements are not shown.
+  const pairs = (items) => items.map((item) => [item.typeID, item.count]);
+  assert.deepEqual(pairs(fitting.high), [[562, 2]]);
+  assert.deepEqual(pairs(fitting.med), [[439, 1], [377, 1], [1808, 1]]);
+  assert.deepEqual(pairs(fitting.low), [[2046, 1], [4393, 2]]);
+  assert.deepEqual(pairs(fitting.rig), [[31788, 2], [31752, 1]]);
+  assert.deepEqual(fitting.drones.filter((item) => item.kind === "drone").map((item) => [item.typeID, item.count]),
+    [[2454, 5], [2486, 1], [2203, 1], [2464, 1]]);
+  assert.deepEqual(fitting.drones.filter((item) => item.kind === "cargo").map((item) => [item.typeID, item.count]),
+    [[222, 1600], [218, 800]]);
 });
 
 test("the ship-style lane shows the standard T1 template, not the catalog derivative fit", () => {
@@ -389,17 +382,26 @@ test("the ship-style lane shows the standard T1 template, not the catalog deriva
   });
   try {
     const graph = roadmap._testing.buildGraph([CORP_A]);
-    const styled = graph.nodes.find((node) => node.laneId === "sec-corp-custom" && node.typeID === 593);
+    const styled = graph.nodes.find((node) => node.laneId.startsWith("sec-corp-custom") && node.typeID === 593);
     assert.ok(styled, "styled Tristan node exists");
     // The styled rung carries only the faction blaster; the template shown
-    // is the standard progression Tristan fit in pure Tech I form.
-    assert.deepEqual(styled.fitting.high, [
-      { typeID: 111, name: "Light Missile Launcher I", count: 2 },
-      { typeID: 112, name: "Light Ion Blaster I", count: 1 },
-    ]);
-    assert.equal(styled.fitting.drones[0].typeID, 444);
+    // is the hull's pure-T1 master fit (sec-drone-593), rigs included.
+    assert.deepEqual(styled.fitting.high.map((item) => [item.typeID, item.count]), [[562, 2]]);
+    assert.ok(styled.fitting.rig.length > 0, "master template carries rigs");
+    assert.equal(styled.fitting.drones[0].typeID, 2454);
   } finally {
     installDeps();
+  }
+});
+
+test("every roadmap node carries a non-empty fitting template", () => {
+  const snap = roadmap.getSnapshot({ corporationID: 0, now: 1_000_000 });
+  const nodes = allNodes(snap);
+  assert.ok(nodes.length > 0);
+  for (const node of nodes) {
+    const fitting = node.fitting || {};
+    const fitted = [...(fitting.high || []), ...(fitting.med || []), ...(fitting.low || []), ...(fitting.rig || [])];
+    assert.ok(fitted.length > 0, `${node.spec}/${node.lane}/${node.name} has fitted modules`);
   }
 });
 

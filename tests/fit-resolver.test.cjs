@@ -22,19 +22,13 @@ const SLOT_FAMILY = { 111: "high", 222: "med", 333: "low", 444: "rig" };
 
 function loadResolver() {
   const fitting = {
-    getRequiredSlotFamily: (typeID) => SLOT_FAMILY[Number(typeID)] || "high",
+    getRequiredSlotFamily: (typeID) => SLOT_FAMILY[Number(typeID)] || null,
   };
-  const progression = {
-    COMBAT_TIERS: Object.fromEntries([1, 2, 3, 4, 5].map((tier) => [tier, {
-      minBalance: tier * 10_000_000,
-      minEarnedProfit: tier * 1_000_000,
-      maxSiteDifficulty: tier,
-      maxWaveHostiles: tier * 2,
-      maxWaveThreatScore: tier * 3,
-      maxSiteWaves: tier + 1,
-    }])),
-    T2_TO_T1_SUBSTITUTION: {},
-  };
+  // The real progression module: tier tables must come from its exports,
+  // not from a mock (a missing export crashes getRungs on a real server).
+  const progression = require(path.join(SERVICES, "playerBotFitProgression.js"));
+  assert.ok(progression.COMBAT_TIERS && progression.PIRACY_TIERS, "tier tables are exported");
+  assert.ok(progression.MODULE_SUBSTITUTIONS, "module substitutions are exported");
   const services = {
     "./data/bot-progression-fits.json": catalog,
     "../fitting/liveFittingState": fitting,
@@ -111,11 +105,35 @@ test("getRungs materializes reviewed fits with slot plans and tier limits", () =
   assert.ok(amarr.some((rung) => rung.hullTypeID === 597), "Amarr security includes the Punisher line");
   assert.ok(amarr.every((rung) => rung.raceID === undefined || rung.raceID === 4));
   const trade = resolver.getRungs("trade", 8);
-  assert.equal(trade.length, 1);
-  assert.equal(trade[0].hullTypeID, 657);
-  assert.equal(trade[0].progressionFit, true);
-  assert.equal(resolver.getRungs("trade", 1).length, 0); // other races keep the hauler ladder
+  assert.deepEqual(trade.map((rung) => rung.hullTypeID), [657, 12745, 20187, 28848]);
+  assert.ok(trade.every((rung) => rung.progressionFit));
+  assert.equal(resolver.getRungs("trade", 1)[0].hullTypeID, 649); // Caldari line starts at the Tayra
   assert.equal(resolver.getRungs("no-such-role").length, 0);
+});
+
+test("master fits resolve by roadmap node key and by hull/role", () => {
+  const resolver = loadResolver();
+  const tristan = resolver.getMasterFitByNodeKey("sec-drone-593");
+  assert.ok(tristan, "Tristan master fit exists");
+  assert.equal(tristan.hullTypeID, 593);
+  assert.equal(tristan.progressionFit, true);
+  assert.ok(tristan.fitSlotPlan.some((slot) => slot.family === "rig"), "master fit carries rigs");
+  assert.ok(tristan.moduleTypeIDs.includes(4393), "Drone Damage Amplifier I (not the reactive hardener)");
+  const drake = resolver.getMasterFitForHull("security", 24698, { doctrine: "missile" });
+  assert.equal(drake.name, "Drake");
+  assert.equal(resolver.getMasterFitByNodeKey("sec-nope-1"), null);
+  assert.equal(resolver.getMasterFitForHull("security", 999999), null);
+});
+
+test("a fitted rig satisfies its slot without being online", () => {
+  const resolver = loadResolver();
+  const plan = [{ typeID: 31788, flagID: 92, family: "rig" }, { typeID: 111, flagID: 27, family: "high" }];
+  const fitted = [
+    { typeID: 31788, flagID: 92 },
+    { typeID: 111, flagID: 27 },
+  ];
+  const online = resolver.onlineSlots(fitted, plan, () => false);
+  assert.deepEqual(plain(online), [fitted[0], null]);
 });
 
 test("the operation runtime resolves reviewed fits against the local market", () => {

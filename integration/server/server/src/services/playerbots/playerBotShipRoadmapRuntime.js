@@ -24,6 +24,7 @@ const deps = {
   explorationFits: lazy("./playerBotExplorationFits"),
   capital: lazy("./playerBotCapitalRuntime"),
   corpDoctrine: lazy("./playerBotCorpDoctrineRuntime"),
+  resolver: lazy("./playerBotFitResolver"),
   styles: lazy("./playerBotCorpShipStylesRuntime"),
   fitCatalog: lazy("./playerBotFitCatalogRuntime"),
   industry: lazy("./playerBotIndustryChainRuntime"),
@@ -193,6 +194,7 @@ function makeNode(specId, laneId, rung, classes = {}) {
     minBalance: Math.max(0, Number(rung.minBalance) || 0),
     gate: classes.gate || "",
     capitalKind: classes.capitalKind || "",
+    customKind: classes.customKind || "",
     rung,
     nextKeys: [],
     apex: true,
@@ -269,34 +271,27 @@ function buildGraph(corpIDs) {
     description: "Weapon doctrines (T1–T7 subcapitals with a T8 capital fork), corporation doctrine and ship-style lanes, and strategic capitals.",
     tree: null, lanes: [],
   };
-  // Corporation custom / style lane (union across corporations server-wide).
+  // Corporation custom / style lanes: one per corporation that has one,
+  // each its own chain. Merging hulls across corporations would link one
+  // corporation's last hull to another's first (polluting readyForNext)
+  // and show other corporations' hulls in a single-corporation view.
   const customByCorp = new Map();
-  let customKind = "";
-  const unionRungs = [];
-  const unionSeen = new Set();
   for (const corpID of corpIDs) {
     const custom = customLaneForCorp(corpID);
-    if (!custom) continue;
+    if (!custom || !custom.rungs.length) continue;
     customByCorp.set(corpID, new Set(custom.rungs.map((rung) => positive(rung.hullTypeID)).filter(Boolean)));
-    for (const rung of custom.rungs) {
-      const typeID = positive(rung.hullTypeID);
-      if (!typeID || unionSeen.has(typeID)) continue;
-      unionSeen.add(typeID);
-      unionRungs.push(rung);
-    }
-    if (custom.kind === "doctrine") customKind = "doctrine";
-  }
-  if (unionRungs.length) {
-    const kind = customKind || "style";
-    const customNodes = unionRungs.map((rung) => addNode(makeNode("security", CUSTOM_LANE_ID, rung,
-      { tierLabel: rung.corpDoctrine === true ? "Corporation fit" : (rung.tier ? `T${rung.tier}` : "Corporation style") }))).filter(Boolean);
+    const laneId = `${CUSTOM_LANE_ID}-${corpID}`;
+    const customNodes = custom.rungs.map((rung) => addNode(makeNode("security", laneId, rung, {
+      customKind: custom.kind,
+      tierLabel: custom.kind === "doctrine" ? "Corporation fit" : (rung.tier ? `T${rung.tier}` : "Corporation style"),
+    }))).filter(Boolean);
     connectChain(customNodes);
     security.lanes.push({
-      id: CUSTOM_LANE_ID,
-      tag: kind === "doctrine" ? "CORP DOCTRINE" : "CORP STYLE",
+      id: laneId, corporationID: corpID,
+      tag: custom.kind === "doctrine" ? "CORP DOCTRINE" : "CORP STYLE",
       tagKind: "style",
-      title: kind === "doctrine" ? "Corporation doctrine fits" : "Corporation ship style",
-      subtitle: kind === "doctrine"
+      title: custom.kind === "doctrine" ? "Corporation doctrine fits" : "Corporation ship style",
+      subtitle: custom.kind === "doctrine"
         ? "Fits set on this corporation's Corporations page, climbed in order."
         : "Hulls from the corporation's ship style, smallest tier first.",
       rungs: customNodes.map((node) => node.key), fork: [],
@@ -583,9 +578,25 @@ function buildGraph(corpIDs) {
     }
     return null;
   };
+  let resolver = null;
+  try { resolver = deps.resolver(); } catch (_) { resolver = null; }
   for (const node of nodes) {
-    const displayRung = node.laneId === CUSTOM_LANE_ID && customKind !== "doctrine"
-      ? (standardRungFor(node) || node.rung) : node.rung;
+    // The pure-T1 master fit for this exact node (or hull) is the template;
+    // ship-style lanes fall back to the standard progression/ladder rung,
+    // and corporation doctrine fits keep their own modules (still shown
+    // in pure Tech I form by fittingOf).
+    const isCustomDoctrine = node.laneId.startsWith(CUSTOM_LANE_ID) && node.customKind === "doctrine";
+    const master = isCustomDoctrine ? null
+      : attempt(() => resolver?.getMasterFitByNodeKey?.(node.key), null)
+        || attempt(() => resolver?.getMasterFitForHull?.(node.specId, node.typeID, {
+          doctrine: node.rung && node.rung.weaponDoctrine,
+          branch: node.rung && node.rung.miningBranch,
+          capitalBranch: node.rung && node.rung.capitalBranch,
+          raceID: node.rung && node.rung.raceID,
+        }), null);
+    const displayRung = master
+      || (node.laneId.startsWith(CUSTOM_LANE_ID) && node.customKind !== "doctrine"
+        ? (standardRungFor(node) || node.rung) : node.rung);
     node.fitting = fittingOf(displayRung);
   }
   for (const node of nodes) {
@@ -609,10 +620,11 @@ function laneOfNode(graph, node) {
 
 function attributePilot(graph, nodesByType, pilot) {
   const candidates = (nodesByType.get(pilot.shipTypeID) || []).filter((node) => {
-    // The union custom lane only counts for corporations that own the hull there.
-    if (node.laneId !== CUSTOM_LANE_ID) return true;
+    // A corporation's custom lane only counts for that corporation's pilots.
+    if (!node.laneId.startsWith(CUSTOM_LANE_ID)) return true;
     const owned = graph.customByCorp.get(pilot.corporationID);
-    return Boolean(owned && owned.has(node.typeID));
+    return Boolean(owned && owned.has(node.typeID)
+      && node.laneId === `${CUSTOM_LANE_ID}-${pilot.corporationID}`);
   });
   if (!candidates.length) return null;
   const specialtySpec = {
@@ -627,7 +639,7 @@ function attributePilot(graph, nodesByType, pilot) {
     const order = (specIndex >= 0 ? specIndex : 99) * 0.01;
     if (!specialtySpec || !spec || spec.id !== specialtySpec) return 50 + order;
     let rank = 0;
-    if (node.laneId === CUSTOM_LANE_ID && (pilot.specialty === "security" || pilot.specialty === "sovereignty")) rank = -10;
+    if (node.laneId.startsWith(CUSTOM_LANE_ID) && (pilot.specialty === "security" || pilot.specialty === "sovereignty")) rank = -10;
     if (node.specId === "security" && laneId === `sec-${slug(doctrine)}`) rank = Math.min(rank, -5);
     if (node.specId === "piracy" && laneId === `pir-${slug(doctrine)}`) rank = Math.min(rank, -5);
     if (node.specId === "trade" && laneId === `trd-${raceName}`) rank = Math.min(rank, -5);
@@ -855,7 +867,7 @@ function buildModel(now) {
 
   return {
     generatedAt: new Date(now).toISOString(),
-    graph, pilots, corpIDs, corporations, pilotAgg, supplyByCorpType, unmappedPilotsList, hullTypes,
+    graph, pilots, corpIDs, corporations, pilotAgg, supplyByCorpType, unmappedPilotsList, hullTypes, waitingHullByCorpType,
   };
 }
 
@@ -1024,8 +1036,8 @@ function assemble(model, scopeCorpID) {
       };
     }
     const lanes = (spec.lanes || [])
-      .filter((lane) => lane.id !== CUSTOM_LANE_ID || scopeCorpID === 0
-        || (model.graph.customByCorp.get(scopeCorpID) || new Set()).size > 0)
+      .filter((lane) => !lane.id.startsWith(CUSTOM_LANE_ID) || scopeCorpID === 0
+        || lane.corporationID === scopeCorpID)
       .map(laneJson);
     // Pilots and readiness come from attribution (each pilot once); supply
     // totals deduplicate hulls shared inside the specialization.
@@ -1035,8 +1047,8 @@ function assemble(model, scopeCorpID) {
       for (const branch of spec.tree.branches) specNodeKeys.push(...branch.rungs);
     }
     for (const lane of spec.lanes || []) {
-      if (lane.id === CUSTOM_LANE_ID && scopeCorpID > 0
-        && !(model.graph.customByCorp.get(scopeCorpID) || new Set()).size) continue;
+      if (lane.id.startsWith(CUSTOM_LANE_ID) && scopeCorpID > 0
+        && lane.corporationID !== scopeCorpID) continue;
       specNodeKeys.push(...(lane.starters || []), ...lane.rungs, ...(lane.fork || []));
     }
     let pilots = 0;
@@ -1072,8 +1084,23 @@ function assemble(model, scopeCorpID) {
   }
   const unmappedPilots = [...unmappedScoped.values()].reduce((sum, count) => sum + count, 0);
   const allSupply = dedupedSupplyTotals(model, [...model.hullTypes], corpFilter);
+  // A doctrine-miss lock only matters to a corporation that flies, demands
+  // or is waiting on that hull; server-wide scope counts every lock.
+  const corpLockedTypes = scopeCorpID > 0 ? new Set() : null;
+  if (corpLockedTypes) {
+    const byType = model.supplyByCorpType.get(scopeCorpID) || new Map();
+    for (const [typeID, supply] of byType) if (supply.demand > 0) corpLockedTypes.add(typeID);
+    for (const node of model.graph.nodes) {
+      if (sumAgg(model, node.key, new Set([scopeCorpID])).pilots > 0) corpLockedTypes.add(node.typeID);
+    }
+    for (const key of model.waitingHullByCorpType?.keys() || []) {
+      const [corpKey, typeKey] = String(key).split(":");
+      if (positive(corpKey) === scopeCorpID) corpLockedTypes.add(positive(typeKey));
+    }
+  }
   let lockedHulls = 0;
   for (const typeID of model.hullTypes) {
+    if (corpLockedTypes && !corpLockedTypes.has(typeID)) continue;
     const miss = attempt(() => deps.doctrineMiss().getHullMissStatus(typeID, Date.parse(model.generatedAt) || Date.now()), null);
     if (miss && miss.locked === true) lockedHulls += 1;
   }

@@ -423,7 +423,7 @@ function renderDrawer() {
     <td class="num">${row.shortage > 0 ? `<span style="color:var(--bad-text);font-weight:600">-${num(row.shortage)}</span>` : `<span class="muted">${num(row.stock)}</span>`}</td>
   </tr>`).join("");
   root.innerHTML = `<div class="drawer-backdrop" data-roadmap-close></div>
-    <aside class="drawer" role="dialog" aria-label="${esc(node.name)} details">
+    <aside class="drawer" role="dialog" tabindex="-1" aria-label="${esc(node.name)} details">
       <div class="drawer-head">
         <strong>${esc(spec.label)} · ${esc(laneTitle)}</strong>
         <button type="button" class="close" data-roadmap-close aria-label="Close">${icon("close", { size: 18 })}</button>
