@@ -8773,9 +8773,14 @@ function boardBestOwnedHaulerShip(bot, options = {}) {
   const character = getCharacterRecord(bot.characterID) || {};
   const stationID = normalizePositiveInteger(character.stationID || character.structureID);
   if (!stationID) return false;
-  const haulerIDs = require("./playerBotTransportHulls").HAULER_TYPE_IDS || [657];
-  const currentHull = normalizePositiveInteger(character.shipTypeID);
   const requiredVolume = Number(options.requiredVolume) || 0;
+  const transportHulls = require("./playerBotTransportHulls");
+  // A package too big for every standard hauler (e.g. a structure hull) may
+  // need a freighter/jump freighter the pilot already owns.
+  const haulerIDs = requiredVolume > 0
+    ? [...(transportHulls.HAULER_TYPE_IDS || []), ...(transportHulls.SUPER_HAULER_TYPE_IDS || [])]
+    : (transportHulls.HAULER_TYPE_IDS || [657]);
+  const currentHull = normalizePositiveInteger(character.shipTypeID);
   if (haulerIDs.includes(currentHull)) {
     if (!(requiredVolume > 0)) return false;
     // Already in a hauler, but too small for the package being carried:
