@@ -365,6 +365,14 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       sendJson(response, 200, require("./playerBotCargoViewRuntime").corpHangars(url.searchParams.get("corporationID")));
       return;
     }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/ship-roadmap") {
+      const startedAt = performance.now();
+      const corporationID = Math.trunc(Number(url.searchParams.get("corporationID")) || 0);
+      const data = require("./playerBotShipRoadmapRuntime").getSnapshot({ corporationID });
+      telemetry.recordWork("dashboard.ship-roadmap", performance.now() - startedAt);
+      sendJson(response, 200, data);
+      return;
+    }
     // A corporation's own ship fits by role, and any brain suggestion waiting.
     if (request.method === "GET" && url.pathname === "/v1/dashboard/ship-fits") {
       sendJson(response, 200, require("./playerBotCorpDoctrineRuntime").describe(url.searchParams.get("corporationID")));
@@ -373,6 +381,7 @@ function createPlayerBotAddonApiRuntime(options = {}) {
     if (request.method === "POST" && url.pathname === "/v1/dashboard/ship-fits") {
       const body = await readBody(request);
       const result = require("./playerBotCorpDoctrineRuntime").command(body || {});
+      try { require("./playerBotShipRoadmapRuntime").invalidate(); } catch (_) { /* roadmap not loaded yet */ }
       logger.info(`[PlayerBotsAddon] Dashboard ship fits ${String(body && body.action).slice(0, 12)} corp=${Number(body && body.corporationID) || 0} role=${String(body && body.role).slice(0, 16)}: ${String(result.message || "").slice(0, 160)}`);
       sendJson(response, result.success ? 200 : 400, result);
       return;
@@ -477,6 +486,9 @@ function createPlayerBotAddonApiRuntime(options = {}) {
     if (request.method === "POST" && url.pathname === "/v1/dashboard/corp-command") {
       const body = await readBody(request);
       const result = corpCommands.runCorporationCommand(body.corporationID, body.action, body.args || {});
+      if (String(body.action || "").startsWith("industry-queue-") || body.action === "ships-set" || body.action === "ships-clear") {
+        try { require("./playerBotShipRoadmapRuntime").invalidate(); } catch (_) { /* roadmap not loaded yet */ }
+      }
       if (typeof dashboard.invalidate === "function") dashboard.invalidate();
       logger.info(`[PlayerBotsAddon] Dashboard corporation order ${String(body.action).slice(0, 20)} corp=${Number(body.corporationID) || 0}: ${String(result.message || "").slice(0, 160)}`);
       sendJson(response, result.success ? 200 : 400, result);

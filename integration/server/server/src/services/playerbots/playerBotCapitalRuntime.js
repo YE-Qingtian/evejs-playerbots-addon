@@ -276,6 +276,7 @@ function capitalRung(kind) {
   const catalog = deps.catalog();
   const index = catalog._testing.index();
   let found = null;
+  let fallbackFound = null;
   for (const group of KINDS[kind].groups) {
     for (const entry of (index.get(group) || []).slice(0, 60)) {
       const rung = catalog._testing.rungFor(entry.index, 5, "trade");
@@ -284,11 +285,18 @@ function capitalRung(kind) {
       const fighters = kind === "carrier" || kind === "super";
       if (!fighters && !KINDS[kind].module.test(names)) continue;
       if (fighters && !(rung.fighterTypeIDs || []).length) continue;
+      if (!fallbackFound) fallbackFound = rung;
+      // Prefer a buildable Empire hull over a faction one (Revelation Navy
+      // Issue, Molok): corporations cannot manufacture faction capitals.
+      let plainHull = false;
+      try { plainHull = catalog._testing.plainTech?.(rung.hullTypeID) === true; } catch (_) { plainHull = false; }
+      if (!plainHull) continue;
       found = rung;
       break;
     }
     if (found) break;
   }
+  found = found || fallbackFound;
   if (found) {
     const race = positive((deps.registry().resolveItemByTypeID(positive(found.hullTypeID)) || {}).raceID);
     const fuel = FUEL_BY_RACE[race];
@@ -498,12 +506,27 @@ let cynoFit = null;
 function cynoRung() {
   if (cynoFit) return cynoFit;
   const id = (name) => { try { const hit = deps.registry().resolveItemByName(name, { exactOnly: true }); return hit && hit.success ? positive(hit.match.typeID) : 0; } catch (_) { return 0; } };
-  const hull = id("Atron");
-  const generator = id("Cynosural Field Generator I");
+  // A Venture with an Industrial Cynosural Field Generator: the frigate
+  // generator fits only Force Recon/Black Ops/HIC hulls, and a frigate
+  // cannot carry enough ozone for a beacon.
+  const hull = id("Venture");
+  const generator = id("Industrial Cynosural Field Generator");
   const ozone = id("Liquid Ozone");
   if (!hull || !generator) return null;
-  cynoFit = Object.freeze({ name: "Atron (cyno frigate)", hullTypeID: hull, moduleTypeIDs: [generator], droneTypeIDs: [],
-    cargoTypeIDs: [], fitCargoPlan: ozone ? [{ typeID: ozone, quantity: 500 }] : [], maxSiteDifficulty: 1 });
+  const cargohold = id("Expanded Cargohold I");
+  const rig = id("Small Cargohold Optimization I");
+  const fitSlotPlan = [
+    [cargohold, 11, "low"],
+    [id("1MN Afterburner I"), 19, "med"],
+    [id("Medium Shield Extender I"), 20, "med"],
+    [id("Multispectrum Shield Hardener I"), 21, "med"],
+    [generator, 27, "high"],
+    [rig, 92, "rig"], [rig, 93, "rig"], [rig, 94, "rig"],
+  ].filter(([typeID]) => typeID > 0).map(([typeID, flagID, family]) => ({ typeID, flagID, family }));
+  cynoFit = Object.freeze({ name: "Venture (cyno industrial)", hullTypeID: hull,
+    moduleTypeIDs: fitSlotPlan.map((slot) => slot.typeID), droneTypeIDs: [],
+    cargoTypeIDs: [], fitSlotPlan,
+    fitCargoPlan: ozone ? [{ typeID: ozone, quantity: 200 }] : [], maxSiteDifficulty: 1 });
   return cynoFit;
 }
 

@@ -412,7 +412,7 @@ function start(bot, assignment) {
   const issued = assignment && assignment.issued;
   if (!issued || !issued.rung) return { success: false, message: "Nothing was issued." };
   const role = assignment.role === "piracy" ? "piracy" : "security";
-  return deps.operations().startSeededShipUpgrade(bot.characterName, role, { ...issued.rung, name: String(issued.rung.name || "corporation ship") }, issued.stationID);
+  return deps.operations().startSeededShipUpgrade(bot.characterName, role, { ...issued.rung, name: String(issued.rung.name || "corporation ship") }, issued.stationID, { corporationKit: true });
 }
 
 function status() {
