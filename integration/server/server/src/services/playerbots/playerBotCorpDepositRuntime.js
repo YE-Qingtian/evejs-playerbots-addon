@@ -286,9 +286,10 @@ function decorateOperation(operation, bot) {
   }
   if (operation.kind === "mine") {
     operation.sell = false;
-    // Local HQ mining delivers raw ore to corp hangars for batch reprocessing settlement,
-    // unless an active industry chain explicitly requests refined minerals.
-    operation.refine = !require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corporationID) && Boolean(industryWants);
+    // Miners refine at the port before handing ore over (the mining refine
+    // stage, retried at the depot below when the home port cannot reprocess).
+    // Player corporations included: their structures may still refine.
+    operation.refine = true;
   } else {
     operation.marketStationID = depot.stationID;
     operation.homeStationID = depot.stationID;
@@ -451,6 +452,52 @@ function stageMiningPickup(operation, stacks, stationID, kit) {
   return moved;
 }
 
+// Refine whatever ore is still raw when the miner reaches the depot: the
+// home port may have no reprocessing service (a structure without the
+// module), in which case the ore rides along unrefined and is refined here,
+// before it is handed to the corporation hangar.
+async function refineOreAtDepot(operation, bot, kit, depotID) {
+  const inventory = kit.inventory;
+  const registry = state.deps.registry();
+  const oreStacks = inventory.listHangar(bot, depotID)
+    .filter((item) => Number(registry.resolveItemByTypeID(Number(item.typeID))?.categoryID) === 25);
+  if (!oreStacks.length) return;
+  const before = {};
+  for (const item of inventory.listHangar(bot, depotID)) {
+    before[String(item.typeID)] = (before[String(item.typeID)] || 0) + inventory.unitsOf(item);
+  }
+  let result;
+  try {
+    const actor = require("./playerBotSpaceRuntime").getActorSession(bot);
+    const villager = require("./playerBotVillagerEconomyRuntime").enabled?.() === true;
+    result = await require("../reprocessing/reprocessingRuntime").reprocessItems(actor, {
+      fullOreYield: !villager,
+      itemIDs: oreStacks.map((item) => Number(item.itemID)),
+      fromLocationID: depotID,
+    });
+  } catch (error) {
+    kit.record(operation, `Reprocessing at the depot did not complete: ${String(error && error.message || error).slice(0, 160)}`);
+    return;
+  }
+  if (result && result.success === false) {
+    kit.record(operation, `Reprocessing at the depot did not complete: ${result.errorMsg || "REPROCESSING_FAILED"}`);
+    return;
+  }
+  const refined = {};
+  for (const item of inventory.listHangar(bot, depotID)) {
+    if (Number(registry.resolveItemByTypeID(Number(item.typeID))?.categoryID) !== 4) continue;
+    const gained = inventory.unitsOf(item) - (Number(before[String(item.typeID)]) || 0);
+    if (gained > 0) refined[String(item.typeID)] = (refined[String(item.typeID)] || 0) + gained;
+  }
+  operation.mineralsRefined ||= {};
+  for (const [typeID, units] of Object.entries(refined)) {
+    operation.mineralsRefined[typeID] = (Number(operation.mineralsRefined[typeID]) || 0) + units;
+  }
+  if (Object.keys(refined).length) {
+    kit.record(operation, `Reprocessed ore at headquarters ${depotID} before deposit; minerals ${JSON.stringify(refined)}.`);
+  }
+}
+
 async function advance(operation, bot, kit) {
   const inventory = kit.inventory;
   const depotID = positive(operation.depositStationID);
@@ -463,6 +510,7 @@ async function advance(operation, bot, kit) {
 
   if (dockedAt === depotID) {
     if (carried.length) inventory.unloadCargo(bot);
+    if (operation.kind === "mine" && operation.refine) await refineOreAtDepot(operation, bot, kit, depotID);
     let prepared = null;
     if (getSettings(corporationID).target === "hangar") {
       try {

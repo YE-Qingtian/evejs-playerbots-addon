@@ -2604,7 +2604,12 @@ async function advanceMining(operation, bot) {
     return { delayMs: STEP_DELAY_MS };
   }
   if (operation.stage === "refine") {
-    if (!operation.depositToCorporation) {
+    // Miners refine at the home port before handing output over: depositing
+    // miners used to skip this, so raw ore piles reached the corporation
+    // hangar and sat unrefined while industry bought minerals on the market.
+    // The corp-deposit stage retries at the depot for structures whose home
+    // port has no reprocessing service.
+    if (operation.refine) {
       const refined = await refineOreInHangar(operation, bot);
       if (refined.error) record(operation, `Reprocessing did not complete: ${refined.error}`);
     }
@@ -2713,8 +2718,11 @@ async function refineOreInHangar(operation, bot) {
   }
   let result;
   try {
+    // Villager-economy refining pays the pilot's trained yield, matching the
+    // corporation refinement quotations; the legacy personal path pays full.
+    const villager = require("./playerBotVillagerEconomyRuntime").enabled?.() === true;
     result = await reprocessing.reprocessItems(session, {
-      fullOreYield: true,
+      fullOreYield: !villager,
       itemIDs: oreStacks.map((item) => Number(item.itemID)),
       fromLocationID: operation.homeStationID,
     });
