@@ -506,8 +506,8 @@
     "server/src/services/playerbots/data/bot-progression-fits.json": {
       "baseSha256": null,
       "subsystem": "playerbots-core",
-      "sourceSha256": "b4de873abcc03763078e8f721d2b40e7443ff0bc46214f7f6919ce45b588e8a7",
-      "overlaySha256": "b4de873abcc03763078e8f721d2b40e7443ff0bc46214f7f6919ce45b588e8a7"
+      "sourceSha256": "383f4291a85e7e8da55a7ab9aa53874d4e3b8b4667f0f2e1675e9c67a4a28618",
+      "overlaySha256": "383f4291a85e7e8da55a7ab9aa53874d4e3b8b4667f0f2e1675e9c67a4a28618"
     },
     "server/src/services/playerbots/data/villager-v2-prices.json": {
       "baseSha256": null,
