@@ -945,11 +945,22 @@ function selectPilotLadder(resolvedLadder, bot, role, currentHullTypeID, options
       }
       return r.miningBranch === preferredBranch;
     }).sort((a, b) => (Number(a.miningTier) || 0) - (Number(b.miningTier) || 0))
-      .map((r) => applyBankrollReserve(r, bot, role));
+      .map((r) => {
+        // The fleet branch flies the reviewed progression fits when the
+        // resolved ladder carries them (fitSlotPlan, exact slot flags).
+        const reviewed = r.miningBranch === "fleet"
+          ? resolvedLadder.find((fit) => fit.hullTypeID === r.hullTypeID && fit.progressionFit)
+          : null;
+        const rung = reviewed ? {
+          ...r, ...reviewed, minBalance: r.minBalance, minEarnedProfit: r.minEarnedProfit,
+          droneDamageTypeByID: buildDroneDamageMap(reviewed.droneTypeIDs || [], []),
+        } : r;
+        return applyBankrollReserve(rung, bot, role);
+      });
 
     if (!line.length) return resolvedLadder.filter((r) => !r.smartAiRung);
     if (currentExisting && !line.some((r) => Number(r.hullTypeID) === currentHull)) {
-      const curTier = Number(currentExisting.miningTier) || (currentHull === T.procurer ? 2 : 1);
+      const curTier = Number(currentExisting.miningTier || currentExisting.tier) || (currentHull === T.procurer ? 2 : 1);
       return [currentExisting, ...line.filter((r) => (Number(r.miningTier) || 1) > curTier)];
     }
     return line;

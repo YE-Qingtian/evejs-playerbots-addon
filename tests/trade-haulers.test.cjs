@@ -42,6 +42,7 @@ function ladder(characters) {
     require: (id) => {
       if (id === "../inventory/itemStore") return { listCharacterItems: () => [], ITEM_FLAGS: { CARGO_HOLD: 5, DRONE_BAY: 87 } };
       if (id === "../fitting/liveFittingState") return { isEffectivelyOnlineModule: () => true };
+      if (id === "./playerBotFitResolver") return { getRungs: () => [] };
       throw new Error(`Unexpected dependency: ${id}`);
     },
     getInventory: () => ({ unitsOf: () => 1 }),

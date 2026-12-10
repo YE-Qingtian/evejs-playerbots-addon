@@ -503,6 +503,12 @@
       "overlaySha256": "6a3e67c0ebd485b4824561fd02923b81fc1b1f1820624c5ce861b705482e3c59",
       "subsystem": "planetary"
     },
+    "server/src/services/playerbots/data/bot-progression-fits.json": {
+      "baseSha256": null,
+      "subsystem": "playerbots-core",
+      "sourceSha256": "67d4e89908549e471bbd39a3d396927f30677725358f5348e8149617b02febe5",
+      "overlaySha256": "67d4e89908549e471bbd39a3d396927f30677725358f5348e8149617b02febe5"
+    },
     "server/src/services/playerbots/playerBotAchievementsOff.js": {
       "baseSha256": null,
       "subsystem": "playerbots-core",
@@ -950,14 +956,20 @@
     "server/src/services/playerbots/playerBotFitProgression.js": {
       "baseSha256": null,
       "subsystem": "playerbots-core",
-      "sourceSha256": "599522cb8e5bc271f834c7292787b412f9d5d277d0afcf1b751b5041a4fc05e6",
-      "overlaySha256": "599522cb8e5bc271f834c7292787b412f9d5d277d0afcf1b751b5041a4fc05e6"
+      "sourceSha256": "9446eda091a75d9682d9ae09cf7ab4ce71d1263f1cd0bd4d7856d107905a0fef",
+      "overlaySha256": "9446eda091a75d9682d9ae09cf7ab4ce71d1263f1cd0bd4d7856d107905a0fef"
     },
     "server/src/services/playerbots/playerBotFitReadinessCache.js": {
       "baseSha256": null,
       "subsystem": "playerbots-core",
       "sourceSha256": "025d711a86211d80a27536e8269d4b4ed04c7f0875f32ffe1123497fbd80b671",
       "overlaySha256": "025d711a86211d80a27536e8269d4b4ed04c7f0875f32ffe1123497fbd80b671"
+    },
+    "server/src/services/playerbots/playerBotFitResolver.js": {
+      "baseSha256": null,
+      "subsystem": "playerbots-core",
+      "sourceSha256": "d4caeaa78ccb0c79c2d1783fcd550a8fa6dac3a76d5e3c8cac372aa300c56e06",
+      "overlaySha256": "d4caeaa78ccb0c79c2d1783fcd550a8fa6dac3a76d5e3c8cac372aa300c56e06"
     },
     "server/src/services/playerbots/playerBotFitResources.js": {
       "baseSha256": null,
@@ -1261,8 +1273,8 @@
     },
     "server/src/services/playerbots/playerBotOperationRuntime.js": {
       "baseSha256": null,
-      "sourceSha256": "f762e646cf99556047c8143afad328be9df0f4588225842c926db564b3f53dc6",
-      "overlaySha256": "f762e646cf99556047c8143afad328be9df0f4588225842c926db564b3f53dc6",
+      "sourceSha256": "9c2fc9ac1be23f1eb12356c6a32700795fed5e64e1bc6313d2c8dc4cbd0ac6db",
+      "overlaySha256": "9c2fc9ac1be23f1eb12356c6a32700795fed5e64e1bc6313d2c8dc4cbd0ac6db",
       "subsystem": "playerbots-core"
     },
     "server/src/services/playerbots/playerBotOpsSummary.js": {
