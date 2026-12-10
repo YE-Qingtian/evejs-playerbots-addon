@@ -50,6 +50,14 @@ test("miner defense: tank is shield and armour, hull damage caps it below the li
   assert.ok(defense.tankLeft({ conditionState: { shieldCharge: 1, armorDamage: 0, damage: 0.05 } }) < defense.FLEE_TANK);
 });
 
+test("miner defense: drone recall wait only while drones are out and inside the window", () => {
+  assert.equal(defense.shouldWaitForDroneRecall(1000, 2000, 2), true);
+  assert.equal(defense.shouldWaitForDroneRecall(1000, 2000, 0), false);
+  assert.equal(defense.shouldWaitForDroneRecall(0, 2000, 2), false);
+  assert.equal(defense.shouldWaitForDroneRecall(1000, 1000 + defense.DRONE_RECALL_WAIT_MS, 1), false);
+  assert.equal(defense.shouldWaitForDroneRecall(1000, 1000 + defense.DRONE_RECALL_WAIT_MS - 1, 1), true);
+});
+
 test("drones: launches combat drones only and recalls mining drones first; engages only combat drones", () => {
   const text = fs.readFileSync(path.join(dir, "playerBotCombatRuntime.js"), "utf8");
   assert.match(text, /NON_COMBAT_DRONE_GROUPS = new Set\(\[101, 1159, 640\]\)/);

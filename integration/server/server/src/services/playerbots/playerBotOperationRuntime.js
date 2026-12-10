@@ -1597,6 +1597,28 @@ function shouldWithdrawMinerWithoutEscort(state) {
     Number(state && state.shield) <= 0.3;
 }
 
+// After a fight the miner stays on grid until its combat drones have flown
+// home (bounded wait), instead of resuming at once and stranding them when
+// the ship next warps. Returns true when there is nothing left to wait for.
+async function recallCombatDronesAndWait(operation, bot, defense) {
+  const recalled = defense.recallCombatDrones(bot);
+  if (!recalled) { delete operation.droneRecallWaitStartedAtMs; return true; }
+  const now = Date.now();
+  if (!operation.droneRecallWaitStartedAtMs) operation.droneRecallWaitStartedAtMs = now;
+  let stillOut = recalled;
+  try {
+    const attached = getSpace().getActorSpace(bot);
+    stillOut = require("./playerBotCombatRuntime").getControlledCombatDrones(attached.scene, attached.entity.itemID).length;
+  } catch (_) { stillOut = recalled; }
+  if (!stillOut) { delete operation.droneRecallWaitStartedAtMs; return true; }
+  if (!defense.shouldWaitForDroneRecall(operation.droneRecallWaitStartedAtMs, now, stillOut)) {
+    delete operation.droneRecallWaitStartedAtMs;
+    record(operation, `${stillOut} combat drone(s) still out after the recall window; resuming without them.`);
+    return true;
+  }
+  return false;
+}
+
 async function advanceMining(operation, bot) {
   if (operation.stage === "corp-deposit") return require("./playerBotCorpDepositRuntime").advance(operation, bot, corpDepositKit());
   if (Number(operation.miningThreatPolicyVersion) !== 2) {
@@ -1643,8 +1665,11 @@ async function advanceMining(operation, bot) {
         attacker = attached && attached.scene && attached.scene.getEntityByID(threatID);
       } catch (_) { attached = null; }
       if (!attached || !attacker || attacker.destructionState === "destroying" || attacker.destroying === true) {
+        if (!(await recallCombatDronesAndWait(operation, bot, defense))) {
+          await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+          return { delayMs: 2_000 };
+        }
         delete operation.incomingThreat;
-        defense.recallCombatDrones(bot);
         record(operation, "The attacker is gone; combat drones recalled and the miner goes back to its ore.");
         await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
         return { delayMs: 3_000 };
@@ -1660,6 +1685,7 @@ async function advanceMining(operation, bot) {
         return { delayMs: STEP_DELAY_MS };
       }
       space.stopMining(bot);
+      delete operation.droneRecallWaitStartedAtMs;
       defense.engage(bot, threatID);
       return { delayMs: 2_000 };
     } else {
@@ -1673,6 +1699,10 @@ async function advanceMining(operation, bot) {
         // The normal mining state machine handles a ship that is already docked or recovering.
       }
       if (!attacker || attacker.destructionState === "destroying" || attacker.destroying === true) {
+        if (!(await recallCombatDronesAndWait(operation, bot, require("./playerBotMinerDefenseRuntime")))) {
+          await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+          return { delayMs: 2_000 };
+        }
         delete operation.incomingThreat;
         record(operation, "The hostile ship left the mining grid; the miner resumes its ore cycle.");
         await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
