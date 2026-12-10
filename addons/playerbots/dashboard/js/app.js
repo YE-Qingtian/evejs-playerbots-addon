@@ -28,11 +28,13 @@ import * as processes from "./view-processes.js";
 import * as settings from "./view-settings.js";
 import * as guide from "./view-guide.js";
 import * as freight from "./view-freight.js";
+import * as shipRoadmap from "./view-ship-roadmap.js";
 import { PAGE_TOPICS } from "./guide-content.js";
 
-const VIEWS = { freight, story, activity, corporations, industry, alliances, fleets, reputation, history, world, killmails, brain, economy, projects, director, performance, processes, settings, guide };
+const VIEWS = { freight, story, activity, corporations, industry, alliances, fleets, reputation, history, world, killmails, brain, economy, projects, director, performance, processes, settings, guide, "ship-roadmap": shipRoadmap };
 export const NAV = [
   { view: "activity", label: "Activity", icon: "activity", key: "a", group: "Monitor" },
+  { view: "ship-roadmap", label: "Ship roadmap", icon: "ship", key: "m", group: "Monitor" },
   { view: "world", label: "World", icon: "world", key: "w", group: "Monitor" },
   { view: "killmails", label: "Killmails", icon: "target", key: "k", group: "Monitor" },
   { view: "story", label: "Story", icon: "history", key: "y", group: "Monitor" },
@@ -54,7 +56,7 @@ export const NAV = [
 ];
 const TITLES = Object.fromEntries(NAV.map((item) => [item.view, item.label]));
 // Old hashes from earlier dashboards keep working.
-const ALIASES = { coordinator: "projects", help: "guide", docs: "guide", overview: "activity", pilots: "activity", operations: "history", priorities: "corporations", systems: "world", fleet: "fleets", karma: "reputation", alliance: "alliances", grievances: "reputation", wars: "reputation", territory: "world/territory", wormholes: "world/wormholes", wormhole: "world/wormholes", killboard: "killmails", kills: "killmails", ai: "brain", llm: "brain", chat: "brain", live: "processes", tree: "processes", news: "story", timeline: "story", cargo: "freight", haulers: "freight", convoys: "freight" };
+const ALIASES = { coordinator: "projects", help: "guide", docs: "guide", overview: "activity", pilots: "activity", operations: "history", priorities: "corporations", systems: "world", fleet: "fleets", karma: "reputation", alliance: "alliances", grievances: "reputation", wars: "reputation", territory: "world/territory", wormholes: "world/wormholes", wormhole: "world/wormholes", killboard: "killmails", kills: "killmails", ai: "brain", llm: "brain", chat: "brain", live: "processes", tree: "processes", news: "story", timeline: "story", cargo: "freight", haulers: "freight", convoys: "freight", roadmap: "ship-roadmap", ships: "ship-roadmap", ladders: "ship-roadmap", "ship-tree": "ship-roadmap" };
 const TREND_POINTS = 40;
 
 export const store = {

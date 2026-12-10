@@ -2629,6 +2629,17 @@ function matchingRoleRungs(bot, role, hullTypeID) {
   return candidates;
 }
 
+// The base ladders with every rung resolved to type IDs, for read-only
+// dashboards (the ship roadmap): the same resolved objects the upgrade
+// planner uses, so skill checks share their cache.
+function getBaseShipLadders() {
+  const ladders = {};
+  for (const [role, rungs] of Object.entries(SHIP_LADDER)) {
+    ladders[role] = rungs.map(resolveShipLadderRung).filter(Boolean);
+  }
+  return ladders;
+}
+
 function roleLadder(role, bot) {
   if (role === "exploration") {
     return [require("./playerBotExplorationFits").starterForRace(botRaceID(bot)), ...SHIP_LADDER.exploration]
@@ -9165,6 +9176,7 @@ module.exports = {
   startAllianceCourier,
   startAllianceFounding,
   startMining,
+  getBaseShipLadders,
   roleLadder,
   // The corporation market stocks what a rung's package needs.
   getUpgradePackageNeeds,

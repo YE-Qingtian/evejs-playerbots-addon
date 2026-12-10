@@ -35,4 +35,14 @@ function doctrineMissed(characterID, hullTypeID) {
   return Boolean(shared && Date.now() - shared.at < DOCTRINE_MISS_MS && shared.count >= 3);
 }
 
-module.exports = { noteDoctrineMiss, doctrineMissed, _testing: { reset: () => { doctrineMisses.clear(); lastSweepAt = 0; } } };
+// Read-only hull status for dashboards: how many pilots missed this hull on
+// the market inside the lock window, and whether everyone is kept off it.
+function getHullMissStatus(hullTypeID, now = Date.now()) {
+  const hull = Number(hullTypeID) || 0;
+  if (!hull) return { count: 0, locked: false, at: 0 };
+  const shared = doctrineMisses.get(String(hull));
+  if (!shared || now - shared.at >= DOCTRINE_MISS_MS) return { count: 0, locked: false, at: 0 };
+  return { count: shared.count, locked: shared.count >= 3, at: shared.at };
+}
+
+module.exports = { noteDoctrineMiss, doctrineMissed, getHullMissStatus, _testing: { reset: () => { doctrineMisses.clear(); lastSweepAt = 0; } } };

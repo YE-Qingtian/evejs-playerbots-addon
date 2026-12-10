@@ -38,6 +38,7 @@ export const GROUPS = [
 // in the top bar).
 export const PAGE_TOPICS = {
   activity: "activity",
+  "ship-roadmap": "ship-roadmap",
   corporations: "corporations",
   industry: "industry",
   fleets: "fleet-duty",
@@ -84,12 +85,12 @@ export const TOPICS = [
     keywords: "dashboard layout menu navigation search command palette ctrl k shortcuts keyboard live refresh pause notifications bell watch panel pin pinned export csv download theme dark light white black mode",
     body: () => [
       h("The menu"),
-      p("The menu on the left is grouped by what you are doing: <strong>Monitor</strong> (Activity, World, Killmails, History, Brain, War economy, Director, Performance, Processes), <strong>Manage</strong> (Corporations, Alliances, Fleets, Reputation, Settings) and <strong>Help</strong> (this Guide). Each entry has its own icon; on narrow windows the menu shrinks to icons only, and on a phone it moves to the bottom of the screen."),
+      p("The menu on the left is grouped by what you are doing: <strong>Monitor</strong> (Activity, Ship roadmap, World, Killmails, History, Brain, War economy, Director, Performance, Processes), <strong>Manage</strong> (Corporations, Alliances, Fleets, Reputation, Settings) and <strong>Help</strong> (this Guide). Each entry has its own icon; on narrow windows the menu shrinks to icons only, and on a phone it moves to the bottom of the screen."),
       h("Search everything"),
       p("Press <kbd>Ctrl</kbd> <kbd>K</kbd> (or <kbd>/</kbd>, or click <strong>Search</strong> in the menu) to open one search box for pilots by name or ID, corporations by name or ticker, pages, guide topics and dashboard commands. Use the arrow keys and <kbd>Enter</kbd>. With nothing typed it shows the pilots and corporations you opened recently."),
       h("Keyboard shortcuts"),
       table(["Keys", "What they do"], [
-        ["<kbd>G</kbd> then a letter", "Go to a page: <kbd>A</kbd> Activity, <kbd>W</kbd> World, <kbd>K</kbd> Killmails, <kbd>H</kbd> History, <kbd>B</kbd> Brain, <kbd>E</kbd> War economy, <kbd>D</kbd> Director, <kbd>P</kbd> Performance, <kbd>O</kbd> Processes, <kbd>C</kbd> Corporations, <kbd>N</kbd> Alliances, <kbd>F</kbd> Fleets, <kbd>R</kbd> Reputation, <kbd>S</kbd> Settings, <kbd>G</kbd> Guide."],
+        ["<kbd>G</kbd> then a letter", "Go to a page: <kbd>A</kbd> Activity, <kbd>M</kbd> Ship roadmap, <kbd>W</kbd> World, <kbd>K</kbd> Killmails, <kbd>H</kbd> History, <kbd>B</kbd> Brain, <kbd>E</kbd> War economy, <kbd>D</kbd> Director, <kbd>P</kbd> Performance, <kbd>O</kbd> Processes, <kbd>C</kbd> Corporations, <kbd>N</kbd> Alliances, <kbd>F</kbd> Fleets, <kbd>R</kbd> Reputation, <kbd>S</kbd> Settings, <kbd>G</kbd> Guide."],
         ["<kbd>R</kbd>", "Refresh the page now."],
         ["<kbd>L</kbd>", "Pause or resume live updates."],
         ["<kbd>W</kbd>", "Show or hide the watch panel."],
@@ -244,6 +245,30 @@ export const TOPICS = [
       p("Click <strong>Details</strong> on a row for a plain summary: who, what, where, ship, ISK in and out, the last step and any error, followed by the full step timeline. The raw record is folded underneath for troubleshooting."),
       goes(go("#history", "Open History")),
       tip("A job that stopped in <em>review</em> did not finish a purchase or sale cleanly. Check the pilot's wallet and hangar before retrying it."),
+    ].join(""),
+  },
+  {
+    id: "ship-roadmap",
+    group: "watch",
+    title: "Ship roadmap",
+    summary: "Every ship ladder the bots climb: who flies each hull, who is skill-ready for the next, and what industry is short of.",
+    keywords: "ship roadmap ladder progression hull upgrade skill ready training production queue shortage industry doctrine capital mining venture trade hauler freighter piracy exploration logistics corporation scope",
+    body: () => [
+      p("The Ship roadmap page shows <strong>every progression lane</strong> the pilots climb, from a rookie Tristan or Venture to capitals, jump freighters and the Stratios. The lanes are the real ones the server uses: the five security weapon doctrines with their Tier 8 carrier/dreadnought fork, the four mining branches off the Venture, racial hauler lines, piracy tackle lines, exploration frigates converging on the Sisters ships, and the logistics and sovereignty hulls."),
+      h("All server or one corporation"),
+      p("The cards at the top switch scope: <strong>All server</strong> adds every bot corporation together, and picking a corporation (or opening <code>#ship-roadmap/&lt;corporationID&gt;</code>) narrows every number to its pilots and hangars. The choice is remembered in this browser. In the all-server view, the breakdown table at the bottom compares corporations and names each one's worst hull shortage."),
+      h("Reading a hull card"),
+      list([
+        "<strong>Flying</strong> counts pilots currently in that hull on the lane that matches their specialty. A hull flown by several lanes (a Tristan can be a security, piracy or sovereignty ship) is counted once, where the pilot belongs.",
+        "<strong>↑ Ready</strong> counts those pilots who already meet <em>every</em> skill for the next rung today. It is strict on purpose: a pilot the ship-readiness top-up could rescue at buy time still shows as in training here.",
+        "<strong>Build</strong> is hulls in running or claimed factory jobs; <strong>Queue</strong> is hulls waiting in the corporation's build queue or its plan.",
+        "<strong>Short</strong> is unmet hull demand: the corporation's stock target and doctrine targets minus hangar stock and hulls already building. <strong>Stock</strong> is packaged hulls in the corporation hangars.",
+        "A red <strong>market miss lock</strong> means three or more pilots failed to buy that hull within 12 hours, so doctrine buying pauses for it.",
+      ]),
+      h("The hull panel"),
+      p("Click any hull card for the detail panel: the hull's standard Tech I fitting template by slot, how many of its flying pilots are upgrading right now, ready but saving the ISK reserve, or ready but waiting on a hull, plus production, queue, stock and shortage for this scope and the per-corporation breakdown. From there you can <strong>queue hulls into industry</strong>: in the all-server view, pick which corporation builds them (the panel starts on the corporation with the largest shortage of that hull)."),
+      note("Pilots flying ships that are not a named lane node — community fits, starter ships, escape capsules — are listed under “Other hulls not on a roadmap lane” so the pilot totals always reconcile with the roster."),
+      goes(go("#ship-roadmap", "Open Ship roadmap"), go("#industry", "Open Industry"), go("#corporations", "Open Corporations")),
     ].join(""),
   },
   {
