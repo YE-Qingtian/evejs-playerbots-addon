@@ -1,4 +1,8 @@
-FROM evejs-local:villager-covetor-fit
+# The covetor-fit base image was retired in the 2026-12 cleanup; the
+# villager9-ironman image is the cumulative custom image (official base +
+# every COPY layer below). Building re-applies the COPY list on top of it,
+# which is idempotent — the same overlay pattern as Dockerfile.buyback-overlay.
+FROM evejs-local:villager9-ironman
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/chat/chatCommands.js /app/server/src/services/chat/chatCommands.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotFitReadinessCache.js /app/server/src/services/playerbots/playerBotFitReadinessCache.js
 COPY --chown=node:node villager-new-save-work/integration/server/server/src/services/playerbots/playerBotHomeBaseRuntime.js /app/server/src/services/playerbots/playerBotHomeBaseRuntime.js

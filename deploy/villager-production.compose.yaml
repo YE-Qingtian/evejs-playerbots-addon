@@ -2,7 +2,7 @@ name: evejs-villager
 
 services:
   server:
-    image: evejs-local:villager-post-roadmap
+    image: evejs-local:villager9-ironman
     command: ["server"]
     restart: unless-stopped
     env_file:
@@ -57,7 +57,7 @@ services:
     stop_grace_period: 30s
 
   dashboard:
-    image: evejs-local:villager-dashboard-post-roadmap
+    image: evejs-local:villager-dashboard-ship-roadmap
     entrypoint: ["node", "/app/addons/playerbots/index.js"]
     restart: unless-stopped
     env_file:
