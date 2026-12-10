@@ -1980,7 +1980,11 @@ function chooseAssignment(bot, options = {}) {
   const structuresEnabled = isAutonomousStructuresEnabled();
   const headquartersStructure = options.headquartersStructure || null;
   const packageItem = !combatJob && structuresEnabled ? structureRuntime.findStructurePackage(bot, {
-    claimWarehouse: options.prioritizeHeadquarters === true || options.prioritizeCorporationStructure === true,
+    // A corporation with no dockable structure yet must be able to claim its
+    // stockpiled hull+core for its first deployment too; the headquarters
+    // priority flags only cover corporations that already own a structure.
+    claimWarehouse: options.prioritizeHeadquarters === true || options.prioritizeCorporationStructure === true ||
+      structureRuntime.isMissingCorporationHeadquarters?.(bot) === true,
   }) : null;
   let packageFits = Boolean(packageItem && structureRuntime.canCarryStructurePackage(bot, packageItem));
   if (packageItem && !packageFits && typeof operations.boardBestOwnedHaulerShip === "function") {
