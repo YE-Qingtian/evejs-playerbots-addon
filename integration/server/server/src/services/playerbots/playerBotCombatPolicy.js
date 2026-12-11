@@ -38,7 +38,7 @@ function isPirateNpc(entity) {
   return Boolean(factionKey && pirateFactionPolicy.isSupportedLocalPirateFactionKey(factionKey));
 }
 
-function countNearbyPirateNpcs(entities, origin, radiusMeters, onVisible) {
+function countNearbyPirateNpcs(entities, origin, radiusMeters) {
   const radius = Number(radiusMeters);
   if (!origin || !Number.isFinite(radius) || radius < 0) return 0;
   const originX = Number(origin.x);
@@ -53,10 +53,7 @@ function countNearbyPirateNpcs(entities, origin, radiusMeters, onVisible) {
     const dz = Number(entity.position.z) - originZ;
     if (![dx, dy, dz].every(Number.isFinite)) continue;
     const surfaceDistance = Math.max(0, Math.hypot(dx, dy, dz) - Math.max(0, Number(entity.radius) || 0));
-    if (surfaceDistance <= radius) {
-      count += 1;
-      if (onVisible) onVisible(entity);
-    }
+    if (surfaceDistance <= radius) count += 1;
   }
   return count;
 }
@@ -207,25 +204,7 @@ function selectCombatTarget(entities = [], mode = "security", context = {}) {
   })[0] || null;
 }
 
-function isPveAnomaly(operation) {
-  return operation.mode === "security" && Boolean(operation.siteInstanceID) &&
-    !operation.miningEscortGroupKey && !operation.defensiveTargetID;
-}
-
-
-function isPveEncounterNpc(operation, attacker) {
-  const instanceID = positiveID(attacker?.dungeonSiteInstanceID);
-  if (!instanceID || attacker.session || (attacker.nativeNpc !== true && attacker.npcEntityType !== "npc") ||
-      !operation || !["active", "holding"].includes(operation.status)) return false;
-  if (operation.kind === "combat" && isPveAnomaly(operation)) {
-    return Number(operation.siteInstanceID) === instanceID && ["to-anomaly", "site-engage", "loot", "site-loot"].includes(operation.stage);
-  }
-  return operation.kind === "agent-mission" && operation.missionKind === "security" &&
-    Number(operation.instanceID) === instanceID && ["site", "objective", "withdraw", "turn-in"].includes(operation.stage);
-}
 module.exports = {
-  isPveAnomaly,
-  isPveEncounterNpc,
   isEligibleGateCampTarget,
   isEligiblePiracyTarget,
   isEligibleDefensiveTarget,

@@ -41,9 +41,6 @@ function isActiveNullsecStructure(structure, systemID) {
   if (!corporation || corporation.deleted || corporation.isNPC === true) return false;
   const system = require("../../space/worldData").getSolarSystemByID(positiveID(systemID));
   if (!system || !require("../sovereignty/sovSystemRules").isSovereigntyClaimableSolarSystem(system)) return false;
-  try {
-    if (!require("./playerBotRegionPolicy").isSystemAllowed(positiveID(systemID), require("../../space/worldData"))) return false;
-  } catch (_) { /* no region policy */ }
   const structureConstants = require("../structure/structureConstants");
   const state = Number(structure.state);
   return Number.isSafeInteger(state) && state !== structureConstants.STRUCTURE_STATE.UNKNOWN &&

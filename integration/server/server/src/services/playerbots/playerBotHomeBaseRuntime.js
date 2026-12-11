@@ -5,13 +5,14 @@
 // bots build, fuel and prioritise. In order:
 //   1. a structure chosen with "/bots corp hq set";
 //   2. the corporation's own structure marked as its headquarters;
-//   3. an NPC station chosen with "/bots corp hq set", or the corporation's
-//      registered headquarters station.
+//   3. an NPC station chosen with "/bots corp hq set", for a corporation
+//      with no headquarters structure.
 // A corporation with none of these has no home and its pilots roam as before.
 // A bot that finishes a job further than the home range from its
 // headquarters flies home before taking the next one, so the searches for
-// belts, anomalies, planets and agents start from home. Mining always bases at
-// the headquarters or its nearest eligible belt station when a home is known.
+// belts, anomalies, planets and agents start from home. Mining is based at
+// the headquarters itself, or at the nearest station with belts. A range of 0
+// turns all of this off.
 
 const HOME_CACHE_MS = 60_000;
 const ROUTE_CACHE_MS = 10 * 60 * 1000;
@@ -107,11 +108,7 @@ function resolveHome(corporationID) {
   if (saved && saved.kind === "structure") return saved;
   const marked = markedHeadquarters(corporationID);
   if (marked && marked.systemID) return marked;
-  if (saved) return saved;
-  const headquarters = deps.corpCommands().getHeadquarters(corporationID);
-  return headquarters && !headquarters.error
-    ? describeStation(positive(headquarters.stationID), "corporation")
-    : null;
+  return saved;
 }
 
 // The headquarters bots of this corporation call home, or null.
@@ -170,54 +167,19 @@ function distanceFromHome(bot) {
 
 // A docked bot with no job, further from home than the range, flies home.
 // Returns the relocation assignment, or null.
-function securityRangeJumps() {
-  try {
-    const value = Number(deps.configuration().getSettings().securityRangeJumps);
-    return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 2;
-  } catch {
-    return 2;
-  }
-}
-
-function securityHome(bot) {
-  return bot?.specialty === "security" ? getHomeBase(corporationOf(bot)) : null;
-}
-
-function chooseReturnHome(bot, toHeadquarters = false) {
-  if (!bot) return null;
+function chooseReturnHome(bot) {
+  if (!bot || ROAMING_SPECIALTIES.has(String(bot.specialty || "").toLowerCase())) return null;
+  const distance = distanceFromHome(bot);
+  if (!distance || !Number.isFinite(distance.hops) || distance.hops <= distance.range) return null;
   const character = readCharacterRecord(positive(bot.characterID));
-  const world = deps.worldData();
-  let outsideAllowedRegion = false;
-  try {
-    const regionPolicy = require("./playerBotRegionPolicy");
-    const currentSystemID = positive(character.solarSystemID);
-    if (currentSystemID && regionPolicy.isConvergenceActiveForWorld(world) &&
-        !regionPolicy.isSystemAllowed(currentSystemID, world)) {
-      outsideAllowedRegion = true;
-    }
-  } catch (_) {
-    outsideAllowedRegion = false;
-  }
-  if (!outsideAllowedRegion && ROAMING_SPECIALTIES.has(String(bot.specialty || "").toLowerCase())) return null;
-  const guardHome = securityHome(bot);
-  const distance = guardHome ? {
-    home: guardHome,
-    hops: jumpsBetween(character.solarSystemID, guardHome.systemID),
-    range: securityRangeJumps(),
-  } : distanceFromHome(bot);
-  if (!distance || !Number.isFinite(distance.hops) || (!toHeadquarters && !outsideAllowedRegion && distance.hops <= distance.range)) return null;
-  const stationID = positive(character.stationID || character.structureID);
-  if (!stationID || stationID === distance.home.stationID) return null;
+  if (!positive(character.stationID || character.structureID)) return null;
+  if (positive(character.stationID || character.structureID) === distance.home.stationID) return null;
   return { kind: "relocate", stationID: distance.home.stationID, home: true, hops: distance.hops };
 }
 
 // Where a bot's mining trips are based: the headquarters when it can be a
-// mining home, else the nearest eligible belt station in range of it.
-// 0 when the bot has no home or none is in range.
-function miningHeadquarters(bot) {
-  return getHomeBase(corporationOf(bot));
-}
-
+// mining home, else the nearest high-security station with belts in range of
+// it. 0 when the bot has no home or none is in range.
 function homeMiningStation(bot) {
   return homeMiningPlan(bot).stationID;
 }
@@ -229,21 +191,13 @@ function homeMiningStation(bot) {
 // between trips (Luna, 2026-12-08). { stationID: 0 } when there is none.
 function homeMiningPlan(bot) {
   const none = { stationID: 0, miningSystemID: 0, jumps: 0 };
-  const home = miningHeadquarters(bot);
+  const home = homeFor(bot);
   if (!home) return none;
   const world = deps.worldData();
   const system = world.getSolarSystemByID(home.systemID) || {};
   const hasBelts = (world.getAsteroidBeltsForSystem(home.systemID) || []).length > 0;
   const structureOk = home.kind !== "structure" || home.hasQuantumCore === true;
-  let floor = minWorkSecurity();
-  try {
-    const regionPolicy = require("./playerBotRegionPolicy");
-    if (regionPolicy.isConvergenceActiveForWorld(world) && regionPolicy.isSystemAllowed(home.systemID, world)) {
-      floor = Math.min(floor, Number.isFinite(Number(system.security)) ? Number(system.security) : floor);
-    }
-  } catch (_) {
-    // Keep default floor.
-  }
+  const floor = minWorkSecurity();
   if (hasBelts && Number(system.security) >= floor && structureOk) {
     return { stationID: home.stationID, miningSystemID: home.systemID, jumps: 0 };
   }
@@ -315,13 +269,10 @@ module.exports = {
   getHomeBase,
   homeMiningStation,
   homeMiningPlan,
-  miningHeadquarters,
   gateCampBase,
   homeRangeJumps,
   jumpsBetween,
   minWorkSecurity,
-  securityHome,
-  securityRangeJumps,
   searchOriginSystemID,
   _testing: {
     deps,

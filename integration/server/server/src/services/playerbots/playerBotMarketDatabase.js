@@ -20,12 +20,7 @@ function resolveMarketDatabase(repoRoot, env = process.env) {
     if (!setting) throw new Error("No supported [storage].database_path in " + configFile);
     const value = setting[1].startsWith("'") ? setting[1].slice(1, -1) : JSON.parse(setting[1]);
     if (!value.trim()) throw new Error("Empty market database_path in " + configFile);
-    const resolvedFromConfig = path.resolve(marketRoot, value);
-    if (!configOverride && !fs.existsSync(resolvedFromConfig)) {
-      const dataRootCandidate = path.join(env.EVEJS_DATA_ROOT || path.join(repoRoot, "_local"), "market", "market.sqlite");
-      if (fs.existsSync(dataRootCandidate)) return dataRootCandidate;
-    }
-    return resolvedFromConfig;
+    return path.resolve(marketRoot, value);
   }
   const legacy = path.join(env.EVEJS_DATA_ROOT || path.join(repoRoot, "_local"), "market", "market.sqlite");
   if (fs.existsSync(legacy)) return legacy;

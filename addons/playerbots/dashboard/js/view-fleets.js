@@ -204,7 +204,8 @@ function fleetPanel(fleet) {
 }
 
 function tabsHtml() {
-  return `<div class="tabs" role="tablist" aria-orientation="vertical" aria-label="Fleets">${data.fleets.map((fleet) => `<button type="button" role="tab" data-tab="${fleet.fleetID}" class="${fleet.fleetID === activeFleet ? "active" : ""}" aria-selected="${fleet.fleetID === activeFleet}">${icon(fleet.botLed ? "cpu" : "fleet")}<span>${esc(fleet.botLed ? `${fleet.commander.name} (bots)` : fleet.commander.name)}</span><span class="tab-count">${num(fleet.botCount)}</span></button>`).join("")}</div>`;
+  if (data.fleets.length < 2) return "";
+  return `<div class="tabs" role="tablist" aria-label="Fleets">${data.fleets.map((fleet) => `<button type="button" role="tab" data-tab="${fleet.fleetID}" class="${fleet.fleetID === activeFleet ? "active" : ""}" aria-selected="${fleet.fleetID === activeFleet}">${icon(fleet.botLed ? "cpu" : "fleet")}<span>${esc(fleet.botLed ? `${fleet.commander.name} (bots)` : fleet.commander.name)}</span><span class="tab-count">${num(fleet.botCount)}</span></button>`).join("")}</div>`;
 }
 
 function howTo() {
@@ -226,7 +227,7 @@ function pageHtml() {
     ? `${[people ? `${num(people)} fleet${people === 1 ? "" : "s"} led by people` : "", bots ? `${num(bots)} the bots formed themselves` : ""].filter(Boolean).join(", ")}. Tell the bots in your fleet what kind of fleet it is; they fit up, stay with the FC and do the job.`
     : "Fleets with bots in them appear here.";
   return `<div id="fleets-page">${pageHead("fleet", "Fleets", subtitle)}
-    ${data.fleets.length ? `<div class="fleet-layout">${tabsHtml()}<div id="fleet-body">${fleetPanel(fleet)}</div></div>` : `<div class="panel">${emptyState("fleet", "No fleets with bots yet", "Form a fleet in game and add bots to it.")}</div>${howTo()}`}</div>`;
+    ${data.fleets.length ? `${tabsHtml()}<div id="fleet-body">${fleetPanel(fleet)}</div>` : `<div class="panel">${emptyState("fleet", "No fleets with bots yet", "Form a fleet in game and add bots to it.")}</div>${howTo()}`}</div>`;
 }
 
 async function command(fleet, action, args = {}, success = "") {
@@ -337,7 +338,7 @@ function draw(full) {
   if (!data.fleets.some((fleet) => fleet.fleetID === activeFleet)) activeFleet = data.fleets[0] ? data.fleets[0].fleetID : 0;
   const fleet = data.fleets.find((entry) => entry.fleetID === activeFleet);
   const tabs = document.querySelector("#fleets-page .tabs");
-  if (!full && fleet && $("fleet-body") && tabs) {
+  if (!full && fleet && $("fleet-body") && Boolean(tabs) === data.fleets.length > 1) {
     if (tabs) tabs.outerHTML = tabsHtml();
     drawFleet(fleet);
     return;

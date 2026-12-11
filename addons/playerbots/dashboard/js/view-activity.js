@@ -19,7 +19,7 @@ function headerHtml(summary) {
   const pill = autowork.enabled === false
     ? `<a class="pill warn" href="#settings">${icon("pause", { size: 16 })}Autonomous work off${seeding.active ? ` · seeding ${num(seeding.rosterCount)} / ${num(seeding.target)}` : ""}</a>`
     : `<a class="pill good" href="#settings">${icon("bolt", { size: 16 })}Autonomous work on</a>`;
-  return pageHead("activity", "Activity", `What every pilot is doing right now, and why the rest are not working.`, `<span class="head-actions"><a class="btn" href="#industry">${icon("cpu")}Industry</a>${pill}${devToggle(prefs().developer)}</span>`);
+  return pageHead("activity", "Activity", `What every pilot is doing right now, and why the rest are not working.`, `<span class="head-actions">${pill}${devToggle(prefs().developer)}</span>`);
 }
 
 function processNode(id) {

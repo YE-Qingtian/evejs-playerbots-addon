@@ -90,7 +90,7 @@ function save() {
 // { stationID, systemID, jumps } or null when it is not far off.
 function marketFor(corporationID) {
   const corp = positive(corporationID);
-  if (!corp || !enabled() || require("./playerBotVillagerEconomyRuntime").isPlayerManaged(corp)) return null;
+  if (!corp || !enabled()) return null;
   const cached = eligibleCache.get(corp);
   if (cached && deps.now() - cached.at < ELIGIBLE_CACHE_MS) return cached.value;
   let value = null;

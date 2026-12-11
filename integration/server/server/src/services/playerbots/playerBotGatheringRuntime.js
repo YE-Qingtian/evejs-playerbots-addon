@@ -45,10 +45,6 @@ function positive(value) {
   return number > 0 ? number : 0;
 }
 
-function enabled() {
-  return String(process.env.EVEJS_PLAYER_BOTS_GATHERING ?? "1").trim() !== "0";
-}
-
 function iskPerHour() {
   const value = Number(process.env.EVEJS_PLAYER_BOTS_GATHER_ISK_PER_HOUR);
   return Number.isFinite(value) && value > 0 ? value : 20_000_000;
@@ -63,11 +59,9 @@ function demandFor(corporationID, kind) {
 
 // Which gathering job, if any, this pilot should take for its corporation.
 function chooseGathering(bot) {
-  if (!enabled()) return null;
   const corporationID = positive(bot && bot.corporationID);
   if (!corporationID) return null;
   for (const [kind, spec] of Object.entries(KINDS)) {
-    if (kind === "moon" && !require("./playerBotMoonMiningRuntime").enabled()) continue;
     if (!spec.specialties.includes(bot.specialty)) continue;
     const key = `${corporationID}:${kind}`;
     const claim = claims.get(key);
@@ -136,10 +130,6 @@ function planHaul(demand, minutes, priceOf, random = Math.random) {
 }
 
 async function advance(operation, bot, kit) {
-  if (!enabled()) return kit.finish(operation, "Gathering is disabled.");
-  if (operation.gatherKind === "moon" && !require("./playerBotMoonMiningRuntime").enabled()) {
-    return kit.finish(operation, "Moon mining is disabled.");
-  }
   const spec = KINDS[operation.gatherKind];
   if (!spec) return kit.finish(operation, `Unknown gathering kind ${operation.gatherKind}.`);
   const corporationID = positive(operation.corporationID);
@@ -204,7 +194,6 @@ async function advance(operation, bot, kit) {
 
 module.exports = {
   KINDS,
-  enabled,
   advance,
   chooseGathering,
   _testing: { planHaul, findSiteSystem, claims, deps },

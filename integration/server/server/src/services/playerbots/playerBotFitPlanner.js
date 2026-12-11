@@ -26,8 +26,7 @@ function buildFitPlan(fittingRecord) {
   const usedFlags = new Set();
   let cargoUnits = 0;
   let bayUnits = 0;
-  const hullCapacity = Math.max(0, Number(fitting.getShipBaseAttributeValue?.(shipTypeID, "capacity")) ||
-    Number(shipType.capacity) || Number(fitting.getTypeAttributeValue(shipTypeID, "capacity")) || 0);
+  const hullCapacity = Math.max(0, Number(fitting.getTypeAttributeValue(shipTypeID, "capacity")) || 0);
   let remainingCargoVolume = hullCapacity;
 
   for (const row of rows) {

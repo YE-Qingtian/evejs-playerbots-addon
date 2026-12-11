@@ -165,7 +165,6 @@ function expand(graph, productTypeID, units, options = {}) {
     ? options.stock
     : { ...(options.stock || {}) };
   const blueprintME = options.blueprintME || (() => 0);
-  const blueprintRuns = options.blueprintRuns || (() => 0);
   const buildable = options.buildable || (() => true);
   const jobs = [];
   const raw = {};
@@ -192,14 +191,8 @@ function expand(graph, productTypeID, units, options = {}) {
       addLeaf(typeID, missing);
       return;
     }
-    let runs = Math.ceil(missing / producer.outputPerRun);
-    if (options.existingCopiesOnly && graph.inventions.has(producer.blueprintTypeID)) {
-      runs = options.takeCopyRuns(producer.blueprintTypeID, runs);
-      if (runs * producer.outputPerRun < missing) addLeaf(typeID, missing - runs * producer.outputPerRun);
-      if (!runs) return;
-    }
-    const produced = Math.min(missing, runs * producer.outputPerRun);
-    const surplus = runs * producer.outputPerRun - produced;
+    const runs = Math.ceil(missing / producer.outputPerRun);
+    const surplus = runs * producer.outputPerRun - missing;
     if (surplus > 0) stock[typeID] = (stock[typeID] || 0) + surplus;
     const me = producer.activity === "manufacturing" ? blueprintME(producer.blueprintTypeID) : 0;
     const materials = producer.materials.map((material) => ({
@@ -216,7 +209,7 @@ function expand(graph, productTypeID, units, options = {}) {
       blueprintTypeID: producer.blueprintTypeID,
       productTypeID: typeID,
       runs,
-      units: produced,
+      units: missing,
       outputPerRun: producer.outputPerRun,
       materials,
       depth,
@@ -232,11 +225,9 @@ function expand(graph, productTypeID, units, options = {}) {
   for (const need of blueprintsNeeded.values()) {
     const source = blueprintSource(graph, need.blueprintTypeID);
     need.source = source.kind;
-    if (source.kind !== "invention" || options.existingCopiesOnly) continue;
+    if (source.kind !== "invention") continue;
     const invention = source.invention;
-    const uncoveredRuns = Math.max(0, need.runs - blueprintRuns(need.blueprintTypeID));
-    if (!uncoveredRuns) continue;
-    const successes = Math.ceil(uncoveredRuns / invention.runsPerSuccess);
+    const successes = Math.ceil(need.runs / invention.runsPerSuccess);
     const attempts = Math.ceil(successes / invention.probability);
     need.inventionAttempts = attempts;
     need.inventionSourceTypeID = invention.sourceTypeID;

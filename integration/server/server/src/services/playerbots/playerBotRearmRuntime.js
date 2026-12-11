@@ -6,8 +6,8 @@
 // taken from a saved or catalog fit, or one that shot its hold dry). In a
 // fight the combat step then says "out of ammunition" and the pilot docks.
 // Docked, this gives it ammunition again: for each kind of weapon fitted it
-// checks compatible ammunition at the station before buying a standard charge.
-// It fills up to half the free hold or ROUNDS_PER_WEAPON a weapon
+// picks a standard charge the weapon accepts (the game's own compatibility
+// check), fills up to half the free hold or ROUNDS_PER_WEAPON a weapon
 // (crystals: one a weapon and two spare), and pays the market reference
 // price plus MARKUP from the pilot's wallet. The charges come from the
 // station's stores rather than a market order, so a pilot can rearm where
@@ -31,7 +31,6 @@ const deps = {
   registry: lazy("../inventory/itemTypeRegistry"),
   characters: lazy("../character/characterState"),
   inventory: lazy("./playerBotInventoryRuntime"),
-  supply: lazy("./playerBotSupplyRuntime"),
   economy: lazy("./playerBotEconomyRuntime"),
   wallet: lazy("../account/walletState"),
   logger: lazy("../../utils/logger"),
@@ -101,45 +100,15 @@ async function rearm(bot) {
   if (!shipID || !positive(character.stationID || character.structureID)) return { needed: false, rearmed: false, message: "" };
   const dry = dryWeapons(bot, shipID);
   if (!dry.length) return { needed: false, rearmed: false, message: "" };
-  const stationID = positive(character.stationID || character.structureID);
-  const inventory = deps.inventory();
-  const stock = require("./playerBotVillagerEconomyRuntime").enabled() ? require("./playerBotIndustryStock") : null;
-  const shared = stock?.isSupplyManaged(bot.corporationID);
   const fitting = deps.fitting();
   let free = 0;
   try { free = Number(deps.inventory().getCargoCapacity(bot).free) || 0; } catch (_) { free = 0; }
   let budget = 0;
   try { budget = Number((deps.wallet().getCharacterWallet(characterID) || {}).balance) || 0; } catch (_) { budget = 0; }
   let room = free * 0.5;
-  const loadedCharges = [];
+  const bought = [];
   let spent = 0;
   for (const weapon of dry) {
-    const compatible = deps.supply().compatibleWeaponCharges(weapon.typeID);
-    let supplied = false;
-    for (const item of compatible) {
-      const typeID = Number(item.typeID);
-      const volume = Number(item.volume);
-      if (!(volume > 0) || room < volume) continue;
-      const owned = inventory.listHangar(bot, stationID, typeID);
-      const available = owned.reduce((sum, entry) => sum + inventory.unitsOf(entry), 0);
-      const wanted = Number(item.groupID) === 86 ? weapon.count + 2 : weapon.count * ROUNDS_PER_WEAPON;
-      const need = Math.floor(Math.min(wanted, room / volume));
-      const issued = shared && available < need ? stock.issue(bot, stationID, typeID, need - available).units : 0;
-      if (!available && !issued) continue;
-      let loaded = 0;
-      for (const entry of issued ? inventory.listHangar(bot, stationID, typeID) : owned) {
-        const quantity = Math.min(need - loaded, inventory.unitsOf(entry));
-        if (quantity <= 0) break;
-        loaded += Number(inventory.loadToCargo(bot, entry.itemID, quantity).moved) || 0;
-      }
-      if (!loaded) continue;
-      room -= loaded * volume;
-      loadedCharges.push(`${loaded.toLocaleString("en-US")} ${item.name}`);
-      stats.rounds += loaded;
-      supplied = true;
-      break;
-    }
-    if (supplied) continue;
     const charge = standardCharges().find((entry) => { try { return fitting.isChargeCompatibleWithModule(weapon.typeID, entry.typeID); } catch (_) { return false; } });
     if (!charge) continue;
     let price = 0;
@@ -154,17 +123,17 @@ async function rearm(bot) {
     try { await deps.wallet().adjustCharacterBalanceAsync(characterID, -cost, { description: `Ammunition: ${units} ${charge.name}`.slice(0, 100) }, { source: "playerbot-rearm" }); } catch (_) { /* stocked; the fee could not be booked */ }
     spent += cost;
     room -= units * charge.volume;
-    loadedCharges.push(`${units.toLocaleString("en-US")} ${charge.name}`);
+    bought.push(`${units.toLocaleString("en-US")} ${charge.name}`);
     stats.rounds += units;
   }
-  if (!loadedCharges.length) {
+  if (!bought.length) {
     const message = "No ammunition aboard and none could be bought (no ISK, no room, or no standard charge for these weapons).";
     stats.lastNote = message;
     return { needed: true, rearmed: false, message };
   }
   stats.rearmed += 1;
   stats.spent += spent;
-  const message = `Rearmed: ${loadedCharges.join(", ")} for ${Math.round(spent).toLocaleString("en-US")} ISK.`;
+  const message = `Rearmed: ${bought.join(", ")} for ${Math.round(spent).toLocaleString("en-US")} ISK.`;
   stats.lastNote = message;
   try { deps.logger().info(`[PlayerBots] Rearm char=${characterID}: ${message}`); } catch (_) { /* logging is a bonus */ }
   return { needed: true, rearmed: true, message };

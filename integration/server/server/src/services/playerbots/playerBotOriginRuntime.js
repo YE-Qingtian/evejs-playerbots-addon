@@ -39,17 +39,7 @@ function listStartingSchools(deps = {}) {
       schools.push({ schoolID: positive(school.schoolID), raceID, stationID, systemID: positive(station.solarSystemID) });
     }
   }
-  const sorted = schools.sort((left, right) => left.stationID - right.stationID);
-  try {
-    const regionPolicy = require("./playerBotRegionPolicy");
-    if (regionPolicy.isConvergenceActiveForWorld(worldData)) {
-      const inForge = sorted.filter((entry) => regionPolicy.isSystemAllowed(entry.systemID, worldData));
-      if (inForge.length) return inForge;
-    }
-  } catch (_) {
-    // Fall back to all starting schools.
-  }
-  return sorted;
+  return schools.sort((left, right) => left.stationID - right.stationID);
 }
 
 // botsPerSystem: Map of solarSystemID to the number of roster bots there.

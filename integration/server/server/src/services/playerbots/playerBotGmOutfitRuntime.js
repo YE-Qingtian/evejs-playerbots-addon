@@ -45,7 +45,7 @@ function gmAssist() {
 }
 
 function enabled() {
-  return gmAssist() && String(process.env.EVEJS_PLAYER_BOTS_GM_OUTFIT ?? "1").trim() !== "0";
+  return gmAssist() && String(process.env.EVEJS_PLAYER_BOTS_GM_OUTFIT || "1").trim() !== "0";
 }
 
 function positive(value) {

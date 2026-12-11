@@ -977,12 +977,6 @@ html:not(.dev) .dev-only { display: none !important; }
 .wh-legend .high { background: var(--sec-high); } .wh-legend .low { background: var(--sec-low); }
 .wh-legend .null { background: var(--sec-null); } .wh-legend .wspace { background: var(--violet); }
 
-.fleet-layout { display: grid; grid-template-columns: minmax(12rem, 19rem) minmax(0, 1fr); gap: 1rem; align-items: start; }
-.fleet-layout > .tabs { display: flex; flex-direction: column; align-items: stretch; margin: 0; max-height: 75vh; overflow-y: auto; }
-.fleet-layout > .tabs button { text-align: left; justify-content: flex-start; }
-.fleet-layout .tab-count { margin-left: auto; }
-@media (max-width: 700px) { .fleet-layout { grid-template-columns: 1fr; } .fleet-layout > .tabs { max-height: 14rem; } }
-
 /* Charts (js/charts.js) */
 .chart-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); margin-bottom: 14px; }
 .chart-box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px 8px; min-width: 0; }

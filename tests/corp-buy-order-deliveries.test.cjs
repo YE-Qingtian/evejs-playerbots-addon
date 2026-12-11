@@ -24,26 +24,3 @@ test("the fill moves goods where the saga says, and old sagas keep the buyer's h
   assert.match(run, /ownerID: normalizePositiveInteger\(saga\.deliveryOwnerID, 0\) \|\| saga\.buyerCharacterID,/);
   assert.match(run, /flagID: Number\.isInteger\(saga\.deliveryFlagID\) \? saga\.deliveryFlagID : ITEM_FLAGS\.HANGAR,/);
 });
-
-test("Villager bots use corporation orders and keep personal purchases immediate", (t) => {
-  const dir = path.join(path.dirname(FILE), "../playerbots");
-  const policy = require(path.join(dir, "playerBotMarketPolicy"));
-  const villager = require(path.join(dir, "playerBotVillagerEconomyRuntime"));
-  t.mock.method(villager, "enabled", () => true);
-  t.mock.method(villager, "isPlayerManaged", (id) => id === 98_000_003);
-  const bot = { _playerBotActor: true, sessionType: "playerbot-actor" };
-  const human = { characterID: 140_000_007 };
-  const personal = { isCorp: false };
-  const blacked = { isCorp: true, id: 98_000_003 };
-  const autonomous = { isCorp: true, id: 98_000_005 };
-  assert.equal(policy.canSubmitOrder(bot, personal, 0), true);
-  assert.equal(policy.canSubmitOrder(bot, personal, 14), false);
-  assert.equal(policy.canSubmitOrder(bot, personal, 14, true), false);
-  assert.equal(policy.canSubmitOrder(bot, personal, 0, true), false);
-  assert.equal(policy.canSubmitOrder(bot, blacked, 0), false);
-  assert.equal(policy.canSubmitOrder(bot, blacked, 14, true), false);
-  assert.equal(policy.canSubmitOrder(bot, autonomous, 14), true);
-  assert.equal(policy.canSubmitOrder(bot, autonomous, 14, true), true);
-  assert.equal(policy.canSubmitOrder(human, personal, 14, true), true);
-  assert.equal(policy.canSubmitOrder(human, blacked, 14), true);
-});

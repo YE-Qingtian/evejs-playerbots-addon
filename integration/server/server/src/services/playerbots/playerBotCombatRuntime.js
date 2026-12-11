@@ -369,15 +369,6 @@ function listPirateBaseCandidates(bot, maxHops = 64, options = {}) {
   const extraHops = Math.max(0, Math.trunc(Number(options.extraHopsBeyondNearest ?? rotation.DEFAULTS.extraHopsBeyondNearest)));
   const startSystemID = getCurrentSystemID(bot);
   if (!startSystemID) return { success: false, candidates: [], message: "Could not determine the bot's current system." };
-  let regionPolicy = null;
-  try {
-    const policy = require("./playerBotRegionPolicy");
-    if (policy.isConvergenceActiveForWorld(worldData) && policy.isSystemAllowed(startSystemID, worldData)) {
-      regionPolicy = policy;
-    }
-  } catch (_) {
-    regionPolicy = null;
-  }
   const queue = [{ systemID: startSystemID, hops: 0 }];
   const seen = new Set([startSystemID]);
   const piratePolicy = require("../../space/npc/pirateFactionPolicy");
@@ -387,8 +378,7 @@ function listPirateBaseCandidates(bot, maxHops = 64, options = {}) {
     const current = queue[index];
     if (nearestHops !== null && current.hops > nearestHops + extraHops) break;
     const system = worldData.getSolarSystemByID(current.systemID);
-    if (system && (!regionPolicy || regionPolicy.isSystemAllowed(current.systemID, worldData)) &&
-        Number(system.security) <= 0 && !piratePolicy.isSpecialSpaceSystem(current.systemID, system) &&
+    if (system && Number(system.security) <= 0 && !piratePolicy.isSpecialSpaceSystem(current.systemID, system) &&
         !piratePolicy.isWormholeSpaceSystem(current.systemID)) {
       const faction = piratePolicy.resolvePirateFactionForSystem(current.systemID);
       // NPC stations sort before structures (their IDs are smaller), so the
@@ -414,7 +404,6 @@ function listPirateBaseCandidates(bot, maxHops = 64, options = {}) {
       const paired = worldData.getStargateByID(gate.destinationID);
       const nextSystemID = normalizeID(gate.destinationSolarSystemID) || normalizeID(paired && paired.solarSystemID);
       if (!nextSystemID || seen.has(nextSystemID)) continue;
-      if (regionPolicy && !regionPolicy.isSystemAllowed(nextSystemID, worldData)) continue;
       seen.add(nextSystemID);
       queue.push({ systemID: nextSystemID, hops: current.hops + 1 });
     }
@@ -652,15 +641,6 @@ function findNearestCombatAnomalyBase(bot, fitProfile, maxHops = 20, options = {
         : "All reachable combat anomalies are claimed or their systems are full.",
     };
   }
-  let regionPolicy = null;
-  try {
-    const policy = require("./playerBotRegionPolicy");
-    if (policy.isConvergenceActiveForWorld(worldData) && policy.isSystemAllowed(startSystemID, worldData)) {
-      regionPolicy = policy;
-    }
-  } catch (_) {
-    regionPolicy = null;
-  }
   const queue = [{ systemID: startSystemID, hops: 0 }];
   const seen = new Set([startSystemID]);
   const candidates = [];
@@ -669,7 +649,6 @@ function findNearestCombatAnomalyBase(bot, fitProfile, maxHops = 20, options = {
   try { searchSession = require("./playerBotSpaceRuntime").getActorSession(bot); } catch (_) { searchSession = null; }
   for (let index = 0; index < queue.length; index += 1) {
     const current = queue[index];
-    if (regionPolicy && !regionPolicy.isSystemAllowed(current.systemID, worldData)) continue;
     const system = worldData.getSolarSystemByID(current.systemID);
     const stations = getCombatBaseLocations(bot, current.systemID, searchSession);
     if (stations.length) {
@@ -934,15 +913,8 @@ function assessDefensiveResponse(bot, target, scene, operation = null) {
     }
     if (combatPolicy.isPirateNpc(target)) {
       const operationRuntime = require("./playerBotOperationRuntime");
-      if (operation?.miningEscortCapability || operation?.measuredWeaponPatrol) {
-        const measured = require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot);
-        const safety = combatDecision.assessSafety(state, null, drones.length, drones.length > 0, { beltPve: true });
-        return measured && safety.safe
-          ? { safe: true, action: "engage", reason: "live-weapon-fit-ready-against-pirate-npc" }
-          : { ...safety, safe: false, action: "evade", reason: safety.reason || "live-weapon-fit-unavailable" };
-      }
-      const roleFitReady = operationRuntime.hasRoleShipFit(bot, role, { allowPartialDrones: true });
-      const safety = combatDecision.assessSafety(state, fit, drones.length, drones.length > 0, { beltPve: true });
+      const roleFitReady = operationRuntime.hasRoleShipFit(bot, role);
+      const safety = combatDecision.assessSafety(state, fit, drones.length, drones.length > 0);
       if (!roleFitReady || !safety.safe || fit.ready !== true) {
         return { ...safety, safe: false, action: "evade",
           reason: !roleFitReady ? "validated-combat-fit-unavailable" : safety.reason || "combat-fit-not-ready" };
@@ -1008,17 +980,11 @@ function authorizeFleetAttackTarget(bot, target, scene) {
 function hasMiningEscortMembers(operation) {
   const groupKey = String(operation && operation.miningEscortGroupKey || "");
   if (!groupKey) return false;
-  const beltID = Number(operation && operation.miningEscortBeltID) || 0;
-  return require("./playerBotOperationRecords").listReadOnlyActiveOperations(require("./playerBotOperationRuntime")).some((entry) => {
-    if (!entry || entry.kind !== "mine" || !["active", "holding"].includes(entry.status)) return false;
-    // Belt IDs are unique: a miner working this belt still counts as a group
-    // member even if it never registered the shared escort group key (for
-    // example a high-sec arrival that never staged an escort).
-    const sameBelt = beltID > 0 && Number(entry.beltID) === beltID;
-    return (String(entry.miningEscortGroupKey || "") === groupKey || sameBelt) &&
-      (["to-belt", "mining"].includes(entry.stage) ||
-        (entry.stage === "undock" && entry.miningEscortStaging));
-  });
+  return require("./playerBotOperationRecords").listReadOnlyActiveOperations(require("./playerBotOperationRuntime")).some((entry) =>
+    entry && entry.kind === "mine" && ["active", "holding"].includes(entry.status) &&
+    String(entry.miningEscortGroupKey || "") === groupKey &&
+    ["to-belt", "mining"].includes(entry.stage),
+  );
 }
 
 function findWreckForTarget(scene, targetID, siteInstanceID = 0) {
@@ -1041,21 +1007,6 @@ function listUnlootedSiteWrecks(scene, instanceID, operation) {
   return listSiteEntities(scene, instanceID)
     .filter((entity) => (entity.kind === "wreck" || entity.nativeNpcWreck === true) && !looted.has(Number(entity.itemID)))
     .sort((left, right) => normalizeID(left.itemID) - normalizeID(right.itemID));
-}
-
-function trackPveLoot(operation, transfer, kit) {
-  if (!combatPolicy.isPveAnomaly(operation) || !operation.pveLootCargo) return;
-  const { BLUEPRINTS } = require("../../space/npc/npcIndustryLoot");
-  for (const [typeID, quantity] of Object.entries(transfer.movedByType || {})) {
-    if (BLUEPRINTS.includes(Number(typeID))) continue;
-    operation.pveLootCargo[typeID] = (operation.pveLootCargo[typeID] || 0) + quantity;
-    operation.blueprintDepotVisited = false;
-  }
-  if (transfer.movedBlueprintIDs?.length) {
-    operation.pveLootBlueprintIDs = [...new Set([...(operation.pveLootBlueprintIDs || []), ...transfer.movedBlueprintIDs])];
-    operation.blueprintDepotVisited = false;
-  }
-  if (transfer.moved) kit.save(operation);
 }
 
 function findWarpTackler(scene, shipEntity, bot, operation) {
@@ -1113,7 +1064,7 @@ function recentFailedAnomalySiteIDs(operation, now = Date.now()) {
 }
 
 function retargetToAnotherAnomaly(operation, bot, kit) {
-  const fitProfile = require("./playerBotOperationRuntime").getRoleShipFitProfile(bot, "security", { pve: true });
+  const fitProfile = require("./playerBotOperationRuntime").getRoleShipFitProfile(bot, "security");
   const failedAnomalySites = recentFailedAnomalySiteIDs(operation);
   const target = findNearestCombatAnomalyBase(bot, fitProfile, 20, {
     excludedSiteInstanceIDs: failedAnomalySites,
@@ -1213,10 +1164,9 @@ function buildLiveCombatFit(bot, entity, state, operation, deployedDrones = []) 
     requiredDroneTypes,
     droneDamageTypeByID: operation.droneDamageTypeByID || {},
     maxSiteDifficulty: operation.maxSiteDifficulty,
-    allowReserveDrones: operation.mode === "security" || Boolean(operation.miningEscortGroupKey),
     deployedDrones,
   });
-  if (!result.success || !result.fit) return { ready: false, readinessProblems: [result?.reason || "combat fit unavailable"] };
+  if (!result.success) return { ready: false, readinessProblems: [result.reason] };
   const fit = result.fit;
   const requiredModuleTypes = operation.requiredModuleTypes || [];
   const fittedCounts = new Map();
@@ -1321,205 +1271,6 @@ async function repairAtStation(operation, bot, kit, options = {}) {
   return { success: true, repaired: true, amount };
 }
 
-const pveReloadAttempts = new WeakMap();
-let pveDogma;
-function getPveDogma() {
-  return pveDogma ||= new (require("../dogma/dogmaService"))();
-}
-
-function getActivePveFit(bot, shipID) {
-  return require("./playerBotCombatFitRuntime").getPveFit(bot, shipID);
-}
-
-function setPveModule(attached, module, effectName, enabled, targetID = null) {
-  const { entity, session } = attached;
-  const current = entity.activeModuleEffects?.get(Number(module.itemID));
-  if (!effectName || (!enabled && !current) ||
-      (enabled && current && (!targetID || Number(current.targetID) === targetID))) return;
-  try {
-    const dogma = getPveDogma();
-    if (current) dogma.Handle_Deactivate([module.itemID, effectName], session);
-    else dogma.Handle_Activate([module.itemID, effectName, targetID, null], session);
-  } catch (error) {
-    // Busy, scrambled, target-lock and capacitor refusals can clear on the next
-    // simulation step. Other modules still get their own opportunity to cycle.
-    require("../../utils/logger").debug(
-      "[PlayerBots] PvE module refused: " + module.itemID + " " + effectName + " " + String(error.message || error));
-  }
-}
-
-function managePveModules(attached, state, fit, range, distance, stance) {
-  if (!fit || state.busy || state.isCapsule) return;
-  const { entity } = attached;
-  const active = {};
-  for (const group of ["propulsion", "hardener", "shieldRepair", "armorRepair"]) {
-    active[group] = fit.groups[group].some(({ module }) => entity.activeModuleEffects?.has(Number(module.itemID)));
-  }
-  const desired = combatDecision.pveModuleCommands(state, range, distance, active, stance);
-  // Cut propulsion first on low capacitor. Give the tank first access to the
-  // remainder when starting modules.
-  if (!desired.propulsion) {
-    for (const { module, effectName } of fit.groups.propulsion) setPveModule(attached, module, effectName, false);
-  }
-  for (const group of ["hardener", "shieldRepair", "armorRepair"]) {
-    for (const { module, effectName } of fit.groups[group]) setPveModule(attached, module, effectName, desired[group]);
-  }
-  if (desired.propulsion) {
-    const drive = fit.groups.propulsion.find(({ module }) => entity.activeModuleEffects?.has(Number(module.itemID)))
-      || fit.groups.propulsion[0];
-    if (drive) setPveModule(attached, drive.module, drive.effectName, true);
-  }
-}
-
-function advancePveTarget({ bot, attached, state, fit, target, space, drones, droneTypeID }) {
-  if (!fit || state.busy || !target || target.session) return { status: "waiting" };
-  const { scene, session, entity } = attached;
-  const targetID = Number(target.itemID);
-  const distance = state.distanceTo(targetID);
-  if (!Number.isFinite(distance)) return { status: "waiting" };
-  const { getPveWeaponSnapshot } = require("./playerBotCombatFitRuntime");
-  const supply = require("./playerBotSupplyRuntime");
-  const weapons = supply.readPveAmmo(bot, fit).map((ammo) => ({
-    ...ammo,
-    snapshot: ammo.typeID ? getPveWeaponSnapshot(fit, ammo.module, ammo.typeID) : null,
-  })).filter((weapon) => weapon.snapshot?.activationEffectName);
-  const armed = weapons.some((weapon) => weapon.loadedQuantity || weapon.stacks.length);
-  const useDrones = !armed && fit.maxActiveDrones > 0 && (drones.length || getDroneBayItems(bot, fit.shipID).length);
-  const range = combatDecision.pveEngagementRange(armed ? weapons.map((weapon) => weapon.snapshot) : [],
-    useDrones ? fit.droneControlRange : 0, fit.lockRange);
-  managePveModules(attached, state, fit, range, distance, { fighting: true });
-  if (!range) return { status: "unarmed" };
-
-  if (Number(entity.targetEntityID) !== targetID || entity.mode !== "ORBIT" ||
-      Math.abs(Number(entity.orbitDistance || 0) - range) > 100) {
-    scene.orbit(session, targetID, range);
-  }
-  if (distance > Math.min(range * 1.05, fit.lockRange * 0.98)) return { status: "closing", range };
-  const lock = space.lockTarget(bot, targetID);
-  if (!lock?.success || lock.data?.pending) return { status: "locking", range };
-
-  let firing = false;
-  if (armed) {
-    let attempts = pveReloadAttempts.get(entity);
-    if (!attempts) {
-      attempts = new Map();
-      pveReloadAttempts.set(entity, attempts);
-    }
-    const now = scene.getCurrentSimTimeMs();
-    const { getMasterModuleID } = require("../moduleGrouping/moduleGroupingRuntime");
-    for (const weapon of weapons) {
-      const moduleID = Number(weapon.module.itemID);
-      const bankID = Number(getMasterModuleID(fit.shipID, moduleID)) || moduleID;
-      const active = entity.activeModuleEffects?.get(bankID);
-      if (!weapon.loadedQuantity) {
-        // A cycling weapon owns its automatic reload. Only service an empty
-        // weapon once the engine has relinquished the cycle.
-        if (!active) {
-          const reload = supply.reloadPveWeapon(getPveDogma(), session, weapon, attempts.get(moduleID), now);
-          if (reload.attempt) attempts.set(moduleID, reload.attempt);
-          else attempts.delete(moduleID);
-        }
-        continue;
-      }
-      attempts.delete(moduleID);
-      if (bankID === moduleID) setPveModule(attached, weapon.module, weapon.snapshot.activationEffectName, true, targetID);
-      firing ||= Number(entity.activeModuleEffects?.get(bankID)?.targetID) === targetID;
-    }
-  } else if (useDrones) {
-    const flight = drones.length ? drones : launchDrones(bot, session, scene, fit.shipID, droneTypeID).drones || [];
-    if (flight.some((drone) => Number(drone.targetID) !== targetID)) {
-      require("../drone/droneRuntime").commandEngage(session, flight.map((drone) => drone.itemID), targetID);
-    }
-    firing = flight.some((drone) => Number(drone.targetID) === targetID);
-  }
-  return { status: firing ? "engaged" : "arming", range };
-}
-
-function recallPveDrones(operation, drones, session, kit) {
-  if (!drones.length) {
-    if (operation.pveRecallStartedAt) {
-      operation.pveRecallStartedAt = null;
-      kit.save(operation);
-    }
-    return false;
-  }
-  if (!operation.pveRecallStartedAt) {
-    operation.pveRecallStartedAt = Date.now();
-    kit.save(operation);
-  }
-  require("../drone/droneRuntime").commandReturnBay(session, drones.map((drone) => drone.itemID));
-  return Date.now() - operation.pveRecallStartedAt < 60_000;
-}
-
-async function preparePveDeparture(operation, bot, kit, fit) {
-  if (!fit?.groups.weapons.length) return null;
-  const result = await require("./playerBotSupplyRuntime")
-    .supplyPveAmmo(bot, kit.space.getActorSession(bot), fit);
-  if (result.spent) {
-    operation.spent = Math.round(((Number(operation.spent) || 0) + result.spent) * 100) / 100;
-    kit.save(operation);
-  }
-  if (result.review) return kit.block(operation, "review", result.message);
-  if (!result.success) {
-    if (result.missing && choosePveAmmoSource(operation, bot, kit, result.missing, result.stationID)) {
-      return { delayMs: 1_000, waitingForAmmo: true };
-    }
-    if (operation.lastAction !== result.message) record(operation, kit, result.message);
-    return { delayMs: 60_000, waitingForAmmo: true };
-  }
-  return null;
-}
-
-
-async function advancePveAmmoTravel(operation, bot, kit) {
-  const trip = operation.pveAmmoTrip;
-  const destination = trip.returning ? trip.returnStationID : trip.stationID;
-  const travel = await kit.travelToStation(operation, bot, destination);
-  if (travel) return travel;
-  if (trip.returning) {
-    operation.pveAmmoTrip = null;
-    kit.save(operation);
-    return { delayMs: 1_000 };
-  }
-  const session = kit.space.getActorSession(bot);
-  const result = await preparePveDeparture(operation, bot, kit, getActivePveFit(bot, session.shipID));
-  if (result) return result;
-  trip.returning = true;
-  kit.save(operation);
-  return { delayMs: 1_000 };
-}
-
-function choosePveAmmoSource(operation, bot, kit, missing, stationID) {
-  const trip = operation.pveAmmoTrip;
-  const madeProgress = trip && missing.typeID === trip.typeID && missing.quantity < trip.shortfall;
-  const visited = new Set([stationID, ...(madeProgress ? [] : trip?.visited || [])]);
-  const economy = require("./playerBotEconomyRuntime");
-  const candidates = (missing.corporate ? [] : economy.findSellStationsForPackage([missing]))
-    .filter((entry) => !visited.has(entry.stationID));
-  if (missing.preferredStationID && !visited.has(missing.preferredStationID)) {
-    // The trade authority identified the exact regional offer blocking a
-    // seed purchase. Visit it before searching other regions.
-    const other = candidates.findIndex((candidate) => candidate.stationID === missing.preferredStationID);
-    if (other >= 0) candidates.splice(other, 1);
-    candidates.unshift({ stationID: missing.preferredStationID });
-  }
-  for (const { stationID: supplier } of candidates) {
-    const systemID = Number(worldData.getStationByID(supplier)?.solarSystemID ||
-      worldData.getStructureByID(supplier)?.solarSystemID);
-    if (!systemID) continue;
-    const route = kit.space.previewSystemRoute(bot, systemID);
-    if (!route?.success || route.risk?.nullsecSystemIDs?.length) continue;
-    const nearbyCorpOffice = missing.corporate && supplier === missing.preferredStationID && route.hops <= 1;
-    if (route.risk?.lowsecSystemIDs?.length && !nearbyCorpOffice) continue;
-    operation.pveAmmoTrip = { stationID: supplier, returnStationID: trip?.returnStationID || stationID,
-      typeID: missing.typeID, shortfall: missing.quantity, visited: [...visited] };
-    record(operation, kit, "PvE ammunition resupply routed to station " + supplier + " for type " + missing.typeID + ".");
-    kit.save(operation);
-    return true;
-  }
-  return false;
-}
-
 // ---------------------------------------------------------------- offline simulation
 //
 // A PvE security patrol in a system no real player can see is resolved docked
@@ -1533,8 +1284,7 @@ function choosePveAmmoSource(operation, bot, kit, missing, stationID) {
 // roam to catch, so those earn nothing but can still lose ships.
 const NO_BOUNTY_MODES = new Set(["gate-camp", "war", "nullsec-conflict"]);
 function isSimulatablePatrol(operation) {
-  return ["security", "piracy", "gate-camp", "war", "nullsec-conflict"].includes(operation.mode) &&
-    !operation.defensiveTargetID && !operation.miningEscortGroupKey && !operation.measuredWeaponPatrol;
+  return ["security", "piracy", "gate-camp", "war", "nullsec-conflict"].includes(operation.mode) && !operation.defensiveTargetID;
 }
 
 function cargoCounts(inventory, bot) {
@@ -1636,66 +1386,21 @@ async function finishSimulatedPatrol(operation, bot, kit) {
   return { delayMs: 5_000 };
 }
 
-// Salvage: a patrol salvages its wrecks from the real T1/T2 NPC salvage tables
-// (matching salvagerRuntime.js), with extra weight toward what its corporation's
-// industry plan currently needs. All salvage flows into the loot/industry pipeline.
-const PATROL_T1_SALVAGE_POOL = Object.freeze([
-  25598, // Tripped Power Circuit
-  25600, // Burned Logic Circuit
-  25599, // Charred Micro Circuit
-  25601, // Fried Interface Circuit
-  25590, // Contaminated Nanite Compound
-  25597, // Damaged Artificial Neural Network
-  25589, // Malfunctioning Shield Emitter
-  25606, // Ward Console
-  25588, // Scorched Telemetry Processor
-  25595, // Alloyed Tritanium Bar
-  25605, // Armor Plates
-  25603, // Melted Capacitor Console
-  25596, // Broken Drone Transceiver
-  25593, // Smashed Trigger Unit
-  25602, // Thruster Console
-]);
-const PATROL_T2_SALVAGE_POOL = Object.freeze([
-  25625, // Enhanced Ward Console
-  25608, // Intact Shield Emitter
-  25624, // Intact Armor Plates
-  25622, // Capacitor Console
-  25617, // Power Circuit
-  25611, // Current Pump
-  25614, // Single-crystal Superalloy I-beam
-  25604, // Conductive Polymer
-  25615, // Drone Transceiver
-  25607, // Telemetry Processor
-  25609, // Nanite Compound
-  25612, // Trigger Unit
-  25613, // Power Conduit
-  25616, // Artificial Neural Network
-]);
-
+// Salvage: a patrol salvages its wrecks for what its corporation's industry
+// plan needs (rig materials), about one piece every other kill. It is sold or
+// filed with the rest of the loot.
 function salvagePatrolWrecks(operation, bot, kit) {
   if (operation.salvaged || !(Number(operation.kills) > 0)) return;
   operation.salvaged = true;
   try {
-    let demandTypes = [];
-    try {
-      const demand = require("./playerBotIndustryChainRuntime").rawDemand(operation.corporationID).salvage || {};
-      demandTypes = Object.keys(demand).map(Number).filter((id) => id > 0);
-    } catch (_) { demandTypes = []; }
-    const highTierSite = Number(operation.siteDifficulty) >= 3 ||
-      (operation.systemSecurity !== undefined && Number(operation.systemSecurity) < 0.45);
+    const demand = require("./playerBotIndustryChainRuntime").rawDemand(operation.corporationID).salvage || {};
+    const types = Object.keys(demand);
+    if (!types.length) return;
     const haul = {};
     for (let kill = 0; kill < Number(operation.kills); kill += 1) {
-      if (Math.random() < 0.45) {
-        const useDemand = demandTypes.length > 0 && Math.random() < 0.30;
-        const pool = useDemand ? demandTypes : PATROL_T1_SALVAGE_POOL;
-        const typeID = pool[Math.floor(Math.random() * pool.length)];
-        haul[typeID] = (haul[typeID] || 0) + 1 + (Math.random() < 0.3 ? 1 : 0);
-      }
-      if (highTierSite && Math.random() < 0.06) {
-        const t2TypeID = PATROL_T2_SALVAGE_POOL[Math.floor(Math.random() * PATROL_T2_SALVAGE_POOL.length)];
-        haul[t2TypeID] = (haul[t2TypeID] || 0) + 1;
-      }
+      if (Math.random() >= 0.5) continue;
+      const typeID = types[Math.floor(Math.random() * types.length)];
+      haul[typeID] = (haul[typeID] || 0) + 1 + (Math.random() < 0.3 ? 1 : 0);
     }
     const grants = Object.entries(haul).map(([typeID, quantity]) => ({ itemType: Number(typeID), quantity }));
     const shipID = Number(readCharacterRecord(bot.characterID).shipID) || 0;
@@ -1887,9 +1592,9 @@ async function advanceCombat(operation, bot, rawKit) {
       : {}),
     ...(typeof rawKit.sellMiningOutput === "function"
       ? {
-          sellMiningOutput: async (...args) => {
+          sellMiningOutput: async (current, actor, stationID) => {
             await flushPending();
-            return rawKit.sellMiningOutput(...args);
+            return rawKit.sellMiningOutput(current, actor, stationID);
           },
         }
       : {}),
@@ -1957,8 +1662,6 @@ async function advanceCombatInner(operation, bot, kit) {
     }
   }
 
-  if (operation.pveAmmoTrip && !operation.withdrawRequested && !capsule) return advancePveAmmoTravel(operation, bot, kit);
-
   const accessRoute = retargetCombatInaccessibleStructure(operation, bot, kit);
   if (accessRoute) return accessRoute;
 
@@ -1981,13 +1684,7 @@ async function advanceCombatInner(operation, bot, kit) {
   if (operation.stage === "to-home") {
     const step = await kit.travelToStation(operation, bot, operation.homeStationID);
     if (step) return step;
-    const localSite = Number(character.solarSystemID) === Number(operation.targetSystemID);
-    if (combatPolicy.isPveAnomaly(operation) && !localSite) {
-      const session = space.getActorSession(bot);
-      const supply = await preparePveDeparture(operation, bot, kit, getActivePveFit(bot, session.shipID));
-      if (supply) return supply;
-    }
-    operation.stage = localSite ? "undock" : "to-system";
+    operation.stage = Number(character.solarSystemID) === Number(operation.targetSystemID) ? "undock" : "to-system";
     kit.save(operation);
   }
   if (operation.stage === "to-system") {
@@ -2001,19 +1698,15 @@ async function advanceCombatInner(operation, bot, kit) {
   }
   if (operation.stage === "sim-patrol") return finishSimulatedPatrol(operation, bot, kit);
   if (operation.stage === "undock") {
-    // A mining escort dispatches independently to the miner's belt.
-    if (!operation.miningEscortGroupKey && fleetCommanderShouldWait(bot.characterID, "undock")) return { delayMs: 5_000 };
+    // A bot leading its own fleet waits for its pilots, as a person would.
+    if (fleetCommanderShouldWait(bot.characterID, "undock")) return { delayMs: 5_000 };
     const session = space.getActorSession(bot);
     const fitRole = operation.mode === "piracy" ? "piracy" : "security";
-    const pve = combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit === true || operation.measuredWeaponPatrol === true;
-    const operations = require("./playerBotOperationRuntime");
-    const measured = operation.miningEscortCapability || operation.measuredWeaponPatrol;
-    const fitProfile = measured ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot)
-      : operations.getRoleShipFitProfile(bot, fitRole, { pve });
+    const fitProfile = require("./playerBotOperationRuntime").getRoleShipFitProfile(bot, fitRole);
     if (!fitProfile || Number(session.shipTypeID) !== Number(fitProfile.hullTypeID)) {
       return kit.block(operation, "blocked", `The ${operation.mode} operation requires its current validated combat hull and fit.`);
     }
-    if (!measured && !operations.hasRoleShipFit(bot, fitRole, { pve })) {
+    if (!require("./playerBotOperationRuntime").hasRoleShipFit(bot, fitRole)) {
       return kit.block(operation, "blocked", `The ${operation.mode} ship needs its complete online combat fit and drone flight before undocking.`);
     }
     if (operation.siteInstanceID && !space.getSpaceState(bot).inSpace) {
@@ -2026,10 +1719,6 @@ async function advanceCombatInner(operation, bot, kit) {
         const bought = require("./playerBotSalvageRuntime").stockTractorUnit(bot);
         if (bought) kit.record(operation, `Bought a ${bought.bought} for the loot after the site (${Math.round(bought.cost).toLocaleString("en-US")} ISK).`);
       } catch (_) { /* loots by hand */ }
-    }
-    if (pve && !space.getSpaceState(bot).inSpace) {
-      const supply = await preparePveDeparture(operation, bot, kit, getActivePveFit(bot, session.shipID));
-      if (supply) return supply;
     }
     if (operation.siteInstanceID) {
       const alreadyInSpace = space.getSpaceState(bot).inSpace;
@@ -2055,11 +1744,11 @@ async function advanceCombatInner(operation, bot, kit) {
       : structurePatrolTarget
       ? { itemID: Number(operation.patrolEntityID), entityType: "structure" }
       : operation.miningEscortBeltID
-        ? { itemID: Number(operation.miningEscortBeltID) }
+        ? asteroidBelts.find((entry) => Number(entry.itemID) === Number(operation.miningEscortBeltID)) || null
       : asteroidBelts.length
         // Piracy patrols start at a per-operation belt so pilots sharing a
         // system do not all open on the same belt.
-        ? asteroidBelts[(Number(operation.kills || 0) + ((operation.mode === "piracy" || operation.measuredWeaponPatrol) && isPatrolRotationEnabled()
+        ? asteroidBelts[(Number(operation.kills || 0) + (operation.mode === "piracy" && isPatrolRotationEnabled()
           ? require("./playerBotPatrolRotation").stableHash32(operation.operationID, operation.characterID) : 0)) %
           asteroidBelts.length]
         : null;
@@ -2087,20 +1776,12 @@ async function advanceCombatInner(operation, bot, kit) {
     record(operation, kit, belt
       ? `${alreadyInSpace ? "Reached space for" : "Undocked for"} a ${operation.mode} patrol in system ${operation.targetSystemID}, ${belt.entityType === "structure" ? `structure ${operation.beltID}` : belt.entityType === "stargate" ? `stargate ${operation.beltID}` : `belt ${operation.beltID}`}.`
       : `System ${operation.targetSystemID} has no asteroid belt; undocked to scan the conflict system grid directly.`);
-    return { delayMs: operation.miningEscortGroupKey ? 2_000 : (belt ? 15_000 : 10_000) };
+    return { delayMs: belt ? 15_000 : 10_000 };
   }
   if (operation.stage === "to-belt") {
     const state = space.getSpaceState(bot);
-    const pollMs = operation.miningEscortGroupKey ? 2_000 : 15_000;
-    if (!state.inSpace || state.busy) return { delayMs: pollMs };
-    const distanceBeforeEntry = state.distanceTo(operation.beltID);
-    if (operation.miningEscortAnomalyInstanceID &&
-        !require("./playerBotOperationRuntime").prepareMiningAnomaly(bot, operation.beltID,
-          operation.miningEscortAnomalyInstanceID,
-          distanceBeforeEntry !== null && distanceBeforeEntry <= APPROACH_RANGE_METERS)) {
-      return kit.block(operation, "blocked", "The mining anomaly is no longer available for clearing.");
-    }
-    const distance = distanceBeforeEntry ?? state.distanceTo(operation.beltID);
+    if (!state.inSpace || state.busy) return { delayMs: 15_000 };
+    const distance = state.distanceTo(operation.beltID);
     if (distance === null && operation.mode === "nullsec-conflict" &&
         Number(operation.beltID) === Number(operation.patrolEntityID)) {
       const fallbackBelt = (worldData.getAsteroidBeltsForSystem(operation.targetSystemID) || [])[0];
@@ -2122,20 +1803,17 @@ async function advanceCombatInner(operation, bot, kit) {
       if (!result.success) return result.blocked
         ? { delayMs: 60_000, interdictionHold: true }
         : kit.block(operation, "holding", result.message);
-      return { delayMs: pollMs };
+      return { delayMs: 15_000 };
     }
     if (distance > APPROACH_RANGE_METERS) {
       const result = space.approach(bot, operation.beltID, APPROACH_RANGE_METERS);
       if (!result.success) return kit.block(operation, "holding", result.message);
-      return { delayMs: pollMs };
+      return { delayMs: 15_000 };
     }
     operation.stage = "engage";
     operation.emptySinceAt = Date.now();
-    if (operation.miningEscortGroupKey) {
-      record(operation, kit, `On grid at asteroid belt ${operation.beltID}; covering the assigned miners.`);
-    }
     kit.save(operation);
-    return { delayMs: operation.miningEscortGroupKey ? 1_000 : 10_000 };
+    return { delayMs: 10_000 };
   }
 
   if (operation.stage === "to-anomaly") {
@@ -2224,9 +1902,7 @@ async function advanceCombatInner(operation, bot, kit) {
       record(operation, kit, `Dungeon authority reports ${operation.siteLabel} completed after its supported encounter chain resolved; collecting remaining site wrecks.`);
       kit.save(operation);
     }
-    const pve = combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit === true || operation.measuredWeaponPatrol === true;
-    const pveFit = pve ? getActivePveFit(bot, entity.itemID) : null;
-    const fit = pve ? null : buildLiveCombatFit(bot, entity, state, operation, drones);
+    const fit = buildLiveCombatFit(bot, entity, state, operation, drones);
     if (operation.miningEscortGroupKey && state.isCapsule && operation.escortShipLost !== true) {
       operation.escortShipLost = true;
       record(operation, kit, `Mining security escort ship was destroyed on belt ${operation.miningEscortBeltID}.`);
@@ -2268,7 +1944,7 @@ async function advanceCombatInner(operation, bot, kit) {
       } catch (_) { /* Keep the original safety decision. */ }
     }
     // [ENGAGEMENT-SEAM:C] END
-    if (!pve && !operation.withdrawRequested && operation.stage !== "site-loot" &&
+    if (!operation.withdrawRequested && operation.stage !== "site-loot" &&
         require("./playerBotDefenseAssessment").enabled(scene.systemID)) {
       const currentTarget = scene.getEntityByID(Number(operation.defensiveTargetID || operation.targetID));
       if (currentTarget) {
@@ -2398,7 +2074,6 @@ async function advanceCombatInner(operation, bot, kit) {
       }
     }
     if (!safety.safe || timedOut || killLimit) {
-      if (pve) managePveModules(attached, state, pveFit, 0, 0, { fighting: false, retreating: true });
       if (drones.length) require("../drone/droneRuntime").commandReturnBay(session, drones.map((drone) => Number(drone.itemID)));
       if (operation.siteInstanceID && !siteIsComplete) operation.siteIncomplete = true;
       if (operation.siteInstanceID && !siteIsComplete && (safety.safe === false || timedOut)) {
@@ -2467,7 +2142,6 @@ async function advanceCombatInner(operation, bot, kit) {
         return result.success ? { delayMs: 15_000 } : kit.block(operation, "holding", result.message);
       }
       const loaded = inventory.loadFromContainer(bot, wreck.itemID);
-      trackPveLoot(operation, loaded, kit);
       if (loaded.error || Number(loaded.remaining) > 0) {
         operation.siteLootRetryCount = Number(operation.siteLootRetryCount || 0) + 1;
         record(operation, kit, `Site wreck ${wreck.itemID} loot attempt ${operation.siteLootRetryCount} is incomplete: ${loaded.error || `${loaded.remaining} stack(s) remain`}.`);
@@ -2530,7 +2204,6 @@ async function advanceCombatInner(operation, bot, kit) {
       kit.save(operation);
       const loaded = inventory.loadFromContainer(bot, wreck.itemID);
       operation.pendingCombatAction = null;
-      trackPveLoot(operation, loaded, kit);
       if (loaded.error || Number(loaded.remaining) > 0) {
         operation.lootRetryCount = Number(loaded.moved) > 0
           ? 0
@@ -2615,7 +2288,7 @@ async function advanceCombatInner(operation, bot, kit) {
         record(operation, kit, operation.withdrawReason);
         return { delayMs: 15_000 };
       }
-      const assigned = drones.length > 0 && drones.every((drone) => Number(drone.targetID) === Number(target.itemID));
+      const assigned = drones.some((drone) => Number(drone.targetID) === Number(target.itemID));
       // The shared combat step leads (roles, movement, focus fire; it fires
       // through the tactical AI when that is on); the tactical engine alone
       // is the fallback.
@@ -2624,14 +2297,7 @@ async function advanceCombatInner(operation, bot, kit) {
       const sustained = ownStep ? { delayMs: 4_000 } : fitDoctrines()?.engageCombatStep(bot, { session, scene, entity, target, space, mode: operation.mode });
       if (sustained && (assigned || !drones.length)) return { delayMs: sustained.delayMs };
       // [ENGAGEMENT-SEAM:A] Keep the revalidated target for maneuver/cadence.
-      // One confirmed drone is sufficient for mining cover. Keep the target
-      // while following as long as that assignment is within fitted range.
-      const distance = operation.miningEscortGroupKey ? state.distanceTo(target.itemID) : null;
-      const escortAssigned = Number.isFinite(distance) && distance <= Number(fit.droneControlRange) &&
-        drones.some((drone) => Number(drone.targetID) === Number(target.itemID));
-      if (pve || escortAssigned) {
-        continuingTarget = target;
-      } else if (assigned && !operation.miningEscortGroupKey) {
+      if (assigned) {
         if (!committedRuntime) return { delayMs: 15_000 };
         continuingTarget = target;
       } else {
@@ -2653,7 +2319,7 @@ async function advanceCombatInner(operation, bot, kit) {
       if (currentDrones.length) record(operation, kit, `Launched ${currentDrones.length} combat drone(s) through the drone service.`);
       return true;
     }
-    if (!pve && !launchRuntime && !preparePatrolFlight()) return { delayMs: 15_000 };
+    if (!launchRuntime && !preparePatrolFlight()) return { delayMs: 15_000 };
 
     const targets = continuingTarget ? null : operation.siteInstanceID
       ? listSiteEntities(scene, operation.siteInstanceID)
@@ -2677,7 +2343,6 @@ async function advanceCombatInner(operation, bot, kit) {
     if (launchRuntime && (!committed || (Number.isFinite(pursuitDistance) && !state.busy &&
         !launchRuntime.requiresPursuitWarp(pursuitDistance))) && !preparePatrolFlight()) return { delayMs: 15_000 };
     if (!activeTarget) {
-      if (pve) managePveModules(attached, state, pveFit, 0, 0, { fighting: false });
       if (operation.siteInstanceID) {
         if (!siteInstance) {
           operation.siteIncomplete = true;
@@ -2701,7 +2366,6 @@ async function advanceCombatInner(operation, bot, kit) {
             const result = space.approach(bot, gate.itemID, activationRange - 500);
             return result.success ? { delayMs: 10_000 } : kit.block(operation, "holding", result.message);
           }
-          if (pve && recallPveDrones(operation, drones, session, kit)) return { delayMs: 2_000 };
           try {
             new (require("../dungeon/keeperService"))().Handle_ActivateAccelerationGate([Number(gate.itemID)], session);
             record(operation, kit, `Activated unlocked site gate ${gate.itemID} through dungeon authority to enter the next room of ${operation.siteLabel}.`);
@@ -2726,16 +2390,18 @@ async function advanceCombatInner(operation, bot, kit) {
           kit.save(operation);
           return { delayMs: 15_000 };
         }
-        if (operation.miningEscortAnomalyInstanceID &&
-            typeof scene.getVisibleEntitiesForSession === "function") {
-          const now = Date.now();
-          if (!operation.miningEscortClearedAt) {
-            kit.record(operation, "Security scanned the mining anomaly grid and found no remaining hostile targets.");
-          }
-          operation.miningEscortClearedAt = now;
+        if (!Number(operation.emptySinceAt)) operation.emptySinceAt = Date.now();
+        if (Date.now() - Number(operation.emptySinceAt) >= EMPTY_SYSTEM_GRACE_MS) {
+          if (drones.length) require("../drone/droneRuntime").commandReturnBay(
+            session, drones.map((drone) => Number(drone.itemID)),
+          );
+          operation.stage = "return";
+          record(operation, kit, `No visible pirate NPCs remained on mining belt ${operation.miningEscortBeltID} for ${Math.round(EMPTY_SYSTEM_GRACE_MS / 1000)} seconds; the escort is returning to station.`);
           kit.save(operation);
+          return { delayMs: 15_000 };
         }
-        return { delayMs: 2_000 };
+        kit.save(operation);
+        return { delayMs: 15_000 };
       }
       if (!Number(operation.emptySinceAt)) operation.emptySinceAt = Date.now();
       // A gate camp holds its gate far longer than a patrol waits on a belt.
@@ -2753,30 +2419,7 @@ async function advanceCombatInner(operation, bot, kit) {
       kit.save(operation);
       return { delayMs: 15_000 };
     }
-    if (operation.miningEscortClearedAt) {
-      operation.miningEscortClearedAt = null;
-      kit.save(operation);
-    }
     operation.emptySinceAt = 0;
-    if (pve) {
-      const result = advancePveTarget({ bot, attached, state, fit: pveFit, target: activeTarget,
-        space, drones, droneTypeID: operation.combatDroneTypeID });
-      if (result.status === "unarmed") {
-        operation.siteIncomplete = true;
-        operation.siteFailureReason = "pve-no-usable-weapon-or-ammunition";
-        operation.stage = "return";
-        recordFailedAnomalySite(operation, operation.siteFailureReason);
-        record(operation, kit, "PvE anomaly is returning to resupply: no usable combat weapon, ammunition or drone flight remains.");
-        kit.save(operation);
-      } else if (Number(operation.targetID) !== Number(activeTarget.itemID) &&
-          (!operation.miningEscortWeaponFit || result.status === "engaged")) {
-        operation.targetID = Number(activeTarget.itemID);
-        operation.targetLabel = String(activeTarget.itemName || activeTarget.itemID);
-        record(operation, kit, `${operation.miningEscortWeaponFit ? "Mining escort" : "PvE anomaly"} engaging ${operation.targetLabel} at ${result.range || 0} m.`);
-        kit.save(operation);
-      }
-      return { delayMs: 2_000 };
-    }
     // [ENGAGEMENT-SEAM:A] BEGIN
     let engagement;
     try {
@@ -2791,7 +2434,7 @@ async function advanceCombatInner(operation, bot, kit) {
         stance: committed ? "committed" : "cautious", lock: false,
         checkEntry: committed && !continuingTarget && !require("./playerBotDefenseAssessment").enabled(scene.systemID),
         rangePolicy: committed || isDefensive ? "control" : "legacy",
-        cadence: { closingMs: 15_000, engagedMs: isDefensive && !(operation.miningEscortGroupKey && continuingTarget) ? 1_000 : 15_000 },
+        cadence: { closingMs: 15_000, engagedMs: isDefensive ? 1_000 : 15_000 },
         beforeEngage() {
           operation.targetID = targetID;
           operation.targetLabel = String(activeTarget.itemName || targetID);
@@ -2907,7 +2550,6 @@ async function advanceCombatInner(operation, bot, kit) {
   }
 
   if (operation.stage === "return") {
-    const pve = combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit === true || operation.measuredWeaponPatrol === true;
     // The live trip ends when the pilot turns for home: the flight back (on
     // paper, possibly hours with a busy scheduler) is not part of it.
     if (operation.liveTripBaseline && !operation.tripEndedAt) operation.tripEndedAt = Date.now();
@@ -2921,7 +2563,7 @@ async function advanceCombatInner(operation, bot, kit) {
       try { fitDoctrines()?.disengageCombat(bot, attached); } catch (_) {}
     }
     let alreadyTravellingHome = false;
-    if (drones.length && !pve) {
+    if (drones.length) {
       require("../drone/droneRuntime").commandReturnBay(session, drones.map((drone) => Number(drone.itemID)));
       if (!operation.emergencyRetreat) return { delayMs: 30_000 };
       const state = space.getSpaceState(bot);
@@ -3005,68 +2647,20 @@ async function advanceCombatInner(operation, bot, kit) {
     kit.save(operation);
   }
   if (operation.stage === "to-market") {
-    const lootDropoff = require("./playerBotLootSortingRuntime").playerCombatDropoffStationID(bot.corporationID);
-    if (lootDropoff) operation.marketStationID = lootDropoff;
-    const blueprints = require("./playerBotBlueprintLoot");
-    const depot = (!lootDropoff || operation.pendingIndustryLoot) && await blueprints.deposit(operation, bot, kit);
-    if (depot) return depot;
-    if (!lootDropoff && operation.pveLootCargo) {
-      const economy = require("./playerBotEconomyRuntime");
-      if (economy.isJitaStation(operation.marketStationID)) operation.marketStationID = economy.BOT_HUB_STATION_ID;
-    }
     const step = await kit.travelToStation(operation, bot, operation.marketStationID);
     if (step) return step;
-    if (!lootDropoff) blueprints.unloadUndelivered(operation, bot, kit);
-    if (lootDropoff || combatPolicy.isPveAnomaly(operation) || operation.miningEscortWeaponFit || operation.measuredWeaponPatrol) {
-      const fit = getActivePveFit(bot, space.getActorSession(bot).shipID);
-      const supply = require("./playerBotSupplyRuntime");
-      const ammoTypes = new Set(fit?.groups.weapons.flatMap(({ module }) =>
-        supply.compatibleWeaponCharges(module.typeID).map((charge) => Number(charge.typeID))) || []);
-      const lootTypes = operation.pveLootCargo
-        ? Object.keys(operation.pveLootCargo).map(Number)
-        : [...new Set(inventory.listCargo(bot).map((item) => Number(item.typeID)))];
-      if (lootDropoff || operation.pveLootCargo || operation.miningEscortWeaponFit || operation.measuredWeaponPatrol) {
-        operation.pveLootListing ||= {};
-      }
-      if (lootDropoff && operation.pveLootCargo && operation.pveLootBlueprintIDs?.length) {
-        operation.pveLootBlueprintIDs = operation.pveLootBlueprintIDs.filter((itemID) => {
-          const { unloaded } = inventory.unloadCargo(bot, null, 1, Number(itemID));
-          for (const [typeID, units] of Object.entries(unloaded || {})) {
-            if (units <= 0) continue;
-            operation.pveLootListing[typeID] = (operation.pveLootListing[typeID] || 0) + units;
-            const blueprintStacks = operation.pveLootBlueprintStacks ||= {};
-            (blueprintStacks[typeID] ||= []).push(Number(itemID));
-            return false;
-          }
-          return true;
-        });
-      }
-      for (const typeID of lootTypes) {
-        if (ammoTypes.has(typeID)) continue;
-        const moved = inventory.unloadCargo(bot, typeID, operation.pveLootCargo?.[typeID]);
-        if (operation.pveLootListing) {
-          const listedUnits = Math.min(Number(moved?.unloaded?.[typeID]) || 0,
-            operation.pveLootCargo ? operation.pveLootCargo[typeID] : Infinity);
-          operation.pveLootListing[typeID] = (operation.pveLootListing[typeID] || 0) + listedUnits;
-          if (operation.pveLootCargo) operation.pveLootCargo[typeID] -= listedUnits;
-          kit.save(operation);
-        }
-      }
-    } else {
-      inventory.unloadCargo(bot);
-    }
+    inventory.unloadCargo(bot);
     operation.stage = "market-sell";
     kit.save(operation);
   }
   if (operation.stage === "market-sell") {
     const currentSession = space.getActorSession(bot);
     const isCapsule = Number(currentSession.shipTypeID || 0) === 670;
-    const route = isCapsule || operation.pveLootListing
+    const route = isCapsule
       ? null
       : await kit.maybeBeginRegionalSaleRoute(operation, bot, operation.marketStationID, "market-sell");
     if (route) return route;
-    const sale = await kit.sellMiningOutput(operation, bot, operation.marketStationID, operation.pveLootListing);
-    if (sale?.review) return kit.block(operation, "review", sale.review);
+    await kit.sellMiningOutput(operation, bot, operation.marketStationID);
     if (operation.siteInstanceID && operation.siteCompleted !== true) {
       const site = getSiteInstance(operation);
       if (site && String(site.lifecycleState || "").toLowerCase() === "completed") {
@@ -3092,10 +2686,8 @@ async function advanceCombatInner(operation, bot, kit) {
         operation.siteAbandoned = true;
         operation.stage = "corp-share";
         kit.record(operation, `Combat income was settled, but ${operation.siteLabel} never reached the authority's completed state and no other eligible anomaly is available. The site remains explicitly incomplete.`);
-      } else if (!(operation.measuredWeaponPatrol
-        ? require("./playerBotCombatFitRuntime").getWeaponPatrolProfile(bot)
-        : require("./playerBotOperationRuntime").hasRoleShipFit(bot,
-          operation.mode === "piracy" ? "piracy" : "security", { pve: combatPolicy.isPveAnomaly(operation) }))) {
+      } else if (!require("./playerBotOperationRuntime").hasRoleShipFit(bot,
+        operation.mode === "piracy" ? "piracy" : "security")) {
         operation.marketStationID = normalizeID(operation.homeStationID) || operation.marketStationID;
         operation.optimizeMarketDestination = true;
         operation.siteIncomplete = true;
@@ -3185,9 +2777,6 @@ async function advanceCombatInner(operation, bot, kit) {
 }
 
 module.exports = {
-  getActivePveFit,
-  preparePveDeparture,
-  advancePveAmmoTravel,
   botVersusBotCombatEnabled,
   getCombatContext,
   getControlledDrones,

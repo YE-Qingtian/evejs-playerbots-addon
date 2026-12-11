@@ -138,8 +138,8 @@ test("Skill Injector progression preserves next-ship bankroll reserve and never 
   assert.doesNotMatch(skillsSource, /PASSIVE_SP_PER_HOUR|passiveSpBank|backfilledVeteran/);
 
   const skills = require(path.join(BOTS_DIR, "playerBotFitSkills.js"));
-  // Below 50M ISK floor (Decision 3: 0.1x injector pricing) -> 0 budget
-  assert.equal(skills.computeInjectorSurplusBudget({ characterID: 1, specialty: "security" }, 40_000_000), 0);
+  // Below 350M ISK floor -> 0 budget
+  assert.equal(skills.computeInjectorSurplusBudget({ characterID: 1, specialty: "security" }, 300_000_000), 0);
   // Well above reserve -> allocates at most 40% of surplus
   const highBudget = skills.computeInjectorSurplusBudget({ characterID: 1, specialty: "security" }, 2_000_000_000);
   assert.ok(highBudget > 0 && highBudget <= 2_000_000_000 * 0.4);

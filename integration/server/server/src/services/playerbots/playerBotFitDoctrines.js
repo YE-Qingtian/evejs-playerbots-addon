@@ -104,11 +104,7 @@ function trySubstituteModule(operation, typeID) {
 function tickDirectorPilot(bot) {
   if (!isEnabled()) return null;
   const flags = readLiveFlags();
-  const kits = require("./playerBotShipKitRuntime");
-  const goals = kits.get(bot) ? kits.trainingGoals(bot) : null;
-  if (goals && !goals.length) return null;
   return skills.tickPilotSkillEvolution(bot, {
-    goals,
     skillInjectorsEnabled: flags.skillInjectorsEnabled === true,
     capitalShipsEnabled: flags.capitalShipsEnabled === true,
   });
@@ -162,18 +158,6 @@ function isArmedOrCarrier(bot, entity) {
   return cap.weapons.length > 0 || cap.isCarrier;
 }
 
-function findInjectorTripStation(bot) {
-  if (!isSkillInjectorsEnabled()) return 0;
-  const kits = require("./playerBotShipKitRuntime");
-  const goals = kits.get(bot) ? kits.trainingGoals(bot) : null;
-  if (goals && !goals.length) return 0;
-  return skills.findInjectorTripStation(bot, { skillInjectorsEnabled: true, goals });
-}
-
-function isInjectorPurchaseInFlight(characterID) {
-  return skills.isInjectorPurchaseInFlight(characterID);
-}
-
 module.exports = {
   ENV_CAPITAL_SHIPS,
   ENV_SKILL_INJECTORS,
@@ -188,13 +172,11 @@ module.exports = {
   engageCombatStep,
   enhanceCombatFit,
   filterStandardLadder,
-  findInjectorTripStation,
   getSubcapitalCombatRungs,
   invalidateSettingsCache,
   isArmedOrCarrier,
   isCapitalShipsEnabled,
   isEnabled,
-  isInjectorPurchaseInFlight,
   isSkillInjectorsEnabled,
   isTackle,
   mergeRoleRungs,

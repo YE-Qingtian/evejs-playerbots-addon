@@ -249,29 +249,9 @@ function chooseCharge(options, distance) {
   return [...options].sort((a, b) => b.range - a.range)[0];
 }
 
-// Decision 1: randomly pick among compatible ammo options in cargo (preferring
-// those that reach `distance`, falling back to any compatible option).
-function chooseRandomAmmo(options, distance, rng = Math.random) {
-  if (!options.length) return null;
-  const reaching = options.filter((option) => option.range >= distance);
-  const pool = reaching.length ? reaching : options;
-  const idx = Math.min(pool.length - 1, Math.floor(Math.max(0, Number(rng()) || 0) * pool.length));
-  return pool[idx];
-}
-
-function isLaserTurret(moduleTypeID) {
-  try {
-    const info = require("../inventory/itemTypeRegistry").resolveItemByTypeID(positive(moduleTypeID));
-    // Real SDE: groupID 53 = Energy Weapon. If unknown (e.g., synthetic unit test stub), return true.
-    return !info || Number(info.groupID) === 53;
-  } catch (_) {
-    return true;
-  }
-}
-
 // Swap charges so the guns reach `distance`. Returns the number of weapons
-// told to reload. Per Decision 1, laser turrets swap frequency crystals by
-// range; projectile/hybrid/missile weapons reload randomly when empty.
+// told to reload. Missiles are left alone (their charge sets damage type,
+// and every missile of a size flies about as far).
 function pickAmmo(bot, attached, distance) {
   if (!bot || !attached || !attached.entity || !attached.session) return 0;
   const characterID = positive(bot.characterID);
@@ -293,7 +273,7 @@ function pickAmmo(bot, attached, distance) {
   const modules = deps.fitting().getFittedModuleItems(characterID, shipID) || [];
   let swapped = 0;
   for (const weapon of current.weapons) {
-    if (weapon.missile || !isLaserTurret(weapon.typeID)) continue;
+    if (weapon.missile) continue;
     const module = modules.find((item) => positive(item.itemID) === weapon.moduleID);
     if (!module) continue;
     const best = chooseCharge(ammoOptions(bot, shipID, module, ship), want);
@@ -318,9 +298,8 @@ function pickAmmo(bot, attached, distance) {
   return swapped;
 }
 
-// Load every gun and launcher that has nothing in it: laser turrets pick the
-// optimal frequency crystal for `distance`; non-laser weapons randomly pick
-// from compatible cargo ammo (Decision 1).
+// Load every gun and launcher that has nothing in it with the cargo charge
+// best at middling range (or, for missiles, the one that hits hardest).
 function loadEmptyWeapons(bot, session, shipID, distance = 15_000) {
   if (!bot || !session || !positive(shipID)) return 0;
   const characterID = positive(bot.characterID);
@@ -334,10 +313,7 @@ function loadEmptyWeapons(bot, session, shipID, distance = 15_000) {
   for (const module of modules) {
     if (waiting.has(positive(module.itemID)) || loadedCharge(bot, positive(shipID), module)) continue;
     const key = positive(module.typeID);
-    if (!groups.has(key)) {
-      const opts = ammoOptions(bot, positive(shipID), module, ship);
-      groups.set(key, isLaserTurret(key) ? chooseCharge(opts, distance) : chooseRandomAmmo(opts, distance));
-    }
+    if (!groups.has(key)) groups.set(key, chooseCharge(ammoOptions(bot, positive(shipID), module, ship), distance));
     const best = groups.get(key);
     if (!best) continue;
     try {
@@ -353,7 +329,6 @@ module.exports = {
   loadEmptyWeapons,
   ammoOptions,
   chooseCharge,
-  chooseRandomAmmo,
   pickAmmo,
   profile,
   _testing: { deps, profiles, lastSwap, weaponStats, loads, badCharges, checkLoads, reset() { profiles.clear(); lastSwap.clear(); loads.clear(); badCharges.clear(); } },

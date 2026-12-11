@@ -44,7 +44,6 @@ function positive(value) {
 }
 
 function enabled() {
-  if (String(process.env.EVEJS_PLAYER_BOTS_KEEP_ALL_ONLINE || "0").trim() === "1") return false;
   return String(process.env.EVEJS_PLAYER_BOTS_DOCKED_DATA || "1").trim() !== "0";
 }
 

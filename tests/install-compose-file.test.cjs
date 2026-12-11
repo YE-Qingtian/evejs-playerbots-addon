@@ -15,12 +15,12 @@ const addon = path.resolve(__dirname, "../addons/playerbots");
 test("install: .env gets COMPOSE_FILE with the bots' override, keeping what was there", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pb-env-"));
   const env = path.join(dir, ".env");
-  const sep = path.delimiter;
-  fs.writeFileSync(env, `OTHER=1\nCOMPOSE_FILE=compose.yaml${sep}extra.yaml\n`);
+  fs.writeFileSync(env, "OTHER=1\nCOMPOSE_FILE=compose.yaml:extra.yaml\n");
   const script = `import sys; sys.path.insert(0, ${JSON.stringify(addon)}); import install; install.update_env(__import__("pathlib").Path(${JSON.stringify(env)}))`;
   const run = spawnSync(python, ["-c", script], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   const text = fs.readFileSync(env, "utf8");
+  const sep = process.platform === "win32" ? ";" : ":";
   assert.match(text, /^OTHER=1$/m);
   assert.ok(text.includes(`COMPOSE_FILE=compose.yaml${sep}extra.yaml${sep}addons/playerbots/compose.override.yaml`), text);
   // Run again: no second copy of the override.

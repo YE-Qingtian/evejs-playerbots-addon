@@ -14,8 +14,8 @@
 // EVEJS_PLAYER_BOTS_LIVE_MAX_HEAP_PERCENT, and recovers back up to the
 // configured ceiling once load drops. Systems already live are kept while they
 // still qualify, so bots do not flip between live and paper.
-// EVEJS_PLAYER_BOTS_LIVE_BUDGET=0 (or dashboard liveBudget=0) turns it off
-// (only a player's area is live).
+// Off unless EVEJS_PLAYER_BOTS_LIVE_BUDGET (or the dashboard's liveBudget) is
+// set above 0: only a player's area is live.
 
 const { monitorEventLoopDelay } = require("node:perf_hooks");
 const v8 = require("node:v8");
@@ -37,6 +37,9 @@ function envNumber(name, fallback, min, max) {
   const value = raw === undefined || raw === "" ? NaN : Number(raw);
   return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.trunc(value))) : fallback;
 }
+// Off by default: out of sight, bots work on paper (simulated) and only a
+// player's area is live. A budget keeps busy systems live with nobody watching,
+// which on a busy server left pilots docked and connected, waiting for steps.
 const startBudget = () => {
   try {
     const configured = Number(require("./playerBotConfigurationRuntime").getSettings().liveBudget);

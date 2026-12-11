@@ -10,7 +10,7 @@ const vm = require("node:vm");
 const source = fs.readFileSync(require.resolve("../integration/server/server/src/services/playerbots/playerBotAutonomyRuntime"), "utf8");
 const body = source.slice(source.indexOf("const ROUTE_STALL_MS"), source.indexOf("async function handleNavigationJob"));
 
-function fixture({ pending = null, currentTask = null, hauling = false } = {}) {
+function fixture({ pending = null, currentTask = null } = {}) {
   const calls = { stopped: [], cancelled: [], warnings: [] };
   const task = { taskID: "PB1", kind: "playerbot.space.route", status: "queued", resourceOwnerCharacterID: 7, progress: { stage: "undocking" } };
   const modules = {
@@ -18,10 +18,7 @@ function fixture({ pending = null, currentTask = null, hauling = false } = {}) {
     "./playerBotLocalDefenseAdapter": { hasLease: () => false },
     "./playerBotOperationRuntime": {
       getOperation: () => ({ routeTaskID: "PB1" }),
-      stopOperation: (name) => {
-        calls.stopped.push(name);
-        return hauling ? { success: false, message: "The hauler is carrying corporation stock." } : { success: true, message: "stopped" };
-      },
+      stopOperation: (name) => { calls.stopped.push(name); return { success: true, message: "stopped" }; },
     },
     "./playerBotTaskRuntime": { getTask: () => task, cancelTask: (id) => calls.cancelled.push(id) },
     "../../utils/logger": { warn: (message) => calls.warnings.push(message) },
@@ -53,27 +50,4 @@ test("an hour without progress stops the operation, cancels the route and names 
   assert.deepEqual(f.calls.stopped, ["Pilot"]);
   assert.deepEqual(f.calls.cancelled, ["PB1"]);
   assert.match(f.calls.warnings[0], /made no progress for 61 min \(stage undocking; blockers: pending interruption retreat\)/);
-});
-
-
-test("a stalled navigation task is released even when cargo custody keeps the operation active", () => {
-  const f = fixture({ hauling: true });
-  f.task.updatedAt = new Date(Date.now() - f.STALL - 60_000).toISOString();
-  assert.equal(f.release(f.task).stalled, true);
-  assert.deepEqual(f.calls.cancelled, ["PB1"]);
-  assert.match(f.calls.warnings[0], /preserved the operation after cancelling its stalled route/);
-});
-
-test("a warp scramble defers navigation instead of using one of its failure attempts", () => {
-  const spaceSource = fs.readFileSync(require.resolve(
-    "../integration/server/server/src/services/playerbots/playerBotSpaceRuntime",
-  ), "utf8");
-  const warpRefusal = spaceSource.match(/function routeWarpRefusal[\s\S]*?\n}/)[0];
-  const result = vm.runInNewContext(warpRefusal + "\nrouteWarpRefusal");
-  const waiting = result({ blocked: true, message: "Pilot is warp scrambled." }, { gateID: 7 });
-  assert.equal(waiting.success, true);
-  assert.equal(waiting.deferred, true);
-  assert.equal(waiting.progress.stage, "interdiction-hold");
-  assert.equal(waiting.progress.gateID, 7);
-  assert.equal(result({ message: "Invalid gate." }, {}).success, false);
 });
