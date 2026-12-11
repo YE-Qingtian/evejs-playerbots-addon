@@ -75,8 +75,9 @@ function hasRoomForAnotherMember(memberLimit, memberCount) {
 }
 
 function effectiveCorporationMemberLimit(corporation) {
-  const limit = Number(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORPORATION_MEMBER_LIMIT || 0);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 15000 || corporation.isNPC !== false ||
+  // Player corporations (human CEO) get the configured cap, 12,000 when unset.
+  const limit = Number(process.env.EVEJS_PLAYER_BOTS_PLAYER_CORPORATION_MEMBER_LIMIT || 12000);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 15000 || corporation.isNPC === true ||
       corporation.deleted || !(Number(corporation.ceoID) > 0)) return corporation.memberLimit;
   const { hasBotProfile } = require("../playerbots/playerBotRuntime");
   return typeof hasBotProfile === "function" && !hasBotProfile(corporation.ceoID)
