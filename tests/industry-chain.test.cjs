@@ -98,3 +98,301 @@ test("delivery failures keep the original job and never make it claimable for in
     deps.space = priorSpace;
   }
 });
+
+// ---------------------------------------------------------------------------
+// A blueprint that is owned but busy (installed in a job, researching or being
+// copied) is not missing: prepareBlueprint must wait/requeue instead of
+// demanding another BPO purchase, a free copy must still be usable, and a
+// blocked job must not stop unrelated ready jobs from being claimed.
+
+function blueprintHarness(entries, options = {}) {
+  const deps = chain._testing.deps;
+  const saved = { graph: deps.graph, industry: deps.industry, itemStore: deps.itemStore, registry: deps.registry, industryStaticData: deps.industryStaticData, skillState: deps.skillState };
+  const states = new Map(entries.map((entry) => [entry.item.itemID, entry.state]));
+  const items = entries.map((entry) => entry.item);
+  let scans = 0;
+  deps.graph = () => ({
+    blueprintSource: (_graph, id) => ({ kind: (options.sources || {})[id] || "market" }),
+    getServerGraph: () => ({ blueprints: new Map([[501, { maxProductionLimit: 10 }], [1300, { maxProductionLimit: 10 }], [1400, { maxProductionLimit: 10 }]]) }),
+  });
+  deps.industry = () => ({
+    getBlueprintState: (itemID) => states.get(itemID) || {},
+    getBlueprintByItemID: (itemID) => items.find((item) => item.itemID === itemID) || null,
+  });
+  deps.itemStore = () => ({
+    ITEM_FLAGS: { HANGAR: 4 },
+    listContainerItems: () => { scans += 1; return items; },
+    listCharacterItems: () => [],
+    transferItemToOwnerLocationIdempotent: () => ({ success: true }),
+  });
+  deps.registry = () => ({ resolveItemByTypeID: (id) => ({ typeID: id, categoryID: 9 }) });
+  deps.industryStaticData = () => ({ getBlueprintByTypeID: () => null, getBlueprintDefinitionByTypeID: () => null });
+  deps.skillState = () => ({ getCharacterSkillMap: () => new Map() });
+  chain._testing.memory.plans = {};
+  return { restore: () => Object.assign(deps, saved), states, scans: () => scans };
+}
+
+function bpEntry(itemID, typeID, state) {
+  return { item: { itemID, typeID, ownerID: 98000002, locationID: 777, flagID: 117, singleton: true, stacksize: 1 }, state };
+}
+
+function bpPlan(jobs) {
+  return { corporationID: 98000002, officeID: 777, hubStationID: 60000001, jobs, nextJobID: 100, history: [] };
+}
+
+const bpBot = { characterID: 7, corporationID: 98000002 };
+const bpKit = { record() {}, save() {} };
+
+test("manufacturing waits for a busy BPO instead of buying another", async () => {
+  const { restore } = blueprintHarness([bpEntry(5011, 501, { original: true, materialEfficiency: 10, jobID: 9001 })]);
+  try {
+    const job = { id: 1, activity: "manufacturing", activityID: 1, blueprintTypeID: 501, productTypeID: 500, runs: 2, materials: [], status: "claimed", claimedBy: 7 };
+    const plan = bpPlan([job]);
+    const prepared = await chain._testing.prepareBlueprint(plan, bpBot, job, {}, bpKit);
+    assert.match(prepared.requeued || "", /in use|busy/i);
+    assert.equal(prepared.missing, undefined, "no duplicate BPO demand");
+    assert.equal(prepared.blueprint, undefined);
+    assert.equal(job.status, "queued");
+    assert.equal(plan.jobs.length, 1, "no science job inserted for a busy original");
+  } finally { restore(); }
+});
+
+test("research and copying science wait for a busy BPO instead of buying another", async () => {
+  for (const activity of ["research_material", "copying"]) {
+    const { restore } = blueprintHarness([bpEntry(5011, 501, { original: true, materialEfficiency: 0, jobID: 9002 })]);
+    try {
+      const job = { id: 1, activity, activityID: activity === "copying" ? 5 : 4, blueprintTypeID: 501, productTypeID: 501, runs: 1, materials: [], science: true, status: "claimed", claimedBy: 7 };
+      const plan = bpPlan([job]);
+      const prepared = await chain._testing.prepareBlueprint(plan, bpBot, job, {}, bpKit);
+      assert.match(prepared.requeued || "", /in use|busy/i, activity);
+      assert.equal(prepared.missing, undefined, `${activity} must not demand a second BPO`);
+      assert.equal(job.status, "queued", activity);
+    } finally { restore(); }
+  }
+});
+
+test("manufacturing continues on a free copy while the BPO is busy", async () => {
+  const { restore } = blueprintHarness([
+    bpEntry(5011, 501, { original: true, materialEfficiency: 0, jobID: 9003 }),
+    bpEntry(5012, 501, { original: false, materialEfficiency: 0, runsRemaining: 12 }),
+  ]);
+  try {
+    const job = { id: 1, activity: "manufacturing", activityID: 1, blueprintTypeID: 501, productTypeID: 500, runs: 3, materials: [], status: "claimed", claimedBy: 7 };
+    const plan = bpPlan([job]);
+    const prepared = await chain._testing.prepareBlueprint(plan, bpBot, job, {}, bpKit);
+    assert.equal(prepared.missing, undefined);
+    assert.equal(prepared.requeued, undefined);
+    assert.equal(prepared.blueprint && prepared.blueprint.itemID, 5012, "the copy runs the job");
+    assert.equal(plan.jobs.length, 1, "no research inserted while building on the copy");
+  } finally { restore(); }
+});
+
+test("invention waits for a busy BPO instead of buying another or queueing a copy", async () => {
+  const { restore } = blueprintHarness([bpEntry(1301, 1300, { original: true, materialEfficiency: 10, jobID: 9004 })]);
+  try {
+    const job = { id: 1, activity: "invention", activityID: 8, blueprintTypeID: 1300, productTypeID: 1400, runs: 2, materials: [], status: "claimed", claimedBy: 7 };
+    const plan = bpPlan([job]);
+    const prepared = await chain._testing.prepareBlueprint(plan, bpBot, job, {}, bpKit);
+    assert.match(prepared.requeued || "", /in use|busy|waiting/i);
+    assert.equal(prepared.missing, undefined, "no duplicate BPO demand");
+    assert.equal(job.status, "queued");
+    assert.equal(job.copyQueued, undefined, "copying was not queued on a busy original");
+    assert.equal(plan.jobs.length, 1);
+  } finally { restore(); }
+});
+
+test("invention waits for an already-open copy job while the BPO is busy copying", async () => {
+  const { restore } = blueprintHarness([bpEntry(1301, 1300, { original: true, materialEfficiency: 10, jobID: 9005 })]);
+  try {
+    const copying = { id: 1, activity: "copying", activityID: 5, blueprintTypeID: 1300, productTypeID: 1300, runs: 1, licensedRuns: 2, materials: [], science: true, status: "running", industryJobID: 55 };
+    const job = { id: 2, activity: "invention", activityID: 8, blueprintTypeID: 1300, productTypeID: 1400, runs: 2, materials: [], copyQueued: true, status: "claimed", claimedBy: 7 };
+    const plan = bpPlan([copying, job]);
+    const prepared = await chain._testing.prepareBlueprint(plan, bpBot, job, {}, bpKit);
+    assert.match(prepared.requeued || "", /copy|waiting/i);
+    assert.equal(prepared.missing, undefined, "no duplicate BPO demand while the copy is made");
+    assert.equal(job.status, "queued");
+    assert.equal(plan.jobs.length, 2, "no second copying job");
+    assert.equal(plan.jobs[0].activity, "copying");
+    assert.equal(plan.jobs[0].status, "running", "the open copy job is untouched");
+  } finally { restore(); }
+});
+
+test("a second job waits for a pending blueprint procurement instead of buying a duplicate", async () => {
+  const { restore } = blueprintHarness([]);
+  try {
+    const claimed = { id: 1, activity: "manufacturing", activityID: 1, blueprintTypeID: 501, productTypeID: 500, runs: 1, materials: [], status: "claimed", claimedBy: 8 };
+    const job = { id: 2, activity: "manufacturing", activityID: 1, blueprintTypeID: 501, productTypeID: 500, runs: 1, materials: [], status: "claimed", claimedBy: 7 };
+    const plan = bpPlan([claimed, job]);
+    const prepared = await chain._testing.prepareBlueprint(plan, bpBot, job, {}, bpKit);
+    assert.match(prepared.requeued || "", /waiting|pending|in progress/i);
+    assert.equal(prepared.missing, undefined, "the claimed first job owns the purchase");
+    assert.equal(job.status, "queued");
+  } finally { restore(); }
+});
+
+test("the first purchase is still demanded when no blueprint is owned or pending", async () => {
+  const { restore } = blueprintHarness([]);
+  try {
+    const job = { id: 1, activity: "manufacturing", activityID: 1, blueprintTypeID: 501, productTypeID: 500, runs: 1, materials: [], status: "claimed", claimedBy: 7 };
+    const plan = bpPlan([job]);
+    const prepared = await chain._testing.prepareBlueprint(plan, bpBot, job, {}, bpKit);
+    assert.deepEqual(prepared.missing, [{ typeID: 501, quantity: 1, blueprint: true }]);
+    assert.equal(prepared.requeued, undefined);
+  } finally { restore(); }
+});
+
+test("invention still queues one copy from a free BPO (prior behavior preserved)", async () => {
+  const { restore } = blueprintHarness([bpEntry(1301, 1300, { original: true, materialEfficiency: 10 })]);
+  try {
+    const job = { id: 1, activity: "invention", activityID: 8, blueprintTypeID: 1300, productTypeID: 1400, runs: 2, materials: [], status: "claimed", claimedBy: 7 };
+    const plan = bpPlan([job]);
+    const prepared = await chain._testing.prepareBlueprint(plan, bpBot, job, {}, bpKit);
+    assert.match(prepared.requeued || "", /copy the original/i);
+    assert.equal(prepared.missing, undefined);
+    assert.equal(job.copyQueued, true);
+    assert.equal(job.status, "queued");
+    assert.equal(plan.jobs.length, 2);
+    assert.equal(plan.jobs[0].activity, "copying");
+    assert.equal(plan.jobs[0].productTypeID, 1300);
+    assert.equal(plan.jobs[0].science, true);
+  } finally { restore(); }
+});
+
+test("manufacturing still queues research from a free unresearched BPO (prior behavior preserved)", async () => {
+  const { restore } = blueprintHarness([bpEntry(5011, 501, { original: true, materialEfficiency: 0 })]);
+  try {
+    const job = { id: 1, activity: "manufacturing", activityID: 1, blueprintTypeID: 501, productTypeID: 500, runs: 2, materials: [], status: "claimed", claimedBy: 7 };
+    const plan = bpPlan([job]);
+    const prepared = await chain._testing.prepareBlueprint(plan, bpBot, job, {}, bpKit);
+    assert.match(prepared.requeued || "", /research the original/i);
+    assert.equal(prepared.missing, undefined);
+    assert.equal(job.researchQueued, true);
+    assert.equal(plan.jobs.length, 2);
+    assert.equal(plan.jobs[0].activity, "research_material");
+    assert.equal(plan.jobs[0].productTypeID, 501);
+  } finally { restore(); }
+});
+
+test("claiming skips a job whose BPO is busy and takes an unrelated ready job instead", () => {
+  const busy = bpEntry(5011, 501, { original: true, materialEfficiency: 10, jobID: 9006 });
+  const { restore } = blueprintHarness([busy]);
+  try {
+    const blocked = { id: 1, activity: "manufacturing", blueprintTypeID: 501, productTypeID: 500, runs: 1, materials: [], status: "queued" };
+    const unrelated = { id: 2, activity: "manufacturing", blueprintTypeID: 502, productTypeID: 600, runs: 1, materials: [], status: "queued" };
+    const plan = bpPlan([blocked, unrelated]);
+    assert.equal(chain._testing.claimJob(plan, 7).id, 2, "unrelated job progresses while the BPO is busy");
+    assert.equal(blocked.status, "queued");
+    delete busy.state.jobID;
+    assert.equal(chain._testing.claimJob(plan, 8).id, 1, "the blocked job is claimable once the BPO frees");
+  } finally { restore(); }
+});
+
+test("claiming skips a duplicate blueprint demand while another job has it claimed", () => {
+  const { restore } = blueprintHarness([]);
+  try {
+    const claimed = { id: 1, activity: "manufacturing", blueprintTypeID: 501, productTypeID: 500, runs: 1, materials: [], status: "claimed", claimedBy: 8 };
+    const duplicate = { id: 2, activity: "manufacturing", blueprintTypeID: 501, productTypeID: 5010, runs: 1, materials: [], status: "queued" };
+    const unrelated = { id: 3, activity: "manufacturing", blueprintTypeID: 502, productTypeID: 600, runs: 1, materials: [], status: "queued" };
+    const plan = bpPlan([claimed, duplicate, unrelated]);
+    assert.equal(chain._testing.claimJob(plan, 7).id, 3, "pending procurement does not starve unrelated work");
+    assert.equal(duplicate.status, "queued");
+    claimed.status = "done";
+    assert.equal(chain._testing.claimJob(plan, 7).id, 2, "the waiting job claims once the first is done");
+  } finally { restore(); }
+});
+
+test("two queued science jobs on one BPO claim in order, never mutually blocking", () => {
+  const { restore } = blueprintHarness([bpEntry(5011, 501, { original: true, materialEfficiency: 0 })]);
+  try {
+    const first = { id: 1, activity: "research_material", blueprintTypeID: 501, productTypeID: 501, runs: 5, materials: [], science: true, status: "queued" };
+    const second = { id: 2, activity: "copying", blueprintTypeID: 501, productTypeID: 501, runs: 1, materials: [], science: true, status: "queued" };
+    const plan = bpPlan([first, second]);
+    assert.equal(chain._testing.claimJob(plan, 7).id, 1, "the first queued science job proceeds");
+    assert.equal(chain._testing.claimJob(plan, 8), null, "the second waits behind the claimed first, not mutually with it");
+    assert.equal(second.status, "queued");
+    first.status = "done";
+    assert.equal(chain._testing.claimJob(plan, 8).id, 2, "the second science job is not starved once the first finishes");
+  } finally { restore(); }
+});
+
+test("science with only a free copy claims and demands the missing original", async () => {
+  const { restore } = blueprintHarness([bpEntry(5012, 501, { original: false, materialEfficiency: 0, runsRemaining: 12 })]);
+  try {
+    const first = { id: 1, activity: "research_material", activityID: 4, blueprintTypeID: 501, productTypeID: 501, runs: 5, materials: [], science: true, status: "queued" };
+    const second = { id: 2, activity: "copying", activityID: 5, blueprintTypeID: 501, productTypeID: 501, runs: 1, materials: [], science: true, status: "queued" };
+    const plan = bpPlan([first, second]);
+    assert.equal(chain._testing.claimJob(plan, 7).id, 1, "a lone copy does not block the science that needs the original");
+    const prepared = await chain._testing.prepareBlueprint(plan, bpBot, first, {}, bpKit);
+    assert.deepEqual(prepared.missing, [{ typeID: 501, quantity: 1, blueprint: true }], "the original is demanded, not waited for forever");
+    assert.equal(prepared.requeued, undefined, "queued science behind it does not block the first science job");
+    assert.equal(first.status, "claimed");
+    assert.equal(second.status, "queued");
+  } finally { restore(); }
+});
+
+test("a claim pass scans corp inventory once across blueprint types, and not at all when lazy", () => {
+  const { restore, scans } = blueprintHarness([
+    bpEntry(5011, 501, { original: true, materialEfficiency: 10, jobID: 9101 }),
+    bpEntry(5021, 502, { original: true, materialEfficiency: 10, jobID: 9102 }),
+    bpEntry(5031, 503, { original: true, materialEfficiency: 10, jobID: 9103 }),
+  ]);
+  try {
+    const buyPlan = bpPlan([{ id: 1, activity: "manufacturing", blueprintTypeID: 501, productTypeID: 500, runs: 1, materials: [], status: "queued", buyInstead: true }]);
+    assert.equal(chain._testing.claimJob(buyPlan, 7).id, 1);
+    assert.equal(scans(), 0, "buy-instead work never touches inventory");
+    const blocked = [501, 502, 503].map((blueprintTypeID, index) => ({
+      id: index + 1, activity: "manufacturing", blueprintTypeID, productTypeID: 500 + index, runs: 1, materials: [], status: "queued",
+    }));
+    const unrelated = { id: 4, activity: "manufacturing", blueprintTypeID: 504, productTypeID: 600, runs: 1, materials: [], status: "queued" };
+    const plan = bpPlan([...blocked, unrelated]);
+    assert.equal(chain._testing.claimJob(plan, 7).id, 4, "unrelated work is claimed after the busy types");
+    assert.equal(scans(), 1, "one inventory scan serves every blueprint type in the pass");
+  } finally { restore(); }
+});
+
+test("a T2 job with no invented copy and no invention job uses the unbuildable recovery instead of waiting forever", async () => {
+  const { restore } = blueprintHarness([], { sources: { 1400: "invention" } });
+  try {
+    const orphan = { id: 1, activity: "manufacturing", activityID: 1, blueprintTypeID: 1400, productTypeID: 1500, runs: 2, materials: [], status: "claimed", claimedBy: 7 };
+    const orphanPlan = bpPlan([orphan]);
+    const prepared = await chain._testing.prepareBlueprint(orphanPlan, bpBot, orphan, {}, bpKit);
+    assert.match(prepared.requeued || "", /no invented blueprint|buying/i);
+    assert.equal(prepared.missing, undefined);
+    assert.equal(prepared.blueprint, undefined);
+    assert.equal(orphan.buyInstead, true, "the existing recovery buys the product instead");
+    assert.equal(orphan.status, "queued");
+    assert.ok(Number(orphanPlan.unbuildable && orphanPlan.unbuildable["1500"]) > Date.now());
+    const invention = { id: 1, activity: "invention", activityID: 8, blueprintTypeID: 1300, productTypeID: 1400, runs: 2, materials: [], status: "queued" };
+    const waiting = { id: 2, activity: "manufacturing", activityID: 1, blueprintTypeID: 1400, productTypeID: 1500, runs: 2, materials: [], status: "claimed", claimedBy: 7 };
+    const waitingPlan = bpPlan([invention, waiting]);
+    const waited = await chain._testing.prepareBlueprint(waitingPlan, bpBot, waiting, {}, bpKit);
+    assert.match(waited.requeued || "", /waiting for invention/i, "an outstanding invention still makes the job wait");
+    assert.equal(waiting.buyInstead, undefined);
+    assert.equal(waiting.status, "queued");
+  } finally { restore(); }
+});
+
+test("with original and copy free, a job behind a claimed or running blueprint job selects the copy", async () => {
+  const { restore } = blueprintHarness([
+    bpEntry(5011, 501, { original: true, materialEfficiency: 10 }),
+    bpEntry(5012, 501, { original: false, materialEfficiency: 0, runsRemaining: 12 }),
+  ]);
+  try {
+    const claimed = { id: 1, activity: "manufacturing", blueprintTypeID: 501, productTypeID: 500, runs: 1, materials: [], status: "claimed", claimedBy: 8 };
+    const job = { id: 2, activity: "manufacturing", activityID: 1, blueprintTypeID: 501, productTypeID: 5000, runs: 2, materials: [], status: "queued" };
+    const claimedPlan = bpPlan([claimed, job]);
+    assert.equal(chain._testing.claimJob(claimedPlan, 7).id, 2, "the free copy lets it claim in parallel");
+    const prepared = await chain._testing.prepareBlueprint(claimedPlan, bpBot, job, {}, bpKit);
+    assert.equal(prepared.blueprint && prepared.blueprint.itemID, 5012, "the copy is selected, not the claimed job's original");
+    assert.equal(prepared.missing, undefined);
+    assert.equal(prepared.requeued, undefined);
+    assert.equal(claimedPlan.jobs.length, 2);
+    const running = { id: 1, activity: "copying", activityID: 5, blueprintTypeID: 501, productTypeID: 501, runs: 1, materials: [], science: true, status: "running", industryJobID: 56 };
+    const job2 = { id: 2, activity: "manufacturing", activityID: 1, blueprintTypeID: 501, productTypeID: 5000, runs: 2, materials: [], status: "claimed", claimedBy: 7 };
+    const runningPlan = bpPlan([running, job2]);
+    const prepared2 = await chain._testing.prepareBlueprint(runningPlan, bpBot, job2, {}, bpKit);
+    assert.equal(prepared2.blueprint && prepared2.blueprint.itemID, 5012, "a running job on the blueprint also leaves the copy to select");
+    assert.equal(runningPlan.jobs.length, 2);
+    assert.equal(running.status, "running", "the running job is untouched");
+  } finally { restore(); }
+});

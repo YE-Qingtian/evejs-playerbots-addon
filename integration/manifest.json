@@ -1076,8 +1076,8 @@
     "server/src/services/playerbots/playerBotIndustryChainRuntime.js": {
       "baseSha256": null,
       "subsystem": "playerbots-core",
-      "sourceSha256": "6916da02b3d0de0b2ba6ba1139db6f0a43a8a34cfd38e25be66686f3e20ac1fb",
-      "overlaySha256": "6916da02b3d0de0b2ba6ba1139db6f0a43a8a34cfd38e25be66686f3e20ac1fb"
+      "sourceSha256": "031574e375c36aa5e19ff3eb597dfb79fc8fe63836f3986ef434face871d60ff",
+      "overlaySha256": "031574e375c36aa5e19ff3eb597dfb79fc8fe63836f3986ef434face871d60ff"
     },
     "server/src/services/playerbots/playerBotIndustryCycleRuntime.js": {
       "baseSha256": null,
