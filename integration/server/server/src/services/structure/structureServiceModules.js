@@ -99,10 +99,15 @@ function getStructureServiceModuleProximityConflict(structure, moduleItem) {
   if (!structure || !moduleItem) {
     return null;
   }
-  const candidates = structureState.listStructuresForSystem(
-    structure.solarSystemID,
-    { includeDestroyed: true, refresh: false },
-  );
+  const candidates = typeof structureState.peekStructuresForSystem === "function"
+    ? structureState.peekStructuresForSystem(
+        structure.solarSystemID,
+        { includeDestroyed: true },
+      )
+    : structureState.listStructuresForSystem(
+        structure.solarSystemID,
+        { includeDestroyed: true, refresh: false },
+      );
   for (const serviceID of getStructureServiceIDsForModuleType(moduleItem.typeID)) {
     const conflict = findServiceProximityConflict(structure, serviceID, candidates);
     if (conflict) {
@@ -254,14 +259,16 @@ function appendStructureLocationFuelModifierEntries(destination, sourceItem, mod
   }
 }
 
-function buildStructureServiceModuleEffectiveAttributeMap(structureID, moduleItem) {
+function buildStructureServiceModuleEffectiveAttributeMap(structureID, moduleItem, options = {}) {
   const moduleTypeID = toPositiveInt(moduleItem && moduleItem.typeID, 0);
   const attributes = getTypeAttributeMap(moduleTypeID);
   if (!structureID || !moduleItem || moduleTypeID <= 0) {
     return attributes;
   }
 
-  const structure = structureState.getStructureByID(structureID, { refresh: false });
+  const structure =
+    (options && options.structure) ||
+    structureState.getStructureByID(structureID, { refresh: false });
   const modifierEntries = [];
   if (structure && toPositiveInt(structure.typeID, 0) > 0) {
     appendStructureLocationFuelModifierEntries(
@@ -271,7 +278,12 @@ function buildStructureServiceModuleEffectiveAttributeMap(structureID, moduleIte
       { sourceKind: "structureHull" },
     );
   }
-  for (const sourceItem of listContainerItems(null, structureID, null)) {
+  const fittedItems = Array.isArray(options && options.fittedItems)
+    ? options.fittedItems
+    : listContainerItems(null, structureID, null, null, {
+        where: (entry) => entry && isShipFittingFlag(entry.flagID),
+      });
+  for (const sourceItem of fittedItems) {
     if (!sourceItem || toInt(sourceItem.itemID, 0) === toInt(moduleItem.itemID, 0)) {
       continue;
     }
@@ -292,13 +304,13 @@ function buildStructureServiceModuleEffectiveAttributeMap(structureID, moduleIte
   return attributes;
 }
 
-function getEffectiveStructureServiceModuleCycleFuelNeed(structureID, moduleItem) {
-  const attributes = buildStructureServiceModuleEffectiveAttributeMap(structureID, moduleItem);
+function getEffectiveStructureServiceModuleCycleFuelNeed(structureID, moduleItem, options = {}) {
+  const attributes = buildStructureServiceModuleEffectiveAttributeMap(structureID, moduleItem, options);
   return Math.max(0, toFiniteNumber(attributes[ATTRIBUTE_SERVICE_MODULE_FUEL_AMOUNT], 0));
 }
 
-function getEffectiveStructureServiceModuleOnlineFuelNeed(structureID, moduleItem) {
-  const attributes = buildStructureServiceModuleEffectiveAttributeMap(structureID, moduleItem);
+function getEffectiveStructureServiceModuleOnlineFuelNeed(structureID, moduleItem, options = {}) {
+  const attributes = buildStructureServiceModuleEffectiveAttributeMap(structureID, moduleItem, options);
   const explicitOnlineFuel = toFiniteNumber(
     attributes[ATTRIBUTE_SERVICE_MODULE_ONLINE_FUEL_AMOUNT],
     0,
@@ -306,7 +318,7 @@ function getEffectiveStructureServiceModuleOnlineFuelNeed(structureID, moduleIte
   if (explicitOnlineFuel > 0) {
     return Math.max(0, explicitOnlineFuel);
   }
-  return getEffectiveStructureServiceModuleCycleFuelNeed(structureID, moduleItem) *
+  return getEffectiveStructureServiceModuleCycleFuelNeed(structureID, moduleItem, options) *
     DEFAULT_SERVICE_ONLINE_FUEL_HOURS;
 }
 
@@ -655,7 +667,9 @@ function resolveServiceModuleLastFuelConsumptionAt(moduleItem, nextCycleAt, nowM
 
 function consumeStructureServiceModuleCycleFuel(structureID, moduleItem, options = {}) {
   const nowMs = Math.max(0, toInt(options.nowMs, Date.now()));
-  const structure = structureState.getStructureByID(structureID, { refresh: false });
+  const structure =
+    (options && options.structure) ||
+    structureState.getStructureByID(structureID, { refresh: false });
   if (getMetenoxDrillModule().isIntegratedDrill(structure, moduleItem)) {
     return getMetenoxDrillModule().followDrillServiceCycle(structure, moduleItem, nowMs);
   }
@@ -699,6 +713,7 @@ function consumeStructureServiceModuleCycleFuel(structureID, moduleItem, options
   const cycleFuelNeed = getEffectiveStructureServiceModuleCycleFuelNeed(
     structureID,
     stampedModule,
+    options,
   );
   if (cycleFuelNeed <= 0) {
     return {
@@ -795,14 +810,20 @@ function estimateStructureServiceFuelExpiresAt(structureID, nowMs = Date.now()) 
   }
   const structure = structureState.getStructureByID(numericStructureID, { refresh: false });
   const flexBuiltIns = require("./structureFlexBuiltIns");
-  const cycles = listOnlineStructureServiceModules(numericStructureID)
+  const fittedItems = listContainerItems(null, numericStructureID, null, null, {
+    where: (entry) => entry && isShipFittingFlag(entry.flagID),
+  });
+  const estimateOptions = { structure, fittedItems };
+  const cycles = fittedItems
+    .filter(isStructureServiceModuleItem)
+    .filter((item) => isEffectivelyOnlineModule(item))
     .filter((moduleItem) => !getMetenoxDrillModule().isIntegratedDrill(structure, moduleItem))
     .filter((moduleItem) => !flexBuiltIns.isIntegratedFlexModule(structure, moduleItem))
     .map((moduleItem) => {
       const moduleState = (moduleItem && moduleItem.moduleState) || {};
       const nextCycleAt = toInt(moduleState.serviceFuelNextCycleAt, 0);
       return {
-        need: getEffectiveStructureServiceModuleCycleFuelNeed(numericStructureID, moduleItem),
+        need: getEffectiveStructureServiceModuleCycleFuelNeed(numericStructureID, moduleItem, estimateOptions),
         remainder: toFiniteNumber(moduleState.serviceFuelRemainder, 0),
         nextCycleAt: nextCycleAt > 0 ? nextCycleAt : toInt(nowMs, Date.now()) + SERVICE_FUEL_CYCLE_MS,
       };
@@ -831,12 +852,12 @@ function estimateStructureServiceFuelExpiresAt(structureID, nowMs = Date.now()) 
 // Whether the fuel bay holds less than a day of the online modules' hourly
 // need, and what it holds as [[quantity, typeID], ...]. FLEX and Metenox
 // built-ins have their own fuel and reagent alerts.
-function resolveLowFuelState(structureID, structure, onlineModules) {
+function resolveLowFuelState(structureID, structure, onlineModules, options = {}) {
   const flexBuiltIns = require("./structureFlexBuiltIns");
   const hourlyNeed = (Array.isArray(onlineModules) ? onlineModules : [])
     .filter((moduleItem) => !getMetenoxDrillModule().isIntegratedDrill(structure, moduleItem))
     .filter((moduleItem) => !flexBuiltIns.isIntegratedFlexModule(structure, moduleItem))
-    .reduce((sum, moduleItem) => sum + getEffectiveStructureServiceModuleCycleFuelNeed(structureID, moduleItem), 0);
+    .reduce((sum, moduleItem) => sum + getEffectiveStructureServiceModuleCycleFuelNeed(structureID, moduleItem, options), 0);
   const quantityByTypeID = new Map();
   for (const item of getStructureFuelCandidateItems(structureID)) {
     const typeID = toPositiveInt(item.typeID, 0);
@@ -875,8 +896,21 @@ function syncStructureServiceModuleState(structureID, options = {}) {
   const beforeStructure = structureState.getStructureByID(numericStructureID, { refresh: false });
   const builtInResult = require("./structureFlexBuiltIns").ensureFlexServiceModule(beforeStructure);
   if (!builtInResult.success) return builtInResult;
-  const fittedModules = listFittedStructureServiceModules(numericStructureID);
-  const rawOnlineModules = listOnlineStructureServiceModules(numericStructureID);
+  const allFittedItems = listContainerItems(null, numericStructureID, null, null, {
+    where: (entry) => entry && isShipFittingFlag(entry.flagID),
+  });
+  const fittedModules = allFittedItems
+    .filter(isStructureServiceModuleItem)
+    .sort((left, right) => (
+      toInt(left.flagID, 0) - toInt(right.flagID, 0) ||
+      toInt(left.itemID, 0) - toInt(right.itemID, 0)
+    ));
+  const rawOnlineModules = fittedModules.filter((item) => isEffectivelyOnlineModule(item));
+  const syncCycleOptions = {
+    ...options,
+    structure: beforeStructure,
+    fittedItems: allFittedItems,
+  };
   const onlineModules = [];
   const fuelCycleChanges = [];
   const offlinedModuleIDs = [];
@@ -891,7 +925,7 @@ function syncStructureServiceModuleState(structureID, options = {}) {
     const fuelCycleResult = consumeStructureServiceModuleCycleFuel(
       numericStructureID,
       moduleItem,
-      options,
+      syncCycleOptions,
     );
     fuelCycleChanges.push(...((fuelCycleResult && fuelCycleResult.changes) || []));
     if (fuelCycleResult && fuelCycleResult.success === true) {
@@ -939,7 +973,7 @@ function syncStructureServiceModuleState(structureID, options = {}) {
   // Notifications/Structures/bodyStructureFuelAlert). It is sent once when the
   // bay falls under a day of the online modules' hourly need, and re-armed when
   // the bay is back above a day.
-  const lowFuel = resolveLowFuelState(numericStructureID, beforeStructure, onlineModules);
+  const lowFuel = resolveLowFuelState(numericStructureID, beforeStructure, onlineModules, syncCycleOptions);
   let sendLowFuelAlert = false;
   const updateResult = structureState.updateStructureRecord(numericStructureID, (current) => {
     const nextServiceStates = {

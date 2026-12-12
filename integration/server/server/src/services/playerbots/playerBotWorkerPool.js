@@ -80,7 +80,25 @@ function createComputePool(options = {}) {
   }
 
   function spawnWorker() {
-    const workerOpts = workerEnv ? { env: workerEnv } : undefined;
+    const maxOldGenerationSizeMb = Math.max(
+      64,
+      Math.trunc(
+        Number(
+          process.env.EVEJS_PLAYER_BOTS_COMPUTE_MAX_OLD_SPACE_MB ??
+            process.env.EVEJS_PLAYERBOTS_COMPUTE_MAX_OLD_SPACE_MB,
+        ) || 128,
+      ),
+    );
+    const workerOpts = {
+      execArgv: [],
+      env: {
+        ...(workerEnv || process.env),
+        NODE_OPTIONS: "",
+      },
+      resourceLimits: {
+        maxOldGenerationSizeMb,
+      },
+    };
     const worker = new Worker(workerFile, workerOpts);
     if (typeof worker.unref === "function") worker.unref();
     const slot = { worker, current: null, dead: false };

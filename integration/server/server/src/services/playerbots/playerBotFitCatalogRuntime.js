@@ -150,24 +150,88 @@ function rungFor(position, tier, role = "security", options = {}) {
     const planned = record && deps.planner().buildFitPlan(record);
     if (planned && planned.success) {
       const plan = planned.plan;
-      const weapons = plan.moduleTypeIDs.filter(isWeapon).length;
-      const drones = plan.droneTypeIDs.filter(isCombatDrone).length;
-      const charged = plan.cargoPlan.length > 0;
-      const usable = role === "mining" ? plan.moduleTypeIDs.some(isMiner)
+      let commandBurstsKept = 0;
+      const keepModule = (modTypeID) => {
+        const gid = Number((deps.registry().resolveItemByTypeID(positive(modTypeID)) || {}).groupID) || 0;
+        if (gid === 1770) {
+          if (commandBurstsKept >= 1) return false;
+          commandBurstsKept += 1;
+        }
+        return true;
+      };
+      const rawSlotPlan = Array.isArray(plan.fitSlotPlan) ? plan.fitSlotPlan : [];
+      let weaponDowngraded = false;
+      const cleanSlotPlan = rawSlotPlan
+        .filter((slot) => keepModule(slot && slot.typeID))
+        .map((slot) => {
+          const origID = positive(slot && slot.typeID);
+          const mapped = seededCatalogModuleType(origID);
+          if (mapped && mapped !== origID) {
+            if (isWeapon(origID) || isWeapon(mapped)) weaponDowngraded = true;
+            return { ...slot, typeID: mapped };
+          }
+          return slot;
+        });
+      const cleanModuleTypeIDs = rawSlotPlan.length
+        ? cleanSlotPlan.map((slot) => slot.typeID)
+        : (plan.moduleTypeIDs || []).filter(keepModule).map((id) => {
+          const origID = positive(id);
+          const mapped = seededCatalogModuleType(origID);
+          if (mapped && mapped !== origID && (isWeapon(origID) || isWeapon(mapped))) weaponDowngraded = true;
+          return mapped || origID;
+        });
+      const cleanDroneTypeIDs = (plan.droneTypeIDs || []).map((id) => {
+        const origID = positive(id);
+        const mapped = seededCatalogModuleType(origID);
+        return mapped || origID;
+      });
+      const weaponTypes = [...new Set(cleanModuleTypeIDs.filter(isWeapon))];
+      let cleanCargoPlan = (plan.cargoPlan || [])
+        .filter((entry) => {
+          const tid = positive(entry && entry.typeID);
+          if (!tid) return false;
+          return !isAutoTargetingMissile(deps.registry().resolveItemByTypeID(tid));
+        })
+        .map((entry) => {
+          const tid = positive(entry && entry.typeID);
+          const item = tid ? (deps.registry().resolveItemByTypeID(tid) || {}) : {};
+          const gid = positive(item.groupID);
+          const isUtility = NON_AMMO_CHARGE_GROUPS.has(gid);
+          const isAmmo = !isUtility && (
+            Boolean(entry && entry.ammunition === true) ||
+            (tid > 0 && weaponTypes.length > 0 && weaponTypes.some((w) => {
+              try { return deps.fitting().isChargeCompatibleWithModule(w, tid) === true; } catch (_) { return false; }
+            }))
+          );
+          return isAmmo ? { ...entry, ammunition: true } : { ...entry };
+        });
+      if (weaponDowngraded && weaponTypes.length > 0) {
+        const allWeaponsHaveAmmo = weaponTypes.every((w) =>
+          cleanCargoPlan.some((entry) => {
+            try { return entry && entry.ammunition === true && deps.fitting().isChargeCompatibleWithModule(w, entry.typeID) === true; } catch (_) { return false; }
+          }));
+        if (!allWeaponsHaveAmmo) {
+          cleanCargoPlan = twoAmmo({ hullTypeID: plan.shipTypeID, moduleTypeIDs: cleanModuleTypeIDs, fitCargoPlan: cleanCargoPlan });
+        }
+      }
+      const weapons = cleanModuleTypeIDs.filter(isWeapon).length;
+      const drones = cleanDroneTypeIDs.filter(isCombatDrone).length;
+      const charged = cleanCargoPlan.length > 0;
+      const usable = role === "mining" ? cleanModuleTypeIDs.some(isMiner)
         : WORK_ROLES.has(role) ? true
           : (weapons >= MIN_WEAPONS && charged) || drones >= MIN_COMBAT_DRONES;
       if (usable) {
         rung = Object.freeze({
           name: `${plan.shipName} (${String(record.name || "").replace(/^FitALL \| /, "")}, community fit${record.plain ? ", plain modules" : ""})`,
           hullTypeID: plan.shipTypeID,
-          moduleTypeIDs: plan.moduleTypeIDs,
-          droneTypeIDs: plan.droneTypeIDs,
+          moduleTypeIDs: cleanModuleTypeIDs,
+          droneTypeIDs: cleanDroneTypeIDs,
           fighterTypeIDs: plan.fighterTypeIDs,
-          fitSlotPlan: plan.fitSlotPlan,
-          fitCargoPlan: plan.cargoPlan,
+          fitSlotPlan: cleanSlotPlan,
+          fitCargoPlan: cleanCargoPlan,
           cargoTypeIDs: [],
           droneDamageByName: {},
-          droneDamageTypeByID: droneDamageTypes(plan.droneTypeIDs),
+          droneDamageTypeByID: droneDamageTypes(cleanDroneTypeIDs),
           maxSiteDifficulty: tier,
           maxWaveHostiles: tier * 4,
           maxWaveThreatScore: tier * 12,
@@ -363,10 +427,13 @@ function typeName(typeID) {
 // Faction, storyline, officer, deadspace and abyssal items stay out: markets
 // rarely stock them and their price breaks the corp's replacement budget.
 const PLAIN_META_GROUPS = new Set([0, 1, 2, 14]);
-const SPECIAL_NAME = /^(Imperial Navy|Federation Navy|Republic Fleet|Caldari Navy|Ammatar Navy|Khanid Navy|Syndicate|Thukker|Sisters|Guristas|Serpentis|Sansha|True Sansha|Blood|Dark Blood|Angel|Domination|Shadow|Dread Guristas|Mordu|CONCORD|Corpii|Centii|Pithi|Gisti|Coreli)\b|\b[A-Z]-Type\b|Abyssal|Mutated/;
+const NON_AMMO_CHARGE_GROUPS = new Set([
+  87, 907, 908, 909, 910, 911, 916, 1153, 1400, 1549, 1551, 1559, 1569, 1701, 1702,
+]);
+const SPECIAL_NAME = /^(Imperial Navy|Federation Navy|Republic Fleet|Caldari Navy|Ammatar Navy|Khanid Navy|Syndicate|Thukker|Sisters|Sentient|Shadow Serpentis|Dread Guristas|True Sansha|Dark Blood|Arch Angel|Guristas|Serpentis|Sansha|Blood|Angel|Domination|Shadow|Mordu|CONCORD|Corpii|Centii|Pithi|Gisti|Coreli|Corelum|Centum|Pithum|Gistum|Corpum|Centus|Pith|Gist|Corpus)\b|\b[A-EX]-Type\b|'s Modified\b|'Guise'|Abyssal|Mutated/;
 function metaGroupOf(typeID) {
   try {
-    const value = Number(deps.fittingRuntime().getTypeAttributeValue(positive(typeID), "metaGroupID"));
+    const value = Number(deps.fitting().getTypeAttributeValue(positive(typeID), "metaGroupID"));
     if (Number.isFinite(value) && value > 0) return value;
   } catch (_) { /* no dogma */ }
   return Number((deps.registry().resolveItemByTypeID(typeID) || {}).metaGroupID) || 0;
@@ -395,9 +462,11 @@ function plainTypeOf(typeID) {
       const item = registry.resolveItemByTypeID(id) || {};
       const groupID = Number(item.groupID) || 0;
       const base = String(item.name || "")
-        .replace(/^[A-Z][\w-]*'s Modified\s+/, "")
-        .replace(/^(Imperial Navy|Federation Navy|Republic Fleet|Caldari Navy|Ammatar Navy|Khanid Navy|Syndicate|Thukker|Sisters|Guristas|Serpentis|Sansha|True Sansha|Blood|Dark Blood|Angel|Domination|Shadow|Dread Guristas|Mordu's|CONCORD|Corpii|Centii|Pithi|Gisti|Coreli|Corelum|Centum|Pithum|Gistum|Corpum|Centus|Pith|Gist|Corpus|Core)\s+/, "")
-        .replace(/^[A-E]-Type\s+/, "")
+        .replace(/^[A-Z][\w-]*(?:\s+[\w-]+)*'s Modified\s+/, "")
+        .replace(/^(Imperial Navy|Federation Navy|Republic Fleet|Caldari Navy|Ammatar Navy|Khanid Navy|Syndicate|Thukker|Sisters|Sentient|Shadow Serpentis|Dread Guristas|True Sansha|Dark Blood|Arch Angel|Guristas|Serpentis|Sansha|Blood|Angel|Domination|Shadow|Mordu's|CONCORD Modified|CONCORD|Corpii|Centii|Pithi|Gisti|Coreli|Corelum|Centum|Pithum|Gistum|Corpum|Centus|Pith|Gist|Corpus|Core)\s+/, "")
+        .replace(/^[A-EX]-Type\s+/, "")
+        .replace(/\s+'Guise'\s+/, " ")
+        .replace(/\bAbyssal\s+/g, "")
         .replace(/\s+(I|II)$/, "")
         .trim();
       for (const name of base ? [`${base} II`, `${base} I`, base] : []) {
@@ -475,25 +544,266 @@ function allCharges() {
   return chargePool;
 }
 
-// Two charge types per weapon (close and long), splitting the fit's ammo.
+let t1ChargePool = null;
+let t1ModuleGroupIndex = null;
+
+function jitaSeedPriceOf(typeID) {
+  try {
+    const eco = require("./playerBotEconomyRuntime");
+    if (eco && typeof eco.getJitaReferencePrice === "function") {
+      const price = Number(eco.getJitaReferencePrice(positive(typeID)));
+      return Number.isFinite(price) && price > 0 ? price : 0;
+    }
+  } catch (_) { /* economy unavailable in isolated mocks */ }
+  return -1;
+}
+
+function metaLevelOf(typeID) {
+  try {
+    const fitting = deps.fitting();
+    if (fitting && typeof fitting.getTypeAttributeValue === "function") {
+      const ml = fitting.getTypeAttributeValue(positive(typeID), "metaLevelOld");
+      if (ml !== null && ml !== undefined && Number.isFinite(Number(ml))) return Number(ml);
+      const ml2 = fitting.getTypeAttributeValue(positive(typeID), "metaLevel");
+      if (ml2 !== null && ml2 !== undefined && Number.isFinite(Number(ml2))) return Number(ml2);
+    }
+  } catch (_) { /* default 0 */ }
+  return 0;
+}
+
+function isPureT1Module(typeID) {
+  const id = positive(typeID);
+  if (!id) return false;
+  const name = typeName(id);
+  if (!name || SPECIAL_NAME.test(name) || /^'(?:Augmented|Integrated|Dunk)'\s+/i.test(name) || /\s+II$/.test(name)) return false;
+  const mg = metaGroupOf(id);
+  if (mg !== 0 && mg !== 1) return false;
+  try {
+    const tl = Number(deps.fitting().getTypeAttributeValue(id, "techLevel"));
+    if (Number.isFinite(tl) && tl > 1) return false;
+  } catch (_) { /* default T1 */ }
+  if (metaLevelOf(id) > 0) return false;
+  return true;
+}
+
+function getT1ModuleGroupIndex() {
+  if (t1ModuleGroupIndex) return t1ModuleGroupIndex;
+  t1ModuleGroupIndex = new Map();
+  try {
+    const reg = deps.registry();
+    if (reg && typeof reg.listItemTypes === "function") {
+      for (const item of reg.listItemTypes() || []) {
+        if (!item || item.published === false) continue;
+        const tid = positive(item.typeID);
+        const gid = positive(item.groupID);
+        if (!tid || !gid || Number(item.categoryID) === 8 || !isPureT1Module(tid)) continue;
+        if (!t1ModuleGroupIndex.has(gid)) t1ModuleGroupIndex.set(gid, []);
+        t1ModuleGroupIndex.get(gid).push(item);
+      }
+    }
+  } catch (_) { t1ModuleGroupIndex = new Map(); }
+  return t1ModuleGroupIndex;
+}
+
+function stripCatalogSpecialPrefixes(rawName) {
+  return String(rawName || "")
+    .replace(/^[A-Z][\w-]*(?:\s+[\w-]+)*'s Modified\s+/, "")
+    .replace(/^'(?:Augmented|Integrated|Dunk)'\s+/i, "")
+    .replace(/^(Imperial Navy|Federation Navy|Republic Fleet|Caldari Navy|Ammatar Navy|Khanid Navy|Syndicate|Thukker|Sisters|Sentient|Shadow Serpentis|Dread Guristas|True Sansha|Dark Blood|Arch Angel|Guristas|Serpentis|Sansha|Blood|Angel|Domination|Shadow|Mordu's|CONCORD Modified|CONCORD|Corpii|Centii|Pithi|Gisti|Coreli|Corelum|Centum|Pithum|Gistum|Corpum|Centus|Pith|Gist|Corpus|Core)\s+/, "")
+    .replace(/^[A-EX]-Type\s+/, "")
+    .replace(/\s+'Guise'\s+/, " ")
+    .replace(/\bAbyssal\s+/g, "")
+    .replace(/\s+(I|II|III|IV)$/, "")
+    .trim();
+}
+
+function hasMarketSellOffer(eco, typeID) {
+  try {
+    const offers = eco.listSellOffers(positive(typeID));
+    return Array.isArray(offers) && offers.some((offer) => Number(offer && offer.quantity) > 0);
+  } catch (_) {
+    return false;
+  }
+}
+
+// Downgrade unseeded T2/Faction/Deadspace/Officer/Meta catalog modules and
+// drones to their stocked T1 equivalent when playerBotEconomyRuntime.listSellOffers
+// is available and confirms the original has 0 offers while T1 has stock.
+function seededCatalogModuleType(typeID) {
+  const id = positive(typeID);
+  if (!id || isPureT1Module(id)) return id;
+  let eco = null;
+  try { eco = require("./playerBotEconomyRuntime"); } catch (_) { eco = null; }
+  if (!eco || typeof eco.listSellOffers !== "function") return id;
+  if (hasMarketSellOffer(eco, id)) return id;
+  const reg = deps.registry();
+  const item = reg.resolveItemByTypeID(id) || {};
+  const groupID = positive(item.groupID);
+  const isDrone = Number(item.categoryID) === 18;
+  const candidates = [];
+  const pushCand = (candID) => {
+    const n = positive(candID);
+    if (n > 0 && n !== id && !candidates.includes(n)) candidates.push(n);
+  };
+  try {
+    const prog = require("./playerBotFitProgression");
+    if (!isDrone && prog && prog.MODULE_SUBSTITUTIONS && Array.isArray(prog.MODULE_SUBSTITUTIONS[id])) {
+      for (const cand of prog.MODULE_SUBSTITUTIONS[id]) pushCand(cand);
+    }
+    if (prog && typeof prog.techOneVariant === "function") {
+      pushCand(prog.techOneVariant(id));
+    }
+  } catch (_) { /* optional */ }
+  const base = stripCatalogSpecialPrefixes(item.name || "");
+  if (base && typeof reg.resolveItemByName === "function") {
+    for (const candidateName of [`${base} I`, base]) {
+      try {
+        const hit = reg.resolveItemByName(candidateName, { exactOnly: true });
+        const candID = hit && hit.success === true ? positive(hit.match && hit.match.typeID) : 0;
+        if (!candID) continue;
+        const candInfo = reg.resolveItemByTypeID(candID) || {};
+        if (groupID && positive(candInfo.groupID) !== groupID) continue;
+        if (isPureT1Module(candID)) pushCand(candID);
+      } catch (_) {}
+    }
+  }
+  if (groupID) {
+    const groupCandidates = getT1ModuleGroupIndex().get(groupID) || [];
+    if (groupCandidates.length) {
+      const words = base ? base.split(/\s+/) : [];
+      const fitting = deps.fitting();
+      const targetVol = isDrone ? (Number(item.volume) || 0) : 0;
+      const targetBw = isDrone ? (Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(id, "droneBandwidthUsed")) || 0) : 0;
+      const scored = [];
+      for (const cand of groupCandidates) {
+        const candID = positive(cand.typeID);
+        if (isDrone) {
+          const candVol = Number(cand.volume) || 0;
+          const candBw = Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(candID, "droneBandwidthUsed")) || 0;
+          if (targetVol > 0 && candVol > targetVol) continue;
+          if (targetBw > 0 && candBw > targetBw) continue;
+        }
+        const otherWords = String(cand.name || "").replace(/\s+I$/, "").split(/\s+/);
+        let shared = 0;
+        while (shared < words.length && shared < otherWords.length &&
+          words[words.length - 1 - shared] === otherWords[otherWords.length - 1 - shared]) {
+          shared += 1;
+        }
+        const leadMatch = words.length > 0 && otherWords.length > 0 && words[0] === otherWords[0] ? 6 : 0;
+        let droneSizeBonus = 0;
+        if (isDrone) {
+          const candVol = Number(cand.volume) || 0;
+          const candBw = Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(candID, "droneBandwidthUsed")) || 0;
+          if (targetVol > 0 && candVol === targetVol) droneSizeBonus += 8;
+          if (targetBw > 0 && candBw === targetBw) droneSizeBonus += 8;
+        }
+        const score = shared * 10 + leadMatch + droneSizeBonus + (shared === otherWords.length && shared > 0 ? 5 : 0) - Math.abs(otherWords.length - shared);
+        if (shared > 0 || isDrone) scored.push({ id: candID, score });
+      }
+      scored.sort((a, b) => b.score - a.score || a.id - b.id);
+      for (const entry of scored) pushCand(entry.id);
+    }
+  }
+  for (const cand of candidates) {
+    if (hasMarketSellOffer(eco, cand)) return cand;
+  }
+  return id;
+}
+
+const T2_AMMO_NAME_RE = /\b(Fury|Precision|Javelin|Rage|Void|Null|Spike|Barrage|Hail|Tremor|Quake|Scorch|Conflagration|Gleam|Aurora)\b|\s+II$/;
+
+function isAutoTargetingMissile(item) {
+  if (!item) return false;
+  const gid = positive(item.groupID);
+  if (gid === 394 || gid === 395 || gid === 396) return true;
+  return /\bAuto-Targeting\b|\bF\.O\.F\./i.test(String(item.name || ""));
+}
+
+function isPureT1Charge(typeID) {
+  const id = positive(typeID);
+  if (!id || !plainCharge(id)) return false;
+  const name = typeName(id);
+  if (!name || SPECIAL_NAME.test(name) || T2_AMMO_NAME_RE.test(name)) return false;
+  const mg = metaGroupOf(id);
+  if (mg !== 0 && mg !== 1) return false;
+  try {
+    const tl = Number(deps.fitting().getTypeAttributeValue(id, "techLevel"));
+    if (Number.isFinite(tl) && tl > 1) return false;
+  } catch (_) { /* default T1 */ }
+  return true;
+}
+
+function candidateCharges() {
+  const fromCatalog = [...allCharges()];
+  if (!t1ChargePool) {
+    t1ChargePool = [];
+    try {
+      const reg = deps.registry();
+      if (reg && typeof reg.listItemTypes === "function") {
+        for (const item of reg.listItemTypes() || []) {
+          if (!item || item.published === false || Number(item.categoryID) !== 8) continue;
+          const tid = positive(item.typeID);
+          if (tid && isPureT1Charge(tid)) t1ChargePool.push(tid);
+        }
+      }
+    } catch (_) { t1ChargePool = []; }
+  }
+  return t1ChargePool.length ? [...new Set([...fromCatalog, ...t1ChargePool])] : fromCatalog;
+}
+
+// Two charge types per weapon (close and long), preferring Jita-seeded pure T1
+// targeted charges compatible with the fitted weapons. Non-ammo cargo stays untagged.
 function twoAmmo(rung) {
   const fitting = deps.fitting();
-  const weaponTypes = [...new Set(rung.moduleTypeIDs.filter(isWeapon))];
+  const reg = deps.registry();
+  const weaponTypes = [...new Set((rung.moduleTypeIDs || []).filter(isWeapon))];
   if (!weaponTypes.length) return rung.fitCargoPlan;
-  const others = rung.fitCargoPlan.filter((entry) => !weaponTypes.some((w) => fitting.isChargeCompatibleWithModule(w, entry.typeID)));
+  const others = (rung.fitCargoPlan || [])
+    .filter((entry) => !weaponTypes.some((w) => {
+      try { return fitting.isChargeCompatibleWithModule(w, entry.typeID) === true; } catch (_) { return false; }
+    }))
+    .map((entry) => ({ typeID: positive(entry.typeID), quantity: Number(entry.quantity) || 1 }));
   const out = [...others];
+  const allCandidates = candidateCharges();
+  const excludeAutoTargeting = (list) => {
+    const regular = list.filter((typeID) => !isAutoTargetingMissile(reg.resolveItemByTypeID(typeID)));
+    return regular.length ? regular : list;
+  };
   for (const weapon of weaponTypes) {
-    const carried = rung.fitCargoPlan.filter((entry) => fitting.isChargeCompatibleWithModule(weapon, entry.typeID));
+    const carried = (rung.fitCargoPlan || []).filter((entry) => {
+      try { return fitting.isChargeCompatibleWithModule(weapon, entry.typeID) === true; } catch (_) { return false; }
+    });
     const total = carried.reduce((sum, entry) => sum + Number(entry.quantity || 0), 0) || 1000;
-    let pool = carried.map((entry) => entry.typeID);
-    if (pool.length < 2) pool = [...new Set([...pool, ...[...allCharges()].filter((typeID) => fitting.isChargeCompatibleWithModule(weapon, typeID) && plainCharge(typeID))])];
+    const carriedIDs = carried.map((entry) => positive(entry.typeID)).filter(Boolean);
+    let pool = [...new Set([...carriedIDs, ...allCandidates])].filter((typeID) => {
+      try {
+        const info = reg.resolveItemByTypeID(typeID) || {};
+        if (NON_AMMO_CHARGE_GROUPS.has(positive(info.groupID))) return false;
+        return fitting.isChargeCompatibleWithModule(weapon, typeID) === true && isPureT1Charge(typeID);
+      } catch (_) { return false; }
+    });
+    if (pool.length) {
+      pool = excludeAutoTargeting(pool);
+      const seeded = pool.filter((typeID) => jitaSeedPriceOf(typeID) > 0);
+      if (seeded.length) pool = seeded;
+    }
+    if (!pool.length) {
+      pool = excludeAutoTargeting([...new Set(carriedIDs.filter((typeID) => {
+        try { return fitting.isChargeCompatibleWithModule(weapon, typeID) === true && plainCharge(typeID); } catch (_) { return false; }
+      }))]);
+    }
+    if (!pool.length) {
+      pool = excludeAutoTargeting([...new Set(carriedIDs.filter((typeID) => {
+        try { return fitting.isChargeCompatibleWithModule(weapon, typeID) === true; } catch (_) { return false; }
+      }))]);
+    }
     if (!pool.length) continue;
-    const sorted = [...pool].sort((a, b) => chargeRange(a) - chargeRange(b));
+    const sorted = [...pool].sort((a, b) => chargeRange(a) - chargeRange(b) || a - b);
     const close = sorted[0];
     const long = sorted[sorted.length - 1];
     // Enough for three fights: what the fit carried plus three full reloads
     // of every gun of this type, kept inside 80% of the hold.
-    const guns = rung.moduleTypeIDs.filter((typeID) => typeID === weapon).length;
+    const guns = (rung.moduleTypeIDs || []).filter((typeID) => typeID === weapon).length;
     const perLoad = (() => {
       const capacity = Number(fitting.getTypeAttributeValue(weapon, "capacity")) || Number((deps.registry().resolveItemByTypeID(weapon) || {}).capacity) || 0;
       const volume = Number((deps.registry().resolveItemByTypeID(close) || {}).volume) || 0;
@@ -503,13 +813,21 @@ function twoAmmo(rung) {
     const hold = Number(fitting.getTypeAttributeValue(rung.hullTypeID, "capacity")) || Number((deps.registry().resolveItemByTypeID(rung.hullTypeID) || {}).capacity) || 0;
     const unitVolume = Number((deps.registry().resolveItemByTypeID(close) || {}).volume) || 0;
     if (hold > 0 && unitVolume > 0) want = Math.max(total, Math.min(want, Math.floor(hold * 0.8 / unitVolume / Math.max(1, weaponTypes.length))));
-    if (close === long) out.push({ typeID: close, quantity: want });
-    else out.push({ typeID: close, quantity: Math.ceil(want / 2) }, { typeID: long, quantity: Math.ceil(want / 2) });
+    if (close === long) out.push({ typeID: close, quantity: want, ammunition: true });
+    else out.push({ typeID: close, quantity: Math.ceil(want / 2), ammunition: true }, { typeID: long, quantity: Math.ceil(want / 2), ammunition: true });
   }
-  // Merge duplicates (two weapon types sharing a charge).
+  // Merge duplicates (two weapon types sharing a charge), preserving ammunition: true.
   const merged = new Map();
-  for (const entry of out) merged.set(entry.typeID, (merged.get(entry.typeID) || 0) + entry.quantity);
-  return [...merged].map(([typeID, quantity]) => ({ typeID, quantity }));
+  for (const entry of out) {
+    const id = positive(entry.typeID);
+    if (!id) continue;
+    const prev = merged.get(id);
+    merged.set(id, {
+      quantity: (prev ? prev.quantity : 0) + Math.max(1, Math.trunc(Number(entry.quantity) || 1)),
+      ammunition: Boolean((prev && prev.ammunition) || entry.ammunition === true),
+    });
+  }
+  return [...merged].map(([typeID, info]) => (info.ammunition ? { typeID, quantity: info.quantity, ammunition: true } : { typeID, quantity: info.quantity }));
 }
 
 function plainCharge(typeID) {
@@ -832,5 +1150,28 @@ module.exports = {
   ladderRungFor,
   pick,
   remember,
-  _testing: { deps, index, rungFor, plainTech, twoAmmo, weaponFamily, STYLE_TIERS, reset() { byClass = null; assignments = {}; planCache.clear(); doctrineCache.clear(); styleCache.clear(); chargePool = null; } },
+  _testing: {
+    deps,
+    index,
+    rungFor,
+    plainTech,
+    metaGroupOf,
+    isPureT1Charge,
+    isPureT1Module,
+    seededCatalogModuleType,
+    twoAmmo,
+    weaponFamily,
+    STYLE_TIERS,
+    reset() {
+      byClass = null;
+      assignments = {};
+      planCache.clear();
+      doctrineCache.clear();
+      styleCache.clear();
+      plainTypeCache.clear();
+      chargePool = null;
+      t1ChargePool = null;
+      t1ModuleGroupIndex = null;
+    },
+  },
 };

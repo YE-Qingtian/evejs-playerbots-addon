@@ -58,16 +58,61 @@ function jumps(fromSystemID, toSystemID) {
   } catch (_) { return Infinity; }
 }
 
-// The manufacturing service is online: the service state says so and an
-// online module provides it (the same test the structure runtime uses).
-function manufacturingOnline(structure) {
-  const modules = deps.modules();
-  const online = deps.constants().STRUCTURE_SERVICE_STATE.ONLINE;
-  const serviceIDs = modules.getStructureServiceIDsForModuleType(MANUFACTURING_MODULE_TYPE_ID) || [];
+const HEAL_RETRY_MS = 5 * 60_000;
+const healAttemptAt = new Map(); // structureID -> ms
+
+function isManufacturingOnlineCheck(structure, modules, online, serviceIDs) {
   return serviceIDs.some((serviceID) =>
     Number(structure.serviceStates && structure.serviceStates[String(serviceID)]) === Number(online) &&
     (modules.listOnlineStructureServiceModules(structure.structureID) || []).some((module) =>
       (modules.getStructureServiceIDsForModuleType(module.typeID) || []).includes(Number(serviceID))));
+}
+
+// The manufacturing service is online: the service state says so and an
+// online module provides it (the same test the structure runtime uses).
+// If a cored complex has a fitted offline Standup Manufacturing Plant I,
+// attempt to auto-online it once per 5 minutes before returning false.
+function manufacturingOnline(structure) {
+  const modules = deps.modules();
+  const online = deps.constants().STRUCTURE_SERVICE_STATE.ONLINE;
+  const serviceIDs = modules.getStructureServiceIDsForModuleType(MANUFACTURING_MODULE_TYPE_ID) || [];
+  if (isManufacturingOnlineCheck(structure, modules, online, serviceIDs)) return true;
+  const structureID = positive(structure && (structure.structureID || structure.itemID));
+  if (!structure || structure.hasQuantumCore !== true || !structureID) return false;
+  if (typeof modules.tryAutoOnlineFittedStructureServiceModule !== "function") return false;
+  const now = deps.now();
+  if (now - (Number(healAttemptAt.get(structureID)) || 0) < HEAL_RETRY_MS) return false;
+  healAttemptAt.set(structureID, now);
+  if (healAttemptAt.size > 2_000) healAttemptAt.delete(healAttemptAt.keys().next().value);
+  try {
+    const fitted = typeof modules.listFittedStructureServiceModules === "function"
+      ? (modules.listFittedStructureServiceModules(structureID) || [])
+      : [];
+    const candidates = fitted.filter((item) => {
+      if (!item || (item.moduleState && item.moduleState.online)) return false;
+      if (positive(item.typeID) === MANUFACTURING_MODULE_TYPE_ID) return true;
+      const provides = modules.getStructureServiceIDsForModuleType(item.typeID) || [];
+      return provides.some((sid) => serviceIDs.includes(Number(sid)));
+    });
+    if (!candidates.length) return false;
+    let healed = false;
+    let itemStore = null;
+    try { itemStore = require("../inventory/itemStore"); } catch (_) { itemStore = null; }
+    for (const mod of candidates) {
+      const live = (itemStore && typeof itemStore.findItemById === "function" && itemStore.findItemById(positive(mod.itemID))) || mod;
+      const res = modules.tryAutoOnlineFittedStructureServiceModule(structureID, live);
+      if (res && res.success) healed = true;
+    }
+    if (!healed) return false;
+    let refreshed = structure;
+    try {
+      const fresh = deps.structures().getStructureByID(structureID, { refresh: false });
+      if (fresh) refreshed = fresh;
+    } catch (_) { /* keep existing ref */ }
+    return isManufacturingOnlineCheck(refreshed, modules, online, serviceIDs);
+  } catch (_) {
+    return false;
+  }
 }
 
 function ownedComplexes(corporationID) {
@@ -110,7 +155,7 @@ function hasComplex(corporationID) {
 }
 
 function forget(corporationID) {
-  if (corporationID === undefined) cache.clear();
+  if (corporationID === undefined) { cache.clear(); healAttemptAt.clear(); }
   else cache.delete(positive(corporationID));
 }
 
@@ -122,5 +167,5 @@ module.exports = {
   hasComplex,
   headquartersStationID,
   forget,
-  _testing: { deps, cache },
+  _testing: { deps, cache, healAttemptAt, manufacturingOnline },
 };

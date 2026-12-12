@@ -73,6 +73,12 @@ function applyPendingInterruption(characterID, intent) {
   const bot = resolveBotByID(characterID);
   if (!bot) return true; // Roster removal cannot leave an eternal mailbox.
   if (intent.kind === "engage") {
+    const op = getOperation(characterID);
+    if (op && ["gang", "hunt", "capital", "cyno", "fleet-attack", "fleet-duty"].includes(op.kind) &&
+        ACTIVE_STATUSES.has(op.status)) {
+      wakeThreatenedBot(characterID, intent.reason || "combat-interruption");
+      return true;
+    }
     return setDefensiveCombatTarget(characterID, intent.attackerID, intent.reason) ||
       requestThreatRetreat(characterID, intent.attackerID, "defensive operation no longer available");
   }
@@ -1234,6 +1240,17 @@ async function travelToStation(operation, bot, stationID, store = OPERATION_STOR
   const result = space.dock(bot, stationID);
   if (!result.success) {
     if (pendingTackleClearSave) await pendingTackleClearSave;
+    const dockErr = `${result.errorMsg || ""} ${result.message || ""}`;
+    if (/SHIP_TOO_LARGE_FOR_STRUCTURE|SHIP_EXCLUDED_FROM_STRUCTURE/i.test(dockErr)) {
+      const rerouted = await rerouteUndockableStation(
+        operation,
+        bot,
+        stationID,
+        result.errorMsg || "SHIP_TOO_LARGE_FOR_STRUCTURE",
+        store,
+      );
+      if (rerouted) return rerouted;
+    }
     return typeof store.blockDurable === "function"
       ? await store.blockDurable(operation, "blocked", result.message)
       : store.block(operation, "blocked", result.message);
@@ -1665,8 +1682,11 @@ async function advanceMining(operation, bot) {
         attacker = attached && attached.scene && attached.scene.getEntityByID(threatID);
       } catch (_) { attached = null; }
       if (!attached || !attacker || attacker.destructionState === "destroying" || attacker.destroying === true) {
+        const prevRecallWait = operation.droneRecallWaitStartedAtMs;
         if (!(await recallCombatDronesAndWait(operation, bot, defense))) {
-          await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+          if (operation.droneRecallWaitStartedAtMs !== prevRecallWait) {
+            await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+          }
           return { delayMs: 2_000 };
         }
         delete operation.incomingThreat;
@@ -1699,8 +1719,11 @@ async function advanceMining(operation, bot) {
         // The normal mining state machine handles a ship that is already docked or recovering.
       }
       if (!attacker || attacker.destructionState === "destroying" || attacker.destroying === true) {
+        const prevRecallWait = operation.droneRecallWaitStartedAtMs;
         if (!(await recallCombatDronesAndWait(operation, bot, require("./playerBotMinerDefenseRuntime")))) {
-          await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+          if (operation.droneRecallWaitStartedAtMs !== prevRecallWait) {
+            await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+          }
           return { delayMs: 2_000 };
         }
         delete operation.incomingThreat;
@@ -2399,8 +2422,8 @@ async function sellMiningOutput(operation, bot, stationID = operation.homeStatio
       stationID,
       regionID,
       asks: typeof economy.listSellOffers === "function" ? economy.listSellOffers(stack.typeID) : [],
-      bids: typeof economy.listPlayerBuyOrders === "function"
-        ? economy.listPlayerBuyOrders(100, stack.typeID, regionID) : [],
+      bids: typeof economy.listPlayerBuyPriceQuotes === "function"
+        ? economy.listPlayerBuyPriceQuotes(100, stack.typeID, regionID) : [],
       botOwnerIDs: typeof economy.getBotOwnerIDs === "function" ? economy.getBotOwnerIDs() : new Set(),
       stationIsJita: economy.isJitaStation,
       fallbackBid: bid && bid.price,
@@ -2635,12 +2658,1208 @@ function allRoleRungs(role) {
   return base;
 }
 
+const REFIT_NON_REFITTABLE_HULL_IDS = Object.freeze(new Set([670, 33328, 588, 596, 601, 606]));
+const REFIT_NON_REFITTABLE_GROUPS = Object.freeze(new Set([29, 31, 237]));
+const RESTRICTED_CAPITAL_GATE_GROUPS_FALLBACK = Object.freeze(new Set([30, 485, 547, 659, 883, 1538, 4594, 5120]));
+const SUPER_CAPITAL_GROUPS_FALLBACK = Object.freeze(new Set([30, 659]));
+const STANDARD_CAPITAL_DOCK_GROUPS_FALLBACK = Object.freeze(new Set([485, 547, 1538, 883, 4594, 5120]));
+const XL_DOCKABLE_STRUCTURE_TYPES = Object.freeze(new Set([35834, 40340]));
+const CAPITAL_DOCKABLE_STRUCTURE_TYPES = Object.freeze(new Set([35833, 35834, 35827, 40340, 47512, 47513, 47514, 47515, 47516]));
+const REFIT_ROLE_COMPAT = Object.freeze({
+  security: new Set(["security", "piracy", "sovereignty"]),
+  piracy: new Set(["piracy", "security"]),
+  sovereignty: new Set(["sovereignty", "security"]),
+  mining: new Set(["mining", "mining-command", "ore-hauler", "salvage"]),
+  "mining-command": new Set(["mining-command"]),
+  "ore-hauler": new Set(["ore-hauler"]),
+  salvage: new Set(["salvage"]),
+  trade: new Set(["trade"]),
+  exploration: new Set(["exploration"]),
+  logistics: new Set(["logistics", "logistics-fleet", "trade"]),
+});
+const REFIT_FITALL_GROUPS_BY_ROLE = Object.freeze({
+  security: new Set([
+    "Frigate", "Assault Frigate", "Destroyer", "Tactical Destroyer", "Command Destroyer",
+    "Cruiser", "Combat Recon Ship", "Force Recon Ship", "Heavy Assault Cruiser",
+    "Heavy Interdiction Cruiser", "Strategic Cruiser", "Flag Cruiser",
+    "Combat Battlecruiser", "Attack Battlecruiser", "Command Ship",
+    "Battleship", "Black Ops", "Marauder", "Logistics", "Logistics Frigate",
+  ]),
+  piracy: new Set([
+    "Frigate", "Assault Frigate", "Interceptor", "Covert Ops", "Electronic Attack Ship", "Stealth Bomber",
+    "Destroyer", "Tactical Destroyer", "Command Destroyer", "Interdictor",
+    "Cruiser", "Combat Recon Ship", "Force Recon Ship", "Heavy Assault Cruiser",
+    "Heavy Interdiction Cruiser", "Strategic Cruiser", "Flag Cruiser",
+    "Combat Battlecruiser", "Attack Battlecruiser", "Command Ship",
+    "Battleship", "Black Ops", "Marauder",
+  ]),
+  sovereignty: new Set([
+    "Frigate", "Assault Frigate", "Interceptor", "Destroyer", "Cruiser",
+    "Combat Battlecruiser", "Attack Battlecruiser", "Heavy Assault Cruiser", "Battleship",
+  ]),
+  mining: new Set(["Mining Barge", "Exhumer", "Expedition Frigate", "Industrial Command Ship", "Capital Industrial Ship"]),
+  "mining-command": new Set(["Industrial Command Ship", "Capital Industrial Ship"]),
+  trade: new Set(["Hauler", "Deep Space Transport", "Blockade Runner", "Freighter", "Jump Freighter"]),
+  exploration: new Set(["Frigate", "Covert Ops", "Cruiser", "Strategic Cruiser"]),
+});
+const REFIT_GROUP_TIER = Object.freeze({
+  Frigate: 1, "Assault Frigate": 2, Interceptor: 2, "Covert Ops": 2, "Electronic Attack Ship": 2, "Stealth Bomber": 2,
+  Destroyer: 2, "Tactical Destroyer": 3, "Command Destroyer": 3, Interdictor: 2,
+  Cruiser: 3, "Combat Recon Ship": 3, "Force Recon Ship": 3, "Heavy Assault Cruiser": 4,
+  "Heavy Interdiction Cruiser": 4, "Strategic Cruiser": 4, "Flag Cruiser": 4,
+  "Combat Battlecruiser": 4, "Attack Battlecruiser": 3, "Command Ship": 4,
+  Battleship: 5, "Black Ops": 5, Marauder: 5, Logistics: 3, "Logistics Frigate": 1,
+});
+const SPECIAL_REFIT_ITEM_RE = /^(Imperial Navy|Federation Navy|Republic Fleet|Caldari Navy|Ammatar Navy|Khanid Navy|Syndicate|Thukker|Sisters|Sentient|Shadow Serpentis|Dread Guristas|True Sansha|Dark Blood|Arch Angel|Guristas|Serpentis|Sansha|Blood|Angel|Domination|Shadow|Mordu|CONCORD|Corpii|Centii|Pithi|Gisti|Coreli|Corelum|Centum|Pithum|Gistum|Corpum|Centus|Pith|Gist|Corpus)\b|\b[A-EX]-Type\b|'s Modified\b|'Guise'|Abyssal|Mutated/;
+const T2_CHARGE_NAME_RE = /\b(Fury|Precision|Javelin|Rage|Void|Null|Spike|Barrage|Hail|Tremor|Quake|Scorch|Conflagration|Gleam|Aurora)\b|\s+II$/;
+
+const AMMO_SUBSTITUTION_GROUPS = Object.freeze([
+  Object.freeze([2514, 2516, 266, 2512]),        // Rockets: Inferno, Nova, Scourge, Mjolnir
+  Object.freeze([211, 213, 210, 212]),           // Light Missiles
+  Object.freeze([208, 206, 209, 207]),           // Heavy Missiles
+  Object.freeze([204, 205, 203, 202]),           // Cruise Missiles
+  Object.freeze([32440, 32438, 32436, 32442]),   // XL Cruise Missiles
+  Object.freeze([184, 185, 183, 182]),           // Projectile S: Phased Plasma, EMP, Fusion, Titanium Sabot
+  Object.freeze([192, 193, 191, 190]),           // Projectile M
+  Object.freeze([200, 201, 199, 198]),           // Projectile L
+  Object.freeze([17674, 17668, 17670, 17678]),   // Projectile XL
+  Object.freeze([222, 218, 221, 220]),           // Hybrid S: Antimatter, Lead, Plutonium, Uranium
+  Object.freeze([230, 226, 229, 228]),           // Hybrid M
+  Object.freeze([238, 234, 237, 236]),           // Hybrid L
+  Object.freeze([17648, 17654, 17656, 17662]),   // Hybrid XL
+  Object.freeze([246, 242, 239, 244]),           // Laser Crystal S: Multifrequency, Standard, Radio, Xray
+  Object.freeze([254, 250, 247, 252]),           // Laser Crystal M
+  Object.freeze([262, 258, 255, 260]),           // Laser Crystal L
+  Object.freeze([17686, 17690, 17688, 17694]),   // Laser Crystal XL
+]);
+const AMMO_SUBSTITUTION_BY_TYPE = (() => {
+  const index = new Map();
+  for (const group of AMMO_SUBSTITUTION_GROUPS) {
+    for (const typeID of group) {
+      index.set(typeID, group.filter((candidate) => candidate !== typeID));
+    }
+  }
+  return index;
+})();
+
+const refitRungCache = new Map(); // `${role}:${hullTypeID}` -> rung | null
+const refitFailureCooldown = new Map(); // `${charID}:${hullTypeID}` -> { count, untilMs }
+let refitT1GroupIndexCache = { registry: null, byGroup: null, charges: null };
+const refitStats = {
+  refitModulesUnfitted: 0,
+  refitsCleaned: 0,
+  ammoSubstitutions: 0,
+};
+
+function runInvBrokerAdd(session, bindMethod, containerID, itemID, sourceLocationID, kwargs) {
+  const inventory = getInventory();
+  if (inventory && typeof inventory.runInventoryOperation === "function") {
+    return inventory.runInventoryOperation(
+      session,
+      { method: bindMethod, args: [Number(containerID)] },
+      { method: "Add", args: [Number(itemID), Number(sourceLocationID)], kwargs },
+    );
+  }
+  const broker = new (require("../inventory/invBrokerService"))();
+  const previous = session.currentBoundObjectID;
+  let boundID = null;
+  try {
+    const bound = broker[`Handle_${bindMethod}`]([Number(containerID)], session, null);
+    boundID = bound && bound.value && Array.isArray(bound.value.value) ? bound.value.value[0] : null;
+    session.currentBoundObjectID = boundID;
+    return broker.Handle_Add([Number(itemID), Number(sourceLocationID)], session, kwargs);
+  } finally {
+    session.currentBoundObjectID = previous;
+    if (boundID && typeof broker._unbindInventoryObject === "function") {
+      try { broker._unbindInventoryObject(boundID, session); } catch (_) {}
+    }
+  }
+}
+
+function isRestrictedCapitalHull(shipTypeID) {
+  const id = normalizePositiveInteger(shipTypeID);
+  if (!id) return false;
+  try {
+    const space = getSpace();
+    if (space && typeof space.isRestrictedCapitalShip === "function") {
+      return space.isRestrictedCapitalShip(id) === true;
+    }
+  } catch (_) { /* fallback below */ }
+  try {
+    const item = require("../inventory/itemTypeRegistry").resolveItemByTypeID(id);
+    return RESTRICTED_CAPITAL_GATE_GROUPS_FALLBACK.has(normalizePositiveInteger(item && item.groupID));
+  } catch (_) {
+    return false;
+  }
+}
+
+function isSuperCapitalHull(shipTypeID) {
+  const id = normalizePositiveInteger(shipTypeID);
+  if (!id) return false;
+  try {
+    const item = require("../inventory/itemTypeRegistry").resolveItemByTypeID(id);
+    return SUPER_CAPITAL_GROUPS_FALLBACK.has(normalizePositiveInteger(item && item.groupID));
+  } catch (_) {
+    return false;
+  }
+}
+
+function stationSecurityOf(stationID) {
+  const sid = normalizePositiveInteger(stationID);
+  if (!sid) return 1;
+  const sysID = stationSystemID(sid);
+  if (!sysID) return 1;
+  const sys = worldData.getSolarSystemByID(sysID);
+  return sys && Number.isFinite(Number(sys.security)) ? Number(sys.security) : 1;
+}
+
+function canShipDockAtStationID(stationID, shipTypeID, bot = null) {
+  const sid = normalizePositiveInteger(stationID);
+  if (!sid) return false;
+  const char = bot ? (getCharacterRecord(bot.characterID) || {}) : {};
+  const hullID = normalizePositiveInteger(shipTypeID || char.shipTypeID || (bot && bot.shipTypeID));
+  let groupID = 0;
+  if (hullID) {
+    try {
+      groupID = normalizePositiveInteger((require("../inventory/itemTypeRegistry").resolveItemByTypeID(hullID) || {}).groupID);
+    } catch (_) { groupID = 0; }
+  }
+  const isSuper = SUPER_CAPITAL_GROUPS_FALLBACK.has(groupID);
+  const isStdCap = STANDARD_CAPITAL_DOCK_GROUPS_FALLBACK.has(groupID) || (!isSuper && isRestrictedCapitalHull(hullID));
+  const isAnyCap = isSuper || isStdCap;
+
+  if (sid >= 1_000_000_000) {
+    let structureState = null;
+    try { structureState = require("../structure/structureState"); } catch (_) { structureState = null; }
+    let structure = null;
+    try {
+      if (structureState && typeof structureState.getStructureByID === "function") {
+        structure = structureState.getStructureByID(sid, { refresh: false });
+      }
+    } catch (_) { structure = null; }
+    if (!structure && typeof worldData.getStructureByID === "function") {
+      try { structure = worldData.getStructureByID(sid); } catch (_) { structure = null; }
+    }
+    if (!structure || structure.destroyedAt || structure.unanchoring || structure.dockable === false) {
+      return false;
+    }
+    const stSysID = normalizePositiveInteger(structure.solarSystemID || structure.systemID);
+    if (isAnyCap && stSysID) {
+      try {
+        const sys = worldData.getSolarSystemByID(stSysID);
+        if (sys && Number.isFinite(Number(sys.security)) && Number(sys.security) >= 0.45) return false;
+      } catch (_) { /* ignore */ }
+    }
+    const stType = normalizePositiveInteger(structure.typeID);
+    if (hullID > 0) {
+      try {
+        if (structureState && typeof structureState.hasStructureOneWayUndockRestriction === "function") {
+          if (structureState.hasStructureOneWayUndockRestriction(structure, hullID) === true) return false;
+        } else if (isAnyCap && (stType === 35825 || stType === 35826 || (isSuper && stType === 35827))) {
+          return false;
+        }
+        if (structureState && typeof structureState.canShipTypeDockAtStructure === "function") {
+          const verdict = structureState.canShipTypeDockAtStructure(hullID, structure);
+          if (typeof verdict === "boolean") return verdict;
+          if (verdict && typeof verdict === "object") {
+            if (verdict.success !== true) return false;
+            if (verdict.data && verdict.data.oneWayUndock === true) return false;
+            return true;
+          }
+        }
+      } catch (_) { /* fallback below */ }
+    }
+    if (isSuper) return XL_DOCKABLE_STRUCTURE_TYPES.has(stType);
+    if (isAnyCap) {
+      if (stType === 35836) return groupID === 883;
+      return CAPITAL_DOCKABLE_STRUCTURE_TYPES.has(stType);
+    }
+    return true;
+  }
+
+  // NPC station (< 1_000_000_000)
+  if (isSuper) return false;
+  if (isStdCap) {
+    if (stationSecurityOf(sid) >= 0.45) return false;
+  }
+  return true;
+}
+
+function capitalSafeFallbackStation(bot, shipTypeID = 0, excludeStationID = 0) {
+  const char = getCharacterRecord(bot && bot.characterID) || {};
+  const hullID = normalizePositiveInteger(shipTypeID || char.shipTypeID || (bot && bot.shipTypeID));
+  const corpID = normalizePositiveInteger(char.corporationID || (bot && bot.corporationID));
+  const isSuper = isSuperCapitalHull(hullID);
+  const excludeID = normalizePositiveInteger(excludeStationID);
+  // 1. Owned/allied capital staging structure (or low/null staging via capitalRuntime)
+  if (corpID) {
+    try {
+      const capRt = require("./playerBotCapitalRuntime");
+      if (capRt && typeof capRt.findCapitalStagingLocation === "function") {
+        const staged = normalizePositiveInteger(capRt.findCapitalStagingLocation(corpID, hullID, isSuper ? "super" : "dread"));
+        if (staged && staged !== excludeID && stationSecurityOf(staged) < 0.45 && canShipDockAtStationID(staged, hullID, bot)) return staged;
+      }
+    } catch (_) { /* next */ }
+    try {
+      const hb = require("./playerBotHomeBaseRuntime").getHomeBase(corpID);
+      const hbStation = normalizePositiveInteger(hb && hb.stationID);
+      if (hbStation && hbStation !== excludeID && stationSecurityOf(hbStation) < 0.45 && canShipDockAtStationID(hbStation, hullID, bot)) {
+        return hbStation;
+      }
+    } catch (_) { /* next */ }
+  }
+  // 2. Current docked station/structure if in low/null and dockable for this hull
+  const currentStation = normalizePositiveInteger(char.stationID || char.structureID);
+  if (currentStation && currentStation !== excludeID && stationSecurityOf(currentStation) < 0.45 && canShipDockAtStationID(currentStation, hullID, bot)) {
+    return currentStation;
+  }
+  // 3. Local low/null NPC station (standard capitals only, never supers/titans)
+  const currentSystemID = normalizePositiveInteger(char.solarSystemID);
+  if (!isSuper && currentSystemID) {
+    const sys = worldData.getSolarSystemByID(currentSystemID);
+    if (sys && Number(sys.security) < 0.45) {
+      const stations = (typeof worldData.getStationsForSystem === "function" ? worldData.getStationsForSystem(currentSystemID) : []) || [];
+      const first = stations
+        .map((s) => normalizePositiveInteger(s && (s.stationID || s.itemID)))
+        .filter((sid) => sid && sid !== excludeID && canShipDockAtStationID(sid, hullID, bot))
+        .sort((a, b) => a - b)[0];
+      if (first) return first;
+    }
+  }
+  return 0;
+}
+
+async function rerouteUndockableStation(operation, bot, badStationID, reason = "SHIP_TOO_LARGE_FOR_STRUCTURE", store = OPERATION_STORE) {
+  const badID = normalizePositiveInteger(badStationID);
+  const char = getCharacterRecord(bot && bot.characterID) || {};
+  const currentDockedStationID = normalizePositiveInteger(char.stationID || char.structureID);
+  const fallbackID = normalizePositiveInteger(
+    findThreatEvacuationStation(bot, { excludeStationID: badID }),
+  );
+  if (operation.routeTaskID) {
+    try { clearRouteTask(operation, { flush: false }); } catch (_) { /* ignore */ }
+  }
+  operation.routeTaskID = null;
+  if (operation.simHop) delete operation.simHop;
+  const saveOp = async () => {
+    if (store && typeof store.saveDurable === "function") await store.saveDurable(operation);
+    else if (store && typeof store.save === "function") store.save(operation);
+    else await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+  };
+
+  if (operation.threatRetreat && (!badID || normalizePositiveInteger(operation.threatRetreat.destinationStationID) === badID)) {
+    if (fallbackID && fallbackID !== badID) {
+      operation.threatRetreat.destinationStationID = fallbackID;
+      delete operation.threatRetreat.retryAtMs;
+      record(operation, `Rerouting evacuation from undockable structure ${badID} (${reason}) to ${fallbackID}.`);
+      await saveOp();
+      return { delayMs: STEP_DELAY_MS, rerouted: true, fallbackID };
+    }
+    operation.threatRetreat.destinationStationID = null;
+    operation.threatRetreat.retryAtMs = Date.now() + 30_000;
+    record(operation, `Destination ${badID} cannot dock this ship (${reason}) and no safe fallback station is available; holding 30s.`);
+    await saveOp();
+    return { delayMs: 30_000, rerouted: false, fallbackID: 0 };
+  }
+
+  if (operation.kind === "relocate") {
+    if (fallbackID && fallbackID !== badID && fallbackID !== currentDockedStationID) {
+      operation.destinationStationID = fallbackID;
+      operation.homeStationID = fallbackID;
+      operation.destinationSystemID = stationSystemID(fallbackID) || operation.destinationSystemID;
+      record(operation, `Rerouting relocation from undockable structure ${badID} (${reason}) to ${fallbackID}.`);
+      await saveOp();
+      return { delayMs: STEP_DELAY_MS, rerouted: true, fallbackID };
+    }
+    const finishMsg = currentDockedStationID
+      ? `Relocation complete: ship cannot dock at ${badID} (${reason}); staying safely docked at ${currentDockedStationID}.`
+      : `Relocation complete: destination ${badID} cannot dock this ship (${reason}) and no alternate dockable station was found.`;
+    return await (typeof finishDurable === "function" ? finishDurable : finish)(operation, finishMsg);
+  }
+
+  if (badID && normalizePositiveInteger(operation.homeStationID) === badID && fallbackID && fallbackID !== badID) {
+    operation.homeStationID = fallbackID;
+    record(operation, `Updated homeStationID from undockable structure ${badID} (${reason}) to ${fallbackID}.`);
+    await saveOp();
+    return { delayMs: STEP_DELAY_MS, rerouted: true, fallbackID };
+  }
+
+  if (badID && normalizePositiveInteger(operation.marketStationID) === badID && fallbackID && fallbackID !== badID) {
+    operation.marketStationID = fallbackID;
+    record(operation, `Updated marketStationID from undockable structure ${badID} (${reason}) to ${fallbackID}.`);
+    await saveOp();
+    return { delayMs: STEP_DELAY_MS, rerouted: true, fallbackID };
+  }
+
+  return null;
+}
+
+function isRefittableActiveHull(hullTypeID) {
+  const id = normalizePositiveInteger(hullTypeID);
+  if (!id || REFIT_NON_REFITTABLE_HULL_IDS.has(id)) return false;
+  try {
+    const info = require("../inventory/itemTypeRegistry").resolveItemByTypeID(id) || {};
+    if (Number(info.categoryID) && Number(info.categoryID) !== 6) return false;
+    if (REFIT_NON_REFITTABLE_GROUPS.has(Number(info.groupID))) return false;
+  } catch (_) {}
+  return true;
+}
+
+function isMasterFitRoleCompatible(role, fitRole) {
+  const allowed = REFIT_ROLE_COMPAT[String(role || "")];
+  return Boolean(allowed && allowed.has(String(fitRole || "")));
+}
+
+function noteRefitFailure(characterID, hullTypeID, now = Date.now()) {
+  const cid = normalizePositiveInteger(characterID);
+  const hid = normalizePositiveInteger(hullTypeID);
+  if (!cid || !hid) return;
+  const key = `${cid}:${hid}`;
+  const prev = refitFailureCooldown.get(key) || { count: 0, untilMs: 0 };
+  const count = prev.count + 1;
+  const delayMs = count === 1 ? 15 * 60_000 : count === 2 ? 60 * 60_000 : 4 * 60 * 60_000;
+  refitFailureCooldown.set(key, { count, untilMs: now + delayMs });
+  if (refitFailureCooldown.size > 4096) refitFailureCooldown.delete(refitFailureCooldown.keys().next().value);
+}
+
+function clearRefitFailure(characterID, hullTypeID) {
+  const cid = normalizePositiveInteger(characterID);
+  const hid = normalizePositiveInteger(hullTypeID);
+  if (!cid || !hid) return;
+  refitFailureCooldown.delete(`${cid}:${hid}`);
+}
+
+function isRefitBackedOff(characterID, hullTypeID, now = Date.now()) {
+  const cid = normalizePositiveInteger(characterID);
+  const hid = normalizePositiveInteger(hullTypeID);
+  if (!cid || !hid) return false;
+  const entry = refitFailureCooldown.get(`${cid}:${hid}`);
+  if (entry && entry.untilMs > now) return true;
+  try {
+    if (typeof doctrineMissed === "function" && doctrineMissed(cid, hid)) return true;
+  } catch (_) {}
+  return false;
+}
+
+function refitJitaPriceOf(typeID) {
+  try {
+    const eco = require("./playerBotEconomyRuntime");
+    if (eco && typeof eco.getJitaReferencePrice === "function") {
+      const p = Number(eco.getJitaReferencePrice(normalizePositiveInteger(typeID)));
+      return Number.isFinite(p) && p > 0 ? p : 0;
+    }
+  } catch (_) {}
+  return 0;
+}
+
+function isPureRefitT1(typeID, registry, fitting) {
+  const id = normalizePositiveInteger(typeID);
+  if (!id) return false;
+  const info = registry.resolveItemByTypeID(id) || {};
+  const name = String(info.name || "");
+  if (!name || SPECIAL_REFIT_ITEM_RE.test(name) || /^'(?:Augmented|Integrated|Dunk)'\s+/i.test(name) || /\s+II$/.test(name)) return false;
+  let mg = Number(info.metaGroupID) || 0;
+  try {
+    const dmg = Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(id, "metaGroupID"));
+    if (Number.isFinite(dmg) && dmg > 0) mg = dmg;
+  } catch (_) {}
+  if (mg !== 0 && mg !== 1) return false;
+  try {
+    const tl = Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(id, "techLevel"));
+    if (Number.isFinite(tl) && tl > 1) return false;
+  } catch (_) {}
+  return true;
+}
+
+function getRefitT1Indexes(registry, fitting) {
+  if (refitT1GroupIndexCache.registry === registry && refitT1GroupIndexCache.byGroup) {
+    return refitT1GroupIndexCache;
+  }
+  const byGroup = new Map();
+  const charges = [];
+  try {
+    const all = typeof registry.listItemTypes === "function" ? registry.listItemTypes() : [];
+    for (const item of all || []) {
+      if (!item || item.published === false) continue;
+      const tid = normalizePositiveInteger(item.typeID);
+      const gid = normalizePositiveInteger(item.groupID);
+      if (!tid || !gid || !isPureRefitT1(tid, registry, fitting)) continue;
+      if (!byGroup.has(gid)) byGroup.set(gid, []);
+      byGroup.get(gid).push(item);
+      if (Number(item.categoryID) === 8 && !T2_CHARGE_NAME_RE.test(String(item.name || ""))) {
+        charges.push(item);
+      }
+    }
+  } catch (_) {}
+  refitT1GroupIndexCache = { registry, byGroup, charges };
+  return refitT1GroupIndexCache;
+}
+
+function stripSpecialRefitPrefixes(rawName) {
+  return String(rawName || "")
+    .replace(/^[A-Z][\w-]*(?:\s+[\w-]+)*'s Modified\s+/, "")
+    .replace(/^'(?:Augmented|Integrated|Dunk)'\s+/i, "")
+    .replace(/^(Imperial Navy|Federation Navy|Republic Fleet|Caldari Navy|Ammatar Navy|Khanid Navy|Syndicate|Thukker|Sisters|Sentient|Shadow Serpentis|Dread Guristas|True Sansha|Dark Blood|Arch Angel|Guristas|Serpentis|Sansha|Blood|Angel|Domination|Shadow|Mordu's|CONCORD Modified|CONCORD|Corpii|Centii|Pithi|Gisti|Coreli|Corelum|Centum|Pithum|Gistum|Corpum|Centus|Pith|Gist|Corpus|Core)\s+/, "")
+    .replace(/^[A-EX]-Type\s+/, "")
+    .replace(/\s+'Guise'\s+/, " ")
+    .replace(/\bAbyssal\s+/g, "")
+    .replace(/\s+(I|II|III|IV)$/, "")
+    .trim();
+}
+
+function toRefitT1Type(typeID, registry, fitting, catalog) {
+  const originalID = normalizePositiveInteger(typeID);
+  if (!originalID) return 0;
+  let current = originalID;
+  try {
+    if (catalog && typeof catalog.plainTypeOf === "function") {
+      const plain = normalizePositiveInteger(catalog.plainTypeOf(originalID));
+      if (plain) current = plain;
+    }
+  } catch (_) {}
+  if (isPureRefitT1(current, registry, fitting)) {
+    const curPrice = refitJitaPriceOf(current);
+    if (curPrice > 0 || refitJitaPriceOf(originalID) <= 0) return current;
+  }
+  const item = registry.resolveItemByTypeID(current) || registry.resolveItemByTypeID(originalID) || {};
+  const groupID = normalizePositiveInteger(item.groupID);
+  const isDrone = Number(item.categoryID) === 18;
+  const base = stripSpecialRefitPrefixes(item.name || "");
+  if (base && typeof registry.resolveItemByName === "function") {
+    for (const candidateName of [`${base} I`, base]) {
+      try {
+        const hit = registry.resolveItemByName(candidateName, { exactOnly: true });
+        const candID = hit && hit.success === true ? normalizePositiveInteger(hit.match && hit.match.typeID) : 0;
+        if (!candID) continue;
+        const candInfo = registry.resolveItemByTypeID(candID) || {};
+        if (groupID && normalizePositiveInteger(candInfo.groupID) !== groupID) continue;
+        if (isPureRefitT1(candID, registry, fitting)) return candID;
+      } catch (_) {}
+    }
+  }
+  if (groupID) {
+    let groupCandidates = getRefitT1Indexes(registry, fitting).byGroup.get(groupID) || [];
+    if (isDrone && groupCandidates.length) {
+      const targetVol = Number(item.volume) || 0;
+      const targetBw = Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(originalID, "droneBandwidthUsed")) || 0;
+      const sized = groupCandidates.filter((cand) => {
+        const candVol = Number(cand.volume) || 0;
+        const candBw = Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(cand.typeID, "droneBandwidthUsed")) || 0;
+        if (targetVol > 0 && candVol > targetVol) return false;
+        if (targetBw > 0 && candBw > targetBw) return false;
+        return true;
+      });
+      if (sized.length) groupCandidates = sized;
+    }
+    if (groupCandidates.length) {
+      const words = base ? base.split(/\s+/) : [];
+      const targetVol = isDrone ? (Number(item.volume) || 0) : 0;
+      let best = null;
+      for (const cand of groupCandidates) {
+        const candID = normalizePositiveInteger(cand.typeID);
+        const otherWords = String(cand.name || "").replace(/\s+I$/, "").split(/\s+/);
+        let shared = 0;
+        while (shared < words.length && shared < otherWords.length &&
+          words[words.length - 1 - shared] === otherWords[otherWords.length - 1 - shared]) {
+          shared += 1;
+        }
+        const leadMatch = words.length > 0 && otherWords.length > 0 && words[0] === otherWords[0] ? 6 : 0;
+        const hasJita = refitJitaPriceOf(candID) > 0 ? 1 : 0;
+        const volBonus = isDrone && targetVol > 0 && Number(cand.volume) === targetVol ? 8 : 0;
+        const score = shared * 10 + leadMatch + volBonus + (shared === otherWords.length && shared > 0 ? 5 : 0) - Math.abs(otherWords.length - shared) + hasJita * 2;
+        if ((shared > 0 || isDrone) && (!best || score > best.score)) best = { id: candID, score };
+      }
+      if (best) return best.id;
+      const seededFirst = groupCandidates.find((c) => refitJitaPriceOf(c.typeID) > 0) || groupCandidates[0];
+      if (seededFirst) return normalizePositiveInteger(seededFirst.typeID);
+    }
+  }
+  return current;
+}
+
+function refitMetaLevelOf(typeID, fitting) {
+  try {
+    if (fitting && typeof fitting.getTypeAttributeValue === "function") {
+      const ml = fitting.getTypeAttributeValue(normalizePositiveInteger(typeID), "metaLevelOld");
+      if (ml !== null && ml !== undefined && Number.isFinite(Number(ml))) return Number(ml);
+      const ml2 = fitting.getTypeAttributeValue(normalizePositiveInteger(typeID), "metaLevel");
+      if (ml2 !== null && ml2 !== undefined && Number.isFinite(Number(ml2))) return Number(ml2);
+    }
+  } catch (_) {}
+  return 0;
+}
+
+function isMetaOrHigherRefitModule(typeID, registry, fitting) {
+  if (!isPureRefitT1(typeID, registry, fitting)) return true;
+  return refitMetaLevelOf(typeID, fitting) > 0;
+}
+
+// Pure-T1 stocked module/drone normalizer used by substitutePurchasableUpgradeModule
+// when MODULE_SUBSTITUTIONS / techOneVariant do not yield a stocked candidate.
+function resolveSeededT1Module(bot, missingID, economy) {
+  const id = normalizePositiveInteger(missingID);
+  if (!id || !economy || typeof economy.listSellOffers !== "function") return 0;
+  let registry = null;
+  let fitting = null;
+  let catalog = null;
+  try { registry = require("../inventory/itemTypeRegistry"); } catch (_) { return 0; }
+  try { fitting = require("../fitting/liveFittingState"); } catch (_) { fitting = null; }
+  try { catalog = require("./playerBotFitCatalogRuntime"); } catch (_) { catalog = null; }
+  if (!registry || typeof registry.resolveItemByTypeID !== "function") return 0;
+  const item = registry.resolveItemByTypeID(id);
+  if (!item || !item.name || !isMetaOrHigherRefitModule(id, registry, fitting)) return 0;
+  const groupID = normalizePositiveInteger(item.groupID);
+  const isDrone = Number(item.categoryID) === 18;
+  const base = stripSpecialRefitPrefixes(item.name);
+  const candidates = [];
+  const pushCand = (candID) => {
+    const n = normalizePositiveInteger(candID);
+    if (n > 0 && n !== id && !candidates.includes(n)) candidates.push(n);
+  };
+  if (base && typeof registry.resolveItemByName === "function") {
+    for (const candidateName of [`${base} I`, base]) {
+      try {
+        const hit = registry.resolveItemByName(candidateName, { exactOnly: true });
+        const candID = hit && hit.success === true ? normalizePositiveInteger(hit.match && hit.match.typeID) : 0;
+        if (!candID) continue;
+        const candInfo = registry.resolveItemByTypeID(candID) || {};
+        if (groupID && normalizePositiveInteger(candInfo.groupID) !== groupID) continue;
+        if (isPureRefitT1(candID, registry, fitting) && refitMetaLevelOf(candID, fitting) <= 0) pushCand(candID);
+      } catch (_) {}
+    }
+  }
+  const mapped = toRefitT1Type(id, registry, fitting, catalog);
+  if (mapped && mapped !== id && isPureRefitT1(mapped, registry, fitting)) {
+    const mappedInfo = registry.resolveItemByTypeID(mapped) || {};
+    if (!groupID || normalizePositiveInteger(mappedInfo.groupID) === groupID) pushCand(mapped);
+  }
+  if (groupID) {
+    const groupCandidates = getRefitT1Indexes(registry, fitting).byGroup.get(groupID) || [];
+    if (groupCandidates.length) {
+      const words = base ? base.split(/\s+/) : [];
+      const targetVol = isDrone ? (Number(item.volume) || 0) : 0;
+      const targetBw = isDrone ? (Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(id, "droneBandwidthUsed")) || 0) : 0;
+      const scored = [];
+      for (const cand of groupCandidates) {
+        const candID = normalizePositiveInteger(cand.typeID);
+        if (!candID || candID === id) continue;
+        if (isDrone) {
+          const candVol = Number(cand.volume) || 0;
+          const candBw = Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(candID, "droneBandwidthUsed")) || 0;
+          if (targetVol > 0 && candVol > targetVol) continue;
+          if (targetBw > 0 && candBw > targetBw) continue;
+        }
+        const otherWords = String(cand.name || "").replace(/\s+I$/, "").split(/\s+/);
+        let shared = 0;
+        while (shared < words.length && shared < otherWords.length &&
+          words[words.length - 1 - shared] === otherWords[otherWords.length - 1 - shared]) {
+          shared += 1;
+        }
+        const leadMatch = words.length > 0 && otherWords.length > 0 && words[0] === otherWords[0] ? 6 : 0;
+        const ml0Bonus = refitMetaLevelOf(candID, fitting) <= 0 ? 4 : 0;
+        let droneSizeBonus = 0;
+        if (isDrone) {
+          const candVol = Number(cand.volume) || 0;
+          const candBw = Number(fitting && fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(candID, "droneBandwidthUsed")) || 0;
+          if (targetVol > 0 && candVol === targetVol) droneSizeBonus += 8;
+          if (targetBw > 0 && candBw === targetBw) droneSizeBonus += 8;
+        }
+        const score = shared * 10 + leadMatch + ml0Bonus + droneSizeBonus + (shared === otherWords.length && shared > 0 ? 5 : 0) - Math.abs(otherWords.length - shared);
+        if (shared > 0 || isDrone) scored.push({ id: candID, score });
+      }
+      scored.sort((a, b) => b.score - a.score || a.id - b.id);
+      for (const entry of scored) pushCand(entry.id);
+    }
+  }
+  for (const cand of candidates) {
+    if (typeof hasSkills === "function" && typeof requiredSkillsForType === "function" &&
+        !hasSkills(bot, requiredSkillsForType(cand))) {
+      continue;
+    }
+    let offers = [];
+    try { offers = economy.listSellOffers(cand) || []; } catch (_) { offers = []; }
+    if (Array.isArray(offers) && offers.some((offer) => Number(offer && offer.quantity) > 0)) {
+      return cand;
+    }
+  }
+  return 0;
+}
+
+const NAKED_TRADE_HULL_GROUPS = Object.freeze(new Set([28, 380, 513, 902, 1202]));
+const NAKED_MINING_HULL_GROUPS = Object.freeze(new Set([463, 543, 883, 941, 1283]));
+
+function isRoleNaturalForHull(role, hullTypeID) {
+  const r = String(role || "");
+  const hid = normalizePositiveInteger(hullTypeID);
+  if (!hid) return false;
+  let groupID = 0;
+  try { groupID = normalizePositiveInteger((require("../inventory/itemTypeRegistry").resolveItemByTypeID(hid) || {}).groupID); } catch (_) { groupID = 0; }
+  if (!groupID) return false;
+  if (NAKED_TRADE_HULL_GROUPS.has(groupID)) return r === "trade" || r === "logistics";
+  if (NAKED_MINING_HULL_GROUPS.has(groupID) || hid === 32880) return r === "mining" || r === "mining-command";
+  return r === "security" || r === "piracy" || r === "sovereignty" || r === "exploration";
+}
+
+function isActiveHullCompletelyNaked(bot, character = null) {
+  const char = character || (getCharacterRecord(bot && bot.characterID) || {});
+  const shipID = normalizePositiveInteger(char.shipID);
+  const hullID = normalizePositiveInteger(char.shipTypeID || (bot && bot.shipTypeID));
+  if (!shipID || !hullID || !isRefittableActiveHull(hullID)) return false;
+  try {
+    const itemStore = require("../inventory/itemStore");
+    const registry = require("../inventory/itemTypeRegistry");
+    const items = typeof listItemsAtLocation === "function"
+      ? listItemsAtLocation(itemStore, bot.characterID, shipID)
+      : (itemStore.listCharacterItems(bot.characterID, { locationID: shipID }) || []);
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item) continue;
+      const flagID = Number(item.flagID) || 0;
+      if (flagID < 11 || flagID > 34) continue;
+      const catID = item.categoryID !== undefined
+        ? Number(item.categoryID)
+        : Number((registry.resolveItemByTypeID(Number(item.typeID)) || {}).categoryID);
+      if (catID !== 8) return false;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function isAutoTargetingMissile(item) {
+  if (!item) return false;
+  const gid = normalizePositiveInteger(item.groupID);
+  if (gid === 394 || gid === 395 || gid === 396) return true;
+  return /\bAuto-Targeting\b|\bF\.O\.F\./i.test(String(item.name || ""));
+}
+
+function buildRefitT1WeaponAmmo(hullTypeID, moduleTypeIDs, registry, fitting) {
+  const out = [];
+  if (!fitting || typeof fitting.typeHasEffectName !== "function" || typeof fitting.isChargeCompatibleWithModule !== "function") {
+    return out;
+  }
+  const weapons = [...new Set((moduleTypeIDs || []).filter((id) => {
+    try { return fitting.typeHasEffectName(id, "turretFitted") || fitting.typeHasEffectName(id, "launcherFitted"); } catch (_) { return false; }
+  }))];
+  if (!weapons.length) return out;
+  const allCharges = getRefitT1Indexes(registry, fitting).charges || [];
+  if (!allCharges.length) return out;
+  const hullCap = Number(fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(hullTypeID, "capacity")) ||
+    Number((registry.resolveItemByTypeID(hullTypeID) || {}).capacity) || 400;
+  const budgetPerWeapon = Math.max(20, (hullCap * 0.45) / weapons.length);
+  for (const weaponID of weapons) {
+    let compat = allCharges.filter((c) => {
+      try { return fitting.isChargeCompatibleWithModule(weaponID, normalizePositiveInteger(c.typeID)) === true; } catch (_) { return false; }
+    });
+    if (!compat.length) continue;
+    const nonFof = compat.filter((c) => !isAutoTargetingMissile(c));
+    if (nonFof.length) compat = nonFof;
+    compat.sort((a, b) => {
+      const aJita = refitJitaPriceOf(a.typeID) > 0 ? 1 : 0;
+      const bJita = refitJitaPriceOf(b.typeID) > 0 ? 1 : 0;
+      if (aJita !== bJita) return bJita - aJita;
+      return String(a.name || "").localeCompare(String(b.name || ""));
+    });
+    const pick = compat[0];
+    const isCrystal = Number(pick.groupID) === 86;
+    const guns = (moduleTypeIDs || []).filter((id) => Number(id) === Number(weaponID)).length;
+    const vol = Math.max(0.001, Number(pick.volume) || 0.01);
+    const desired = isCrystal ? Math.max(4, guns + 2) : Math.max(200, Math.min(2_000, guns * 300));
+    const maxByVol = Math.max(1, Math.floor(budgetPerWeapon / vol));
+    const qty = Math.max(1, Math.min(desired, maxByVol));
+    out.push({ typeID: normalizePositiveInteger(pick.typeID), quantity: qty, ammunition: true });
+  }
+  return out;
+}
+
+// Hull-agnostic cached refit rung resolver for off-ladder / cross-race /
+// cross-branch / forgotten-catalog hulls.
+function resolveRefitRungForHull(role, hullTypeID) {
+  const hid = normalizePositiveInteger(hullTypeID);
+  const roleKey = String(role || "security");
+  if (!hid || !isRefittableActiveHull(hid)) return null;
+  const cacheKey = `${roleKey}:${hid}`;
+  if (refitRungCache.has(cacheKey)) return refitRungCache.get(cacheKey);
+  let resolved = null;
+
+  // Priority 1: playerBotFitResolver.getMasterFitForHull (race/branch-agnostic)
+  try {
+    const resolver = require("./playerBotFitResolver");
+    if (resolver && typeof resolver.getMasterFitForHull === "function") {
+      const master = resolver.getMasterFitForHull(roleKey, hid);
+      if (master && normalizePositiveInteger(master.hullTypeID) === hid &&
+          isMasterFitRoleCompatible(roleKey, master.role) &&
+          Array.isArray(master.moduleTypeIDs) && master.moduleTypeIDs.length > 0) {
+        resolved = Object.freeze({ ...master, minBalance: 0, refitResolved: true });
+      }
+    }
+  } catch (_) { /* try fitall */ }
+
+  // Priority 2: fitall.json via playerBotFitCatalogRuntime._testing.index()
+  if (!resolved) {
+    try {
+      const catalog = require("./playerBotFitCatalogRuntime");
+      const index = catalog && catalog._testing && typeof catalog._testing.index === "function"
+        ? catalog._testing.index() : null;
+      const rungForFn = catalog && catalog._testing && typeof catalog._testing.rungFor === "function"
+        ? catalog._testing.rungFor : null;
+      const allowedGroups = REFIT_FITALL_GROUPS_BY_ROLE[roleKey];
+      if (index && rungForFn && allowedGroups) {
+        const registry = require("../inventory/itemTypeRegistry");
+        const fitting = require("../fitting/liveFittingState");
+        const catalogRole = roleKey === "sovereignty" ? "security" : roleKey;
+        outer: for (const groupName of allowedGroups) {
+          const entries = (index.get(groupName) || []).filter((e) => normalizePositiveInteger(e && e.shipTypeID) === hid);
+          if (!entries.length) continue;
+          const tier = REFIT_GROUP_TIER[groupName] || 3;
+          for (const entry of entries.slice(0, 6)) {
+            const raw = rungForFn(entry.index, tier, catalogRole, { plain: true }) || rungForFn(entry.index, tier, catalogRole);
+            if (!raw || !(raw.moduleTypeIDs && raw.moduleTypeIDs.length)) continue;
+            let commandBurstsKept = 0;
+            const keepMod = (tid) => {
+              const gid = normalizePositiveInteger((registry.resolveItemByTypeID(tid) || {}).groupID);
+              if (gid === 1770) {
+                if (commandBurstsKept >= 1) return false;
+                commandBurstsKept += 1;
+              }
+              return true;
+            };
+            const normSlotPlan = Array.isArray(raw.fitSlotPlan) && raw.fitSlotPlan.length
+              ? raw.fitSlotPlan
+                .map((slot) => ({ ...slot, typeID: toRefitT1Type(slot.typeID, registry, fitting, catalog) }))
+                .filter((slot) => slot.typeID > 0 && keepMod(slot.typeID))
+              : null;
+            const normModuleTypeIDs = normSlotPlan
+              ? normSlotPlan.map((slot) => slot.typeID)
+              : (raw.moduleTypeIDs || []).map((id) => toRefitT1Type(id, registry, fitting, catalog)).filter((id) => id > 0 && keepMod(id));
+            if (!normModuleTypeIDs.length) continue;
+            const normDroneTypeIDs = (raw.droneTypeIDs || []).map((id) => toRefitT1Type(id, registry, fitting, catalog)).filter(Boolean);
+            const normFighterTypeIDs = (raw.fighterTypeIDs || []).map((id) => toRefitT1Type(id, registry, fitting, catalog)).filter(Boolean);
+            const weaponAmmo = buildRefitT1WeaponAmmo(hid, normModuleTypeIDs, registry, fitting);
+            const hullInfo = registry.resolveItemByTypeID(hid) || {};
+            resolved = Object.freeze({
+              ...raw,
+              name: `${hullInfo.name || raw.name || `Ship ${hid}`} (T1 refit)`,
+              hullTypeID: hid,
+              moduleTypeIDs: Object.freeze(normModuleTypeIDs),
+              ...(normSlotPlan ? { fitSlotPlan: Object.freeze(normSlotPlan) } : {}),
+              droneTypeIDs: Object.freeze(normDroneTypeIDs),
+              fighterTypeIDs: Object.freeze(normFighterTypeIDs),
+              cargoTypeIDs: Object.freeze([]),
+              fitCargoPlan: Object.freeze(weaponAmmo),
+              minBalance: 0,
+              maxSiteDifficulty: Math.max(1, Number(raw.maxSiteDifficulty) || tier),
+              tier,
+              refitResolved: true,
+              plain: true,
+            });
+            break outer;
+          }
+        }
+      }
+    } catch (_) { resolved = null; }
+  }
+
+  if (refitRungCache.size > 1024) refitRungCache.delete(refitRungCache.keys().next().value);
+  refitRungCache.set(cacheKey, resolved);
+  return resolved;
+}
+
+function collectOnShipPartCounts(bot, rung) {
+  const counts = new Map();
+  const char = getCharacterRecord(bot && bot.characterID) || {};
+  const shipID = normalizePositiveInteger(char.shipID);
+  if (!shipID || normalizePositiveInteger(char.shipTypeID) !== normalizePositiveInteger(rung && rung.hullTypeID)) {
+    return counts;
+  }
+  const itemStore = require("../inventory/itemStore");
+  const fitting = require("../fitting/liveFittingState");
+  const inventory = getInventory();
+  const items = typeof listItemsAtLocation === "function"
+    ? listItemsAtLocation(itemStore, bot.characterID, shipID)
+    : (itemStore.listCharacterItems(bot.characterID, { locationID: shipID }) || []);
+  const plannedMods = (rung.moduleTypeIDs || []).map(Number).filter(Boolean);
+  const remainingPlanned = [...plannedMods];
+  for (const item of items) {
+    if (!item) continue;
+    const typeID = Number(item.typeID) || 0;
+    const flagID = Number(item.flagID) || 0;
+    if (!typeID) continue;
+    if (fitting.isFittedModuleItem(item)) {
+      let idx = remainingPlanned.indexOf(typeID);
+      if (idx < 0) idx = remainingPlanned.findIndex((base) => isFitVariantMatch(base, typeID));
+      const credited = idx >= 0 ? remainingPlanned.splice(idx, 1)[0] : typeID;
+      counts.set(credited, (counts.get(credited) || 0) + 1);
+    } else if (flagID === itemStore.ITEM_FLAGS.DRONE_BAY ||
+        flagID === itemStore.ITEM_FLAGS.FIGHTER_BAY ||
+        flagID === itemStore.ITEM_FLAGS.CARGO_HOLD ||
+        (flagID >= 27 && flagID <= 34 && Number(item.categoryID) === 8)) {
+      counts.set(typeID, (counts.get(typeID) || 0) + inventory.unitsOf(item));
+    }
+  }
+  return counts;
+}
+
+function computeReplenishLocalCoverage(bot, rung, stationID) {
+  const needs = getUpgradePackageNeeds(rung);
+  if (!needs.length) {
+    return { totalMissingAfterShip: 0, totalMissingAfterHangar: 0, totalLocalHangarUsable: 0, allCoveredLocally: true, missingNeeds: [] };
+  }
+  const onShip = collectOnShipPartCounts(bot, rung);
+  const inventory = getInventory();
+  const sid = normalizePositiveInteger(stationID);
+  let totalMissingAfterShip = 0;
+  let totalMissingAfterHangar = 0;
+  let totalLocalHangarUsable = 0;
+  const missingNeeds = [];
+  for (const { typeID, quantity } of needs) {
+    const tid = normalizePositiveInteger(typeID);
+    const qty = Math.max(1, Math.trunc(Number(quantity) || 1));
+    const shipHave = Number(onShip.get(tid)) || 0;
+    const afterShip = Math.max(0, qty - shipHave);
+    totalMissingAfterShip += afterShip;
+    const hangarHave = sid > 0 ? Math.max(0, Number(inventory.countHangar(bot, sid, tid)) || 0) : 0;
+    const usableLocal = Math.min(afterShip, hangarHave);
+    totalLocalHangarUsable += usableLocal;
+    const remaining = Math.max(0, afterShip - usableLocal);
+    totalMissingAfterHangar += remaining;
+    if (remaining > 0) missingNeeds.push({ typeID: tid, quantity: remaining });
+  }
+  return {
+    totalMissingAfterShip,
+    totalMissingAfterHangar,
+    totalLocalHangarUsable,
+    allCoveredLocally: totalMissingAfterHangar === 0,
+    missingNeeds,
+  };
+}
+
+function fitLocalHangarPartsInPlace(operation, bot, stationID) {
+  const sid = normalizePositiveInteger(stationID);
+  if (!sid || !operation || operation.replenishOnly !== true) return 0;
+  const char = getCharacterRecord(bot && bot.characterID) || {};
+  const shipID = normalizePositiveInteger(char.shipID);
+  if (!shipID || normalizePositiveInteger(char.shipTypeID) !== normalizePositiveInteger(operation.hullTypeID)) return 0;
+  if (normalizePositiveInteger(char.stationID || char.structureID) !== sid) return 0;
+  const session = getSpace().getActorSession(bot);
+  if (!session || normalizePositiveInteger(session.shipID) !== shipID) return 0;
+  const itemStore = require("../inventory/itemStore");
+  const fitting = require("../fitting/liveFittingState");
+  const registry = require("../inventory/itemTypeRegistry");
+  const inventory = getInventory();
+  let fittedCount = 0;
+  const fitted = itemStore.listCharacterItems(bot.characterID, { locationID: shipID })
+    .filter((item) => fitting.isFittedModuleItem(item));
+  const shipItem = itemStore.findItemById(shipID) || {
+    itemID: shipID,
+    typeID: normalizePositiveInteger(operation.hullTypeID),
+    categoryID: 6,
+    ownerID: bot.characterID,
+  };
+  const plannedSlots = Array.isArray(operation.fitSlotPlan) && operation.fitSlotPlan.length
+    ? [...operation.fitSlotPlan].sort((a, b) => Number(b.family === "subsystem") - Number(a.family === "subsystem"))
+    : [...(operation.moduleTypeIDs || [])].map((typeID) => ({ typeID: Number(typeID), flagID: 0, family: fitting.getRequiredSlotFamily(Number(typeID)) }));
+  const remainingFitted = [...fitted];
+  for (const planned of plannedSlots) {
+    const typeID = normalizePositiveInteger(planned && planned.typeID);
+    if (!typeID) continue;
+    let idx = remainingFitted.findIndex((i) => Number(i.typeID) === typeID && (!planned.flagID || Number(i.flagID) === Number(planned.flagID)));
+    if (idx < 0) idx = remainingFitted.findIndex((i) => Number(i.typeID) === typeID || isFitVariantMatch(typeID, i.typeID));
+    if (idx >= 0) {
+      remainingFitted.splice(idx, 1);
+      continue;
+    }
+    const stack = inventory.listHangar(bot, sid, typeID)[0];
+    if (!stack) continue;
+    const family = planned.family || fitting.getRequiredSlotFamily(typeID);
+    const candidates = fitting.getSlotFlagsForFamily(family, normalizePositiveInteger(session.shipTypeID), fitted, shipID) || [];
+    const occupied = new Set(fitted.map((i) => Number(i.flagID)));
+    let flag = Number(planned.flagID) || 0;
+    if (!flag || !candidates.includes(flag) || occupied.has(flag)) {
+      flag = candidates.find((c) => !occupied.has(Number(c))) || 0;
+    }
+    if (!flag) continue;
+    const itemType = registry.resolveItemByTypeID(typeID) || {};
+    if (typeof fitting.validateFitForShip === "function") {
+      const check = fitting.validateFitForShip(bot.characterID, shipItem, {
+        ...itemType,
+        itemID: Number(stack.itemID),
+        typeID,
+        ownerID: bot.characterID,
+        locationID: shipID,
+        flagID: flag,
+        singleton: 1,
+        stacksize: 1,
+      }, flag, fitted);
+      if (check && check.success === false) continue;
+    }
+    try {
+      runInvBrokerAdd(session, "GetInventoryFromId", shipID, stack.itemID, sid, { flag, qty: 1 });
+      const installed = itemStore.listCharacterItems(bot.characterID, { locationID: shipID })
+        .find((i) => fitting.isFittedModuleItem(i) && Number(i.typeID) === typeID && Number(i.flagID) === flag);
+      if (installed) {
+        fitted.push(installed);
+        fittedCount += 1;
+      }
+    } catch (_) { /* leave in hangar if rejected */ }
+  }
+  const droneNeed = new Map();
+  for (const tid of operation.droneTypeIDs || []) {
+    const id = normalizePositiveInteger(tid);
+    if (id) droneNeed.set(id, (droneNeed.get(id) || 0) + 1);
+  }
+  for (const [tid, count] of droneNeed) {
+    const have = itemStore.listCharacterItems(bot.characterID, { locationID: shipID, flagID: itemStore.ITEM_FLAGS.DRONE_BAY })
+      .filter((i) => Number(i.typeID) === tid).reduce((s, i) => s + inventory.unitsOf(i), 0);
+    let missing = Math.max(0, count - have);
+    for (const stack of inventory.listHangar(bot, sid, tid)) {
+      if (!missing) break;
+      try {
+        const res = inventory.loadToDroneBay(bot, stack.itemID, missing);
+        if (res && res.success && Number(res.moved) > 0) { missing -= Number(res.moved); fittedCount += 1; }
+      } catch (_) { break; }
+    }
+  }
+  const cargoNeed = new Map();
+  for (const tid of operation.cargoTypeIDs || []) {
+    const id = normalizePositiveInteger(tid);
+    if (id) cargoNeed.set(id, (cargoNeed.get(id) || 0) + 1);
+  }
+  for (const entry of operation.fitCargoPlan || []) {
+    const id = normalizePositiveInteger(entry && entry.typeID);
+    const q = Math.max(0, Math.trunc(Number(entry && entry.quantity) || 0));
+    if (id && q > 0) cargoNeed.set(id, (cargoNeed.get(id) || 0) + q);
+  }
+  for (const [tid, count] of cargoNeed) {
+    let missing = Math.max(0, count - inventory.countCargo(bot, tid));
+    for (const stack of inventory.listHangar(bot, sid, tid)) {
+      if (!missing) break;
+      try {
+        const res = inventory.loadToCargo(bot, stack.itemID, missing);
+        if (res && res.success && Number(res.moved) > 0) { missing -= Number(res.moved); fittedCount += 1; }
+      } catch (_) { break; }
+    }
+  }
+  return fittedCount;
+}
+
+function isProtectedFittedSlot(item, fitting) {
+  const flagID = Number(item && item.flagID) || 0;
+  // Never strip rigs (92..99) or strategic cruiser subsystems (125..132).
+  if ((flagID >= 92 && flagID <= 99) || (flagID >= 125 && flagID <= 132)) return true;
+  if (fitting && typeof fitting.getRequiredSlotFamily === "function") {
+    const family = fitting.getRequiredSlotFamily(Number(item && item.typeID) || 0);
+    if (family === "rig" || family === "subsystem") return true;
+  }
+  return false;
+}
+
+// Before applying a doctrine upgrade fit onto an existing hull, strip any
+// fitted high/med/low modules that are not part of the target doctrine fit so
+// slot swaps (e.g. AB + Shield Extender -> MWD + Scram + Web on Algos/Tristan)
+// never deadlock on occupied slots.
+function reconcileIncompatibleFittedModules(operation, bot, session, itemStore, fitting) {
+  if (!operation || operation.kind !== "upgrade" ||
+      (Array.isArray(operation.fitSlotPlan) && !operation.progressionFit)) {
+    return null;
+  }
+  const shipID = Number(session && session.shipID) || 0;
+  const stationID = Number(session && (session.stationID || session.structureID)) || 0;
+  if (!shipID || !stationID || stationID !== Number(operation.marketStationID)) return null;
+  if (Number(operation.hullTypeID) > 0 && Number(session.shipTypeID) > 0 &&
+      Number(session.shipTypeID) !== Number(operation.hullTypeID)) {
+    return null;
+  }
+  const desired = new Map();
+  for (const typeID of operation.moduleTypeIDs || []) {
+    const id = Number(typeID) || 0;
+    if (id > 0) desired.set(id, (desired.get(id) || 0) + 1);
+  }
+  const fitted = itemStore.listCharacterItems(bot.characterID, { locationID: shipID })
+    .filter((item) => fitting.isFittedModuleItem(item));
+  const kept = new Map();
+  const toUnfit = [];
+  for (const item of fitted) {
+    if (isProtectedFittedSlot(item, fitting)) continue;
+    const typeID = Number(item.typeID) || 0;
+    let matchedID = 0;
+    if ((kept.get(typeID) || 0) < (desired.get(typeID) || 0)) {
+      matchedID = typeID;
+    } else if (operation.progressionFit && typeof isFitVariantMatch === "function") {
+      for (const [baseID, wantCount] of desired) {
+        if ((kept.get(baseID) || 0) < wantCount && isFitVariantMatch(baseID, typeID)) {
+          matchedID = baseID;
+          break;
+        }
+      }
+    }
+    if (matchedID) {
+      kept.set(matchedID, (kept.get(matchedID) || 0) + 1);
+    } else {
+      toUnfit.push(item);
+    }
+  }
+  if (!toUnfit.length) return null;
+  let unfitted = 0;
+  for (const moduleItem of toUnfit) {
+    try {
+      runInvBrokerAdd(session, "GetInventory", stationID, moduleItem.itemID, shipID, { flag: itemStore.ITEM_FLAGS.HANGAR, qty: 1 });
+      unfitted += 1;
+    } catch (error) {
+      return `Could not unfit incompatible module ${moduleItem.typeID} before fitting ${operation.name}: ${getSpace().describeError(error)}`;
+    }
+  }
+  if (unfitted > 0) {
+    refitStats.refitModulesUnfitted += unfitted;
+    refitStats.refitsCleaned += 1;
+    record(operation, `Unfitted ${unfitted} incompatible module(s) back to hangar before fitting ${operation.name}.`);
+  }
+  return null;
+}
+
+function substitutePurchasableUpgradeAmmo(bot, operation, unavailableTypeID) {
+  if (!operation || operation.kind === "fit" || Boolean(operation.capital)) {
+    return 0;
+  }
+  const missingID = Number(unavailableTypeID) || 0;
+  const siblings = AMMO_SUBSTITUTION_BY_TYPE.get(missingID);
+  if (!siblings || !siblings.length) return 0;
+  const inCargoPlan = Array.isArray(operation.fitCargoPlan) &&
+    operation.fitCargoPlan.some((entry) => Number(entry && entry.typeID) === missingID);
+  const inCargoList = Array.isArray(operation.cargoTypeIDs) &&
+    operation.cargoTypeIDs.some((id) => Number(id) === missingID);
+  if (!inCargoPlan && !inCargoList) return 0;
+  const economy = require("./playerBotEconomyRuntime");
+  const marketStationID = Number(operation.marketStationID) || 0;
+  const isJita = (stationID) => typeof economy.isJitaStation === "function"
+    ? economy.isJitaStation(stationID)
+    : Number(stationID) === Number(economy.JITA_BUY_STATION_ID || 60003760);
+  let bestCandidate = 0;
+  let bestRank = Infinity;
+  for (const candidateID of siblings) {
+    if (!hasSkills(bot, requiredSkillsForType(candidateID))) continue;
+    const offers = (economy.listSellOffers(candidateID) || []).filter((offer) => Number(offer && offer.quantity) > 0);
+    if (!offers.length) continue;
+    let rank = 3;
+    if (marketStationID && offers.some((offer) => Number(offer.stationID) === marketStationID)) rank = 1;
+    else if (offers.some((offer) => !isJita(offer.stationID))) rank = 2;
+    if (rank < bestRank) {
+      bestRank = rank;
+      bestCandidate = candidateID;
+      if (rank === 1) break;
+    }
+  }
+  if (!bestCandidate) return 0;
+  if (inCargoPlan) {
+    operation.fitCargoPlan = operation.fitCargoPlan.map((entry) =>
+      Number(entry && entry.typeID) === missingID ? { ...entry, typeID: bestCandidate } : entry);
+  }
+  if (inCargoList) {
+    operation.cargoTypeIDs = operation.cargoTypeIDs.map((id) =>
+      Number(id) === missingID ? bestCandidate : id);
+  }
+  refitStats.ammoSubstitutions += 1;
+  return bestCandidate;
+}
+
+// Resolve only known module equivalents. Never waive hull, drone, fighter or
+// ammunition prerequisites, mutate a cached ladder, or alter an exact saved fit.
+function skillCompatibleUpgradeRung(bot, rung) {
+  if (!rung || rung.kind === "fit" || (Array.isArray(rung.fitSlotPlan) && !rung.progressionFit) || !(rung.moduleTypeIDs && rung.moduleTypeIDs.length)) return rung;
+  let substitutions = null;
+  try { substitutions = require("./playerBotFitProgression").MODULE_SUBSTITUTIONS; } catch (_) { return rung; }
+  if (!substitutions) return rung;
+  let modules = null;
+  let replacements = null;
+  for (let index = 0; index < rung.moduleTypeIDs.length; index += 1) {
+    const typeID = Number(rung.moduleTypeIDs[index]);
+    if (hasSkills(bot, requiredSkillsForType(typeID))) continue;
+    const replacement = (substitutions[typeID] || []).find((id) => hasSkills(bot, requiredSkillsForType(id)));
+    if (!replacement) continue;
+    if (!modules) modules = [...rung.moduleTypeIDs];
+    modules[index] = replacement;
+    if (!replacements) replacements = new Map();
+    replacements.set(typeID, replacement);
+  }
+  if (!modules) return rung;
+  if (Array.isArray(rung.fitSlotPlan)) {
+    const nextSlotPlan = rung.fitSlotPlan.map((slot) => {
+      const mapped = slot && replacements.get(Number(slot.typeID));
+      return mapped ? { ...slot, typeID: mapped } : slot;
+    });
+    return { ...rung, moduleTypeIDs: modules, fitSlotPlan: nextSlotPlan };
+  }
+  return { ...rung, moduleTypeIDs: modules };
+}
+
+function substitutePurchasableUpgradeModule(bot, operation, unavailableTypeID) {
+  if (!operation || operation.kind === "fit" || Boolean(operation.capital)) return 0;
+  const missingID = Number(unavailableTypeID) || 0;
+  const hasInModules = (Array.isArray(operation.moduleTypeIDs) &&
+    operation.moduleTypeIDs.some((id) => Number(id) === missingID)) ||
+    (Array.isArray(operation.fitSlotPlan) &&
+      operation.fitSlotPlan.some((slot) => slot && Number(slot.typeID) === missingID));
+  const hasInDrones = Array.isArray(operation.droneTypeIDs) &&
+    operation.droneTypeIDs.some((id) => Number(id) === missingID);
+  if (hasInModules || hasInDrones) {
+    let progression = null;
+    try { progression = require("./playerBotFitProgression"); } catch (_) { progression = null; }
+    const substitutions = progression && progression.MODULE_SUBSTITUTIONS ? progression.MODULE_SUBSTITUTIONS : null;
+    const economy = require("./playerBotEconomyRuntime");
+    const candidates = [];
+    if (hasInModules && substitutions && Array.isArray(substitutions[missingID])) {
+      candidates.push(...substitutions[missingID]);
+    }
+    if (progression && typeof progression.techOneVariant === "function") {
+      const t1 = Number(progression.techOneVariant(missingID)) || 0;
+      if (t1 > 0 && t1 !== missingID && !candidates.includes(t1)) {
+        candidates.push(t1);
+      }
+    }
+    let replacement = candidates.find((id) =>
+      hasSkills(bot, requiredSkillsForType(id)) && economy.listSellOffers(id).some((offer) => Number(offer.quantity) > 0));
+    if (!replacement) {
+      const t1Fallback = Number(resolveSeededT1Module(bot, missingID, economy)) || 0;
+      if (t1Fallback > 0 && t1Fallback !== missingID) replacement = t1Fallback;
+    }
+    if (replacement) {
+      if (hasInModules) {
+        if (Array.isArray(operation.moduleTypeIDs)) {
+          operation.moduleTypeIDs = operation.moduleTypeIDs.map((id) => Number(id) === missingID ? replacement : id);
+        }
+        if (Array.isArray(operation.fitSlotPlan)) {
+          operation.fitSlotPlan = operation.fitSlotPlan.map((slot) =>
+            slot && Number(slot.typeID) === missingID ? { ...slot, typeID: replacement } : slot);
+        }
+      }
+      if (hasInDrones) {
+        operation.droneTypeIDs = operation.droneTypeIDs.map((id) => Number(id) === missingID ? replacement : id);
+      }
+      return replacement;
+    }
+  }
+  return substitutePurchasableUpgradeAmmo(bot, operation, unavailableTypeID);
+}
+
 function matchingRoleRungs(bot, role, hullTypeID) {
   const hullID = Number(hullTypeID) || 0;
   if (!hullID) return [];
+  const fitResolver = require("./playerBotFitResolver");
   const candidates = [...(typeof corpLadder === "function" ? corpLadder(bot, role) : []),
-    ...require("./playerBotFitResolver").getRungs(role)]
+    ...fitResolver.getRungs(role)]
     .filter((rung) => Number(rung.hullTypeID) === hullID);
+  if (!candidates.some((rung) => Array.isArray(rung.moduleTypeIDs) && rung.moduleTypeIDs.length > 0)) {
+    try {
+      const master = typeof fitResolver.getMasterFitForHull === "function"
+        ? fitResolver.getMasterFitForHull(role, hullID) : null;
+      if (master && Number(master.hullTypeID) === hullID &&
+          isMasterFitRoleCompatible(role, master.role) &&
+          Array.isArray(master.moduleTypeIDs) && master.moduleTypeIDs.length > 0) {
+        candidates.push(master);
+      }
+    } catch (_) { /* optional */ }
+  }
   // Recognize a flown community fit alongside the reviewed progression fits.
   try {
     const catalog = require("./playerBotFitCatalogRuntime").ladderRungFor(bot, role, hullID);
@@ -2655,8 +3874,15 @@ function matchingRoleRungs(bot, role, hullTypeID) {
       if (Number(rung.hullTypeID) === hullID) candidates.push(rung);
     }
   }
+  const hasNonEmptyAlready = candidates.some((rung) => Array.isArray(rung.moduleTypeIDs) && rung.moduleTypeIDs.length > 0);
   for (const rung of all) {
-    if (Number(rung.hullTypeID) === hullID && !candidates.includes(rung)) candidates.push(rung);
+    if (Number(rung.hullTypeID) !== hullID || candidates.includes(rung)) continue;
+    if (hasNonEmptyAlready && !(Array.isArray(rung.moduleTypeIDs) && rung.moduleTypeIDs.length > 0)) continue;
+    candidates.push(rung);
+  }
+  if (!candidates.length) {
+    const refit = resolveRefitRungForHull(role, hullID);
+    if (refit) candidates.push(refit);
   }
   return candidates;
 }
@@ -2664,29 +3890,35 @@ function matchingRoleRungs(bot, role, hullTypeID) {
 // The base ladders with every rung resolved to type IDs, for read-only
 // dashboards (the ship roadmap): the same resolved objects the upgrade
 // planner uses, so skill checks share their cache.
+let cachedBaseShipLadders = null;
 function getBaseShipLadders() {
+  if (cachedBaseShipLadders) return cachedBaseShipLadders;
   const ladders = {};
   let resolver = null;
   try { resolver = require("./playerBotFitResolver"); } catch (_) { resolver = null; }
+  let totalRungs = 0;
   for (const [role, rungs] of Object.entries(SHIP_LADDER)) {
-    ladders[role] = rungs.map(resolveShipLadderRung).filter(Boolean).map((rung) => {
+    const resolved = rungs.map(resolveShipLadderRung).filter(Boolean).map((rung) => {
       const master = resolver?.getMasterFitForHull?.(role, rung.hullTypeID, {
         doctrine: rung.weaponDoctrine, branch: rung.miningBranch,
         capitalBranch: rung.capitalBranch, raceID: rung.raceID,
       });
       if (!master) return rung;
-      return {
+      return Object.freeze({
         ...rung,
         progressionFit: true,
-        moduleTypeIDs: [...master.moduleTypeIDs],
-        droneTypeIDs: [...master.droneTypeIDs],
-        fighterTypeIDs: [...master.fighterTypeIDs],
-        fitSlotPlan: master.fitSlotPlan.map((entry) => ({ ...entry })),
-        fitCargoPlan: master.fitCargoPlan.map((entry) => ({ ...entry })),
-      };
+        moduleTypeIDs: Object.freeze([...master.moduleTypeIDs]),
+        droneTypeIDs: Object.freeze([...master.droneTypeIDs]),
+        fighterTypeIDs: Object.freeze([...master.fighterTypeIDs]),
+        fitSlotPlan: Object.freeze(master.fitSlotPlan.map((entry) => Object.freeze({ ...entry }))),
+        fitCargoPlan: Object.freeze(master.fitCargoPlan.map((entry) => Object.freeze({ ...entry }))),
+      });
     });
+    totalRungs += resolved.length;
+    ladders[role] = Object.freeze(resolved);
   }
-  return ladders;
+  if (totalRungs > 0) cachedBaseShipLadders = Object.freeze(ladders);
+  return cachedBaseShipLadders || ladders;
 }
 
 function roleLadder(role, bot) {
@@ -2880,9 +4112,10 @@ const rungUseCache = new WeakMap(); // rung -> Map(characterID -> { print, ok, a
 // checks) pass { fresh: true } and always read the map.
 const RUNG_NO_RECHECK_MS = 10 * 60_000;
 function canUseRung(bot, rung, options = {}) {
+  const cacheKey = rung;
   const id = Number(bot && bot.characterID) || 0;
   const now = Number(options && options.now) || Date.now();
-  const known = rung && typeof rung === "object" ? rungUseCache.get(rung) : null;
+  const known = cacheKey && typeof cacheKey === "object" ? rungUseCache.get(cacheKey) : null;
   const seen = !(options && options.fresh === true) && known && known.get(id);
   if (seen && (seen.ok === true || now - (Number(seen.at) || 0) < RUNG_NO_RECHECK_MS)) return seen.ok;
   let print = null;
@@ -2891,15 +4124,16 @@ function canUseRung(bot, rung, options = {}) {
     const map = skillState.getCachedCharacterSkillMap ? skillState.getCachedCharacterSkillMap(id) : null;
     print = map ? require("./playerBotFitResources").skillPrint(map) : null;
   } catch (_) { print = null; }
-  const perRung = print && rung && typeof rung === "object" ? rungUseCache.get(rung) : null;
+  const perRung = print && cacheKey && typeof cacheKey === "object" ? rungUseCache.get(cacheKey) : null;
   const hit = perRung && perRung.get(id);
   if (hit && hit.print === print) return hit.ok;
+  if (typeof skillCompatibleUpgradeRung === "function") rung = skillCompatibleUpgradeRung(bot, rung);
   const ammoIDs = typeof fitDoctrines === "function" && fitDoctrines() ? fitDoctrines().ammunitionTypeIDs(rung) : [];
   const ok = [rung.hullTypeID, ...(rung.moduleTypeIDs || []), ...(rung.droneTypeIDs || []), ...(rung.fighterTypeIDs || []), ...ammoIDs]
     .every((typeID) => hasSkills(bot, requiredSkillsForType(typeID))) && fitsResources(bot, rung);
-  if (print && rung && typeof rung === "object") {
+  if (print && cacheKey && typeof cacheKey === "object") {
     let rows = perRung;
-    if (!rows) { rows = new Map(); rungUseCache.set(rung, rows); }
+    if (!rows) { rows = new Map(); rungUseCache.set(cacheKey, rows); }
     if (rows.size > 8_000) rows.clear();
     rows.set(id, { print, ok, at: now });
   }
@@ -2940,7 +4174,9 @@ function hasSkills(bot, requiredSkills = []) {
 const UPGRADE_PACKAGE_BUDGET_MARGIN = 1.2;
 
 function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0) {
-  const baseMin = Math.max(0, Number(rung && rung.minBalance) || 0);
+  if (_bot && typeof skillCompatibleUpgradeRung === "function") rung = skillCompatibleUpgradeRung(_bot, rung);
+  const isReplenish = Boolean(rung && rung.replenishOnly === true);
+  const baseMin = isReplenish ? 0 : Math.max(0, Number(rung && rung.minBalance) || 0);
   if (!rung || rung.corpHangarCovered === true) return baseMin;
   const resolved = typeof rung.hullTypeID === "number" &&
     Array.isArray(rung.moduleTypeIDs) && rung.moduleTypeIDs.every((id) => typeof id === "number")
@@ -2948,6 +4184,28 @@ function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0) {
     : (resolveShipLadderRung(rung) || rung);
   const needs = getUpgradePackageNeeds(resolved);
   if (!needs.length) return baseMin;
+  const ownedForReplenish = new Map();
+  if (isReplenish && _bot && typeof collectOnShipPartCounts === "function") {
+    try {
+      const onShip = collectOnShipPartCounts(_bot, resolved);
+      for (const [tid, count] of onShip) ownedForReplenish.set(tid, (ownedForReplenish.get(tid) || 0) + count);
+      const char = getCharacterRecord(_bot.characterID) || {};
+      const dockedStationID = normalizePositiveInteger(char.stationID || char.structureID);
+      const preferredID = normalizePositiveInteger(_preferredStationID);
+      const inv = getInventory();
+      const checkedStations = new Set();
+      for (const sid of [dockedStationID, preferredID]) {
+        if (!sid || checkedStations.has(sid)) continue;
+        checkedStations.add(sid);
+        for (const { typeID } of needs) {
+          const tid = Number(typeID) || 0;
+          if (!tid) continue;
+          const hCount = Math.max(0, Number(inv.countHangar(_bot, sid, tid)) || 0);
+          if (hCount > 0) ownedForReplenish.set(tid, (ownedForReplenish.get(tid) || 0) + hCount);
+        }
+      }
+    } catch (_) { /* fall back to full package cost */ }
+  }
   let economy = null;
   let trade = null;
   let registry = null;
@@ -2957,8 +4215,9 @@ function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0) {
   let totalFairCost = 0;
   for (const { typeID, quantity } of needs) {
     const numericTypeID = Number(typeID) || 0;
-    const qty = Math.max(1, Math.trunc(Number(quantity) || 1));
-    if (numericTypeID <= 0) continue;
+    const rawQty = Math.max(1, Math.trunc(Number(quantity) || 1));
+    const qty = isReplenish ? Math.max(0, rawQty - (Number(ownedForReplenish.get(numericTypeID)) || 0)) : rawQty;
+    if (numericTypeID <= 0 || qty <= 0) continue;
     let unitFairPrice = 0;
     let offers = [];
     if (economy && typeof economy.listSellOffers === "function") {
@@ -3234,146 +4493,192 @@ function bestFlyableRung(bot, role = "security", options = {}) {
 }
 
 function nextShipUpgrade(bot, role = "mining", options = {}) {
-  const character = getCharacterRecord(bot.characterID) || {};
-  const flownHull = Number(character.shipTypeID) || 0;
-  // A hull the pilot cannot fly (its skills were never trained, or were
-  // trimmed) counts as no ship: the pilot takes the best rung it can use
-  // instead of waiting for the one above, which it can fly even less
-  // (Luna, 2026-12-07: 220 combat pilots sat docked in Enforcers,
-  // Absolutions and Claymores, blocked for missing skills).
-  // With ship readiness on, the upgrade brings the skills instead
-  // (playerBotShipReadinessRuntime): the pilot restocks or climbs as usual.
-  const readyByUpgrade = typeof readinessOn === "function" && readinessOn();
-  const stranded = !readyByUpgrade && Boolean(flownHull) && typeof hasSkills === "function" && typeof requiredSkillsForType === "function" &&
-    !hasSkills(bot, requiredSkillsForType(flownHull));
-  const currentHull = stranded ? 0 : flownHull;
-  // A corporation's own fits for the role (Settings > Ship fits) replace the
-  // usual ladder, the style rules and community fits.
-  const corpRungs = typeof corpLadder === "function" ? corpLadder(bot, role) : [];
-  if (corpRungs.length) return corpLadderStep(bot, role, corpRungs, currentHull, options);
-  if (stranded && (role === "security" || role === "piracy") && typeof doctrineStep === "function") {
-    const usable = doctrineStep(bot, role, 0, false, { maxTier: 5 });
-    if (usable) return usable;
-  }
-  // A fighter in another maker's hull buys its corporation's style: the
-  // biggest styled fit it can fly and afford. It never restocks the old one.
-  if ((role === "security" || role === "piracy") && currentHull && typeof styleAllowsHull === "function" && !styleAllowsHull(bot, role, currentHull)) {
-    return doctrineStep(bot, role, 0, false, { maxTier: 5, styledOnly: true });
-  }
-  // A community fit from GM outfitting is kept: it is restocked, never traded
-  // down for a ladder hull.
-  let catalogRung = null;
-  try { catalogRung = require("./playerBotFitCatalogRuntime").ladderRungFor(bot, role, currentHull); } catch (_) { catalogRung = null; }
-  const combatRole = role === "security" || role === "piracy";
-  if (catalogRung) {
-    if (hasRoleShipFit(bot, role, { allowPartialDrones: true })) {
-      catalogRestocks.delete(Number(bot.characterID));
-      // Doctrine pilots climb a tier when the skills and money (with the
-      // corporation's help) allow.
-      if (combatRole && catalogRung.doctrine) {
-        const forJob = jobSizeStep(bot, role);
-        if (forJob) return forJob;
+  const adapt = (candidate) => (typeof skillCompatibleUpgradeRung === "function" ? skillCompatibleUpgradeRung(bot, candidate) : candidate);
+  const chosen = (() => {
+    const character = getCharacterRecord(bot.characterID) || {};
+    const flownHull = Number(character.shipTypeID) || 0;
+    // A hull the pilot cannot fly (its skills were never trained, or were
+    // trimmed) counts as no ship: the pilot takes the best rung it can use
+    // instead of waiting for the one above, which it can fly even less
+    // (Luna, 2026-12-07: 220 combat pilots sat docked in Enforcers,
+    // Absolutions and Claymores, blocked for missing skills).
+    // With ship readiness on, the upgrade brings the skills instead
+    // (playerBotShipReadinessRuntime): the pilot restocks or climbs as usual.
+    const readyByUpgrade = typeof readinessOn === "function" && readinessOn();
+    const stranded = !readyByUpgrade && Boolean(flownHull) && typeof hasSkills === "function" && typeof requiredSkillsForType === "function" &&
+      !hasSkills(bot, requiredSkillsForType(flownHull));
+    const currentHull = stranded ? 0 : flownHull;
+    if (options && options.nakedRefit === true) {
+      if (!currentHull || typeof isRefittableActiveHull !== "function" || !isRefittableActiveHull(currentHull) ||
+          (typeof isRefitBackedOff === "function" && isRefitBackedOff(bot.characterID, currentHull)) ||
+          typeof resolveRefitRungForHull !== "function") {
+        return null;
       }
-      // A ship off the corporation's style is swapped for a styled one at the
-      // same tier or above, when the pilot can fly and afford it.
-      let offStyle = false;
-      try { offStyle = combatRole && require("./playerBotFitCatalogRuntime").offStyle(bot, role, catalogRung); } catch (_) { offStyle = false; }
-      if (offStyle) {
-        const styled = doctrineStep(bot, role, 0, true, { styledOnly: true, maxTier: (Number(catalogRung.tier) || 1) + 1 });
-        if (styled) return styled;
+      const refitCandidate = resolveRefitRungForHull(role, currentHull);
+      if (!refitCandidate) return null;
+      const compatRefit = adapt(refitCandidate);
+      const usableRefit = compatRefit && (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, compatRefit);
+      return usableRefit ? { ...compatRefit, replenishOnly: true, minBalance: 0 } : null;
+    }
+    if (currentHull && typeof isRefittableActiveHull === "function" && isRefittableActiveHull(currentHull) &&
+        !(typeof isRefitBackedOff === "function" && isRefitBackedOff(bot.characterID, currentHull)) &&
+        typeof isRoleNaturalForHull === "function" && isRoleNaturalForHull(role, currentHull) &&
+        typeof isActiveHullCompletelyNaked === "function" && isActiveHullCompletelyNaked(bot, character) &&
+        typeof resolveRefitRungForHull === "function") {
+      const refitCandidate = resolveRefitRungForHull(role, currentHull);
+      if (refitCandidate) {
+        const compatRefit = adapt(refitCandidate);
+        const usableRefit = compatRefit && (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, compatRefit);
+        if (usableRefit) {
+          return { ...compatRefit, replenishOnly: true, minBalance: 0 };
+        }
       }
-      return combatRole && catalogRung.doctrine ? doctrineStep(bot, role, Number(catalogRung.tier) || 1, true) : null;
     }
-    // Market restocks that keep failing (a faction part nobody sells) drop
-    // the fit; GM outfitting gives the pilot a fresh one out of sight.
-    const tries = (catalogRestocks.get(Number(bot.characterID)) || []).filter((at) => Date.now() - at < 6 * 3_600_000);
-    if (tries.length >= 3) {
-      try { require("./playerBotFitCatalogRuntime").forget(bot, currentHull); } catch (_) { /* retried */ }
-      catalogRestocks.delete(Number(bot.characterID));
-      return null;
+    // A corporation's own fits for the role (Settings > Ship fits) replace the
+    // usual ladder, the style rules and community fits.
+    const corpRungs = typeof corpLadder === "function" ? corpLadder(bot, role) : [];
+    if (corpRungs.length) return corpLadderStep(bot, role, corpRungs, currentHull, options);
+    if (stranded && (role === "security" || role === "piracy") && typeof doctrineStep === "function") {
+      const usable = doctrineStep(bot, role, 0, false, { maxTier: 5 });
+      if (usable) return usable;
     }
-    return (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, catalogRung) ? { ...catalogRung, replenishOnly: true } : null;
-  }
-  const roleRungs = roleLadder(role, bot);
-  const ladder = (typeof fitDoctrines === "function" && fitDoctrines()
-    ? fitDoctrines().selectPilotLadder(roleRungs, bot, role, currentHull)
-    : roleRungs).filter((rung) => typeof styleAllowsHull !== "function" || styleAllowsHull(bot, role, rung.hullTypeID))
-    .filter((rung) => typeof capitalHullAllowed !== "function" || capitalHullAllowed(bot, rung.hullTypeID));
-  let currentIndex = ladder.findIndex((rung) => rung.hullTypeID === currentHull);
-  // Combat pilots move onto the doctrine at a tier above their ladder hull.
-  if (combatRole && options.skipDoctrine !== true) {
-    const flownTier = currentIndex >= 0 ? Number(ladder[currentIndex].maxSiteDifficulty) || 0 : 0;
-    const doctrine = doctrineStep(bot, role, flownTier, false);
-    if (doctrine) return doctrine;
-  }
-  // A trader in another race's hauler climbs from that hauler's tier.
-  if (role === "trade" && currentIndex < 0) {
-    const flown = (SHIP_LADDER.trade || []).map(resolveShipLadderRung).filter(Boolean)
-      .find((rung) => rung.hullTypeID === currentHull);
-    if (flown) currentIndex = ladder.findIndex((rung) => rung.tier === flown.tier);
-  }
-  const currentRung = currentIndex >= 0 && ladder[currentIndex].hullTypeID === currentHull ? ladder[currentIndex] : null;
-  if (currentRung && ((currentRung.moduleTypeIDs || []).length || (currentRung.droneTypeIDs || []).length || (currentRung.fighterTypeIDs || []).length || (currentRung.cargoTypeIDs || []).length || (currentRung.fitCargoPlan || []).length)) {
-    const itemStore = require("../inventory/itemStore");
-    const liveFitting = require("../fitting/liveFittingState");
-    const shipID = Number(character.shipID) || 0;
-    const fitted = (typeof listItemsAtLocation === "function"
-      ? listItemsAtLocation(itemStore, bot.characterID, shipID)
-      : itemStore.listCharacterItems(bot.characterID, { locationID: shipID }))
-      .filter((item) => (currentRung.starterExploration
-        ? liveFitting.isFittedModuleItem(item)
-        : (Number(item.flagID) >= 11 && Number(item.flagID) <= 34) ||
-          // Reviewed fits carry rigs (flags 92-94); without them here every
-          // progressionFit would read as missing a module forever.
-          (currentRung.progressionFit && Number(item.flagID) >= 92 && Number(item.flagID) <= 94)));
-    let missingModule = false;
-    let offlineModule = false;
-    if (currentRung.progressionFit && currentRung.fitSlotPlan?.length) {
-      // Reviewed fits are slot plans: a compatible market variant fitted in
-      // a slot satisfies it, which the per-type counts below cannot see.
-      missingModule = !shipMatchesRungModules(fitted.filter(liveFitting.isFittedModuleItem), liveFitting, currentRung);
-    } else {
-      const fittedModuleCounts = new Map();
-      for (const item of fitted) fittedModuleCounts.set(Number(item.typeID), (fittedModuleCounts.get(Number(item.typeID)) || 0) + 1);
-      const requiredModuleCounts = new Map();
-      for (const typeID of currentRung.moduleTypeIDs || []) requiredModuleCounts.set(Number(typeID), (requiredModuleCounts.get(Number(typeID)) || 0) + 1);
-      missingModule = [...requiredModuleCounts].some(([typeID, count]) => (fittedModuleCounts.get(typeID) || 0) < count);
-      offlineModule = [...requiredModuleCounts].some(([typeID, count]) =>
-        fitted.filter((item) => Number(item.typeID) === typeID).slice(0, count)
-          .some((item) => !liveFitting.isEffectivelyOnlineModule(item)));
+    // A fighter in another maker's hull buys its corporation's style: the
+    // biggest styled fit it can fly and afford. It never restocks the old one.
+    if ((role === "security" || role === "piracy") && currentHull && typeof styleAllowsHull === "function" && !styleAllowsHull(bot, role, currentHull)) {
+      return doctrineStep(bot, role, 0, false, { maxTier: 5, styledOnly: true });
     }
-    const cargo = typeof listItemsAtLocation === "function"
-      ? listItemsAtLocation(itemStore, bot.characterID, shipID, itemStore.ITEM_FLAGS.CARGO_HOLD)
-      : itemStore.listCharacterItems(bot.characterID, { locationID: shipID, flagID: itemStore.ITEM_FLAGS.CARGO_HOLD });
-    const cargoCounts = new Map();
-    for (const item of cargo) cargoCounts.set(Number(item.typeID), (cargoCounts.get(Number(item.typeID)) || 0) + getInventory().unitsOf(item));
-    const requiredCargo = new Map();
-    for (const typeID of currentRung.cargoTypeIDs || []) requiredCargo.set(typeID, (requiredCargo.get(typeID) || 0) + 1);
-    const missingCargo = [...requiredCargo].some(([typeID, count]) => (cargoCounts.get(typeID) || 0) < count) || Boolean(typeof fitDoctrines === "function" && fitDoctrines()?.needsReplenishment(bot, currentRung, shipID));
-    const bay = typeof listItemsAtLocation === "function"
-      ? listItemsAtLocation(itemStore, bot.characterID, shipID, itemStore.ITEM_FLAGS.DRONE_BAY)
-      : itemStore.listCharacterItems(bot.characterID, { locationID: shipID, flagID: itemStore.ITEM_FLAGS.DRONE_BAY });
-    const counts = new Map();
-    for (const item of bay) counts.set(Number(item.typeID), (counts.get(Number(item.typeID)) || 0) + getInventory().unitsOf(item));
-    const required = new Map();
-    for (const typeID of currentRung.droneTypeIDs || []) required.set(typeID, (required.get(typeID) || 0) + 1);
-    const needsDrones = [...required].some(([typeID, count]) => (counts.get(typeID) || 0) < count);
-    if ((needsDrones || missingModule || offlineModule || missingCargo) && (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, currentRung)) return { ...currentRung, replenishOnly: true };
-  }
-  // The seeded capital exists so security pilots can start in a cruiser that
-  // can hold a researched anomaly wave. Buying a Tristan first strands the
-  // pilot behind profit gates before it can survive even a beginner site.
-  if (role === "security" && currentIndex < 0) {
-    const balance = Number.isFinite(Number(options.balanceOverride))
-      ? Math.max(0, Number(options.balanceOverride))
-      : Number(require("../account/walletState").getCharacterWallet(bot.characterID)?.balance) || 0;
-    const starter = selectBootstrapRung(role, currentIndex, balance, ladder, bot);
-    if (starter && (readyByUpgrade || hasSkills(bot, starter.requiredSkills)) && (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, starter)) {
-      return starter;
+    // A community fit from GM outfitting is kept: it is restocked, never traded
+    // down for a ladder hull.
+    let catalogRung = null;
+    try { catalogRung = require("./playerBotFitCatalogRuntime").ladderRungFor(bot, role, currentHull); } catch (_) { catalogRung = null; }
+    const combatRole = role === "security" || role === "piracy";
+    if (catalogRung) {
+      if (hasRoleShipFit(bot, role, { allowPartialDrones: true })) {
+        catalogRestocks.delete(Number(bot.characterID));
+        // Doctrine pilots climb a tier when the skills and money (with the
+        // corporation's help) allow.
+        if (combatRole && catalogRung.doctrine) {
+          const forJob = jobSizeStep(bot, role);
+          if (forJob) return forJob;
+        }
+        // A ship off the corporation's style is swapped for a styled one at the
+        // same tier or above, when the pilot can fly and afford it.
+        let offStyle = false;
+        try { offStyle = combatRole && require("./playerBotFitCatalogRuntime").offStyle(bot, role, catalogRung); } catch (_) { offStyle = false; }
+        if (offStyle) {
+          const styled = doctrineStep(bot, role, 0, true, { styledOnly: true, maxTier: (Number(catalogRung.tier) || 1) + 1 });
+          if (styled) return styled;
+        }
+        return combatRole && catalogRung.doctrine ? doctrineStep(bot, role, Number(catalogRung.tier) || 1, true) : null;
+      }
+      // Market restocks that keep failing (a faction part nobody sells) drop
+      // the fit; GM outfitting gives the pilot a fresh one out of sight.
+      const tries = (catalogRestocks.get(Number(bot.characterID)) || []).filter((at) => Date.now() - at < 6 * 3_600_000);
+      if (tries.length >= 3) {
+        try { require("./playerBotFitCatalogRuntime").forget(bot, currentHull); } catch (_) { /* retried */ }
+        catalogRestocks.delete(Number(bot.characterID));
+        return null;
+      }
+      return (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, catalogRung) ? { ...catalogRung, replenishOnly: true } : null;
     }
-  }
-  const next = ladder[currentIndex + 1] || null;
-  return next && (readyByUpgrade || hasSkills(bot, next.requiredSkills)) && (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, next) ? next : null;
+    const roleRungs = roleLadder(role, bot);
+    const ladder = (typeof fitDoctrines === "function" && fitDoctrines()
+      ? fitDoctrines().selectPilotLadder(roleRungs, bot, role, currentHull)
+      : roleRungs).filter((rung) => typeof styleAllowsHull !== "function" || styleAllowsHull(bot, role, rung.hullTypeID))
+      .filter((rung) => typeof capitalHullAllowed !== "function" || capitalHullAllowed(bot, rung.hullTypeID));
+    let currentIndex = ladder.findIndex((rung) => rung.hullTypeID === currentHull);
+    // Off-ladder / cross-race / cross-branch / forgotten-catalog naked or
+    // under-fitted active hull: resolve a purchasable T1 refit target BEFORE
+    // falling through to doctrineStep or buying a brand-new hull.
+    if (currentIndex < 0 && typeof isRefittableActiveHull === "function" && isRefittableActiveHull(currentHull) &&
+        !(typeof isRefitBackedOff === "function" && isRefitBackedOff(bot.characterID, currentHull)) &&
+        typeof hasRoleShipFit === "function" && !hasRoleShipFit(bot, role, { allowPartialDrones: true, ignoreStyle: true }) &&
+        typeof resolveRefitRungForHull === "function") {
+      const refitCandidate = resolveRefitRungForHull(role, currentHull);
+      if (refitCandidate) {
+        const compatRefit = adapt(refitCandidate);
+        const usableRefit = compatRefit && (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, compatRefit);
+        if (usableRefit) {
+          return { ...compatRefit, replenishOnly: true, minBalance: 0 };
+        }
+      }
+    }
+    // Combat pilots move onto the doctrine at a tier above their ladder hull.
+    if (combatRole && options.skipDoctrine !== true) {
+      const flownTier = currentIndex >= 0 ? Number(ladder[currentIndex].maxSiteDifficulty) || 0 : 0;
+      const doctrine = doctrineStep(bot, role, flownTier, false);
+      if (doctrine) return doctrine;
+    }
+    // A trader in another race's hauler climbs from that hauler's tier.
+    if (role === "trade" && currentIndex < 0) {
+      const flown = (SHIP_LADDER.trade || []).map(resolveShipLadderRung).filter(Boolean)
+        .find((rung) => rung.hullTypeID === currentHull);
+      if (flown) currentIndex = ladder.findIndex((rung) => rung.tier === flown.tier);
+    }
+    const currentRung = currentIndex >= 0 && ladder[currentIndex].hullTypeID === currentHull ? adapt(ladder[currentIndex]) : null;
+    if (currentRung && ((currentRung.moduleTypeIDs || []).length || (currentRung.droneTypeIDs || []).length || (currentRung.fighterTypeIDs || []).length || (currentRung.cargoTypeIDs || []).length || (currentRung.fitCargoPlan || []).length)) {
+      const itemStore = require("../inventory/itemStore");
+      const liveFitting = require("../fitting/liveFittingState");
+      const shipID = Number(character.shipID) || 0;
+      const fitted = (typeof listItemsAtLocation === "function"
+        ? listItemsAtLocation(itemStore, bot.characterID, shipID)
+        : itemStore.listCharacterItems(bot.characterID, { locationID: shipID }))
+        .filter((item) => (currentRung.starterExploration
+          ? liveFitting.isFittedModuleItem(item)
+          : (Number(item.flagID) >= 11 && Number(item.flagID) <= 34) ||
+            // Reviewed fits carry rigs (flags 92-94); without them here every
+            // progressionFit would read as missing a module forever.
+            (currentRung.progressionFit && Number(item.flagID) >= 92 && Number(item.flagID) <= 94)));
+      let missingModule = false;
+      let offlineModule = false;
+      if (currentRung.progressionFit && currentRung.fitSlotPlan?.length) {
+        // Reviewed fits are slot plans: a compatible market variant fitted in
+        // a slot satisfies it, which the per-type counts below cannot see.
+        missingModule = !shipMatchesRungModules(fitted.filter(liveFitting.isFittedModuleItem), liveFitting, currentRung);
+      } else {
+        const fittedModuleCounts = new Map();
+        for (const item of fitted) fittedModuleCounts.set(Number(item.typeID), (fittedModuleCounts.get(Number(item.typeID)) || 0) + 1);
+        const requiredModuleCounts = new Map();
+        for (const typeID of currentRung.moduleTypeIDs || []) requiredModuleCounts.set(Number(typeID), (requiredModuleCounts.get(Number(typeID)) || 0) + 1);
+        missingModule = [...requiredModuleCounts].some(([typeID, count]) => (fittedModuleCounts.get(typeID) || 0) < count);
+        offlineModule = [...requiredModuleCounts].some(([typeID, count]) =>
+          fitted.filter((item) => Number(item.typeID) === typeID).slice(0, count)
+            .some((item) => !liveFitting.isEffectivelyOnlineModule(item)));
+      }
+      const cargo = typeof listItemsAtLocation === "function"
+        ? listItemsAtLocation(itemStore, bot.characterID, shipID, itemStore.ITEM_FLAGS.CARGO_HOLD)
+        : itemStore.listCharacterItems(bot.characterID, { locationID: shipID, flagID: itemStore.ITEM_FLAGS.CARGO_HOLD });
+      const cargoCounts = new Map();
+      for (const item of cargo) cargoCounts.set(Number(item.typeID), (cargoCounts.get(Number(item.typeID)) || 0) + getInventory().unitsOf(item));
+      const requiredCargo = new Map();
+      for (const typeID of currentRung.cargoTypeIDs || []) requiredCargo.set(typeID, (requiredCargo.get(typeID) || 0) + 1);
+      const missingCargo = [...requiredCargo].some(([typeID, count]) => (cargoCounts.get(typeID) || 0) < count) || Boolean(typeof fitDoctrines === "function" && fitDoctrines()?.needsReplenishment(bot, currentRung, shipID));
+      const bay = typeof listItemsAtLocation === "function"
+        ? listItemsAtLocation(itemStore, bot.characterID, shipID, itemStore.ITEM_FLAGS.DRONE_BAY)
+        : itemStore.listCharacterItems(bot.characterID, { locationID: shipID, flagID: itemStore.ITEM_FLAGS.DRONE_BAY });
+      const counts = new Map();
+      for (const item of bay) counts.set(Number(item.typeID), (counts.get(Number(item.typeID)) || 0) + getInventory().unitsOf(item));
+      const required = new Map();
+      for (const typeID of currentRung.droneTypeIDs || []) required.set(typeID, (required.get(typeID) || 0) + 1);
+      const needsDrones = [...required].some(([typeID, count]) => (counts.get(typeID) || 0) < count);
+      if ((needsDrones || missingModule || offlineModule || missingCargo) && (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, ladder[currentIndex])) return { ...currentRung, replenishOnly: true };
+    }
+    // The seeded capital exists so security pilots can start in a cruiser that
+    // can hold a researched anomaly wave. Buying a Tristan first strands the
+    // pilot behind profit gates before it can survive even a beginner site.
+    if (role === "security" && currentIndex < 0) {
+      const balance = Number.isFinite(Number(options.balanceOverride))
+        ? Math.max(0, Number(options.balanceOverride))
+        : Number(require("../account/walletState").getCharacterWallet(bot.characterID)?.balance) || 0;
+      const starter = selectBootstrapRung(role, currentIndex, balance, ladder, bot);
+      if (starter && (readyByUpgrade || hasSkills(bot, starter.requiredSkills)) && (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, starter)) {
+        return starter;
+      }
+    }
+    const next = ladder[currentIndex + 1] || null;
+    return next && (readyByUpgrade || hasSkills(bot, next.requiredSkills)) && (typeof canPickRung === "function" ? canPickRung : canUseRung)(bot, next) ? next : null;
+  })();
+  return adapt(chosen);
 }
 
 function startCombatReplenishment(combatOperation, bot) {
@@ -3493,54 +4798,92 @@ function findCapsuleRecoveryStation(bot, rung) {
 }
 
 function findUpgradeMarketStation(bot, rungOrOperation) {
-  const needs = getUpgradePackageNeeds(rungOrOperation);
-  if (!needs.length) return hubStationFor(bot);
+  const corpHangarStationID = Number(rungOrOperation && rungOrOperation.corpHangarStationID) || 0;
+  if (corpHangarStationID && corpHangarStationID === Number(rungOrOperation.marketStationID)) return corpHangarStationID;
+  const resolvedRung = typeof skillCompatibleUpgradeRung === "function" ? skillCompatibleUpgradeRung(bot, rungOrOperation) : rungOrOperation;
+  const char = getCharacterRecord(bot && bot.characterID) || {};
+  const activeShipTypeID = normalizePositiveInteger(char.shipTypeID || (bot && bot.shipTypeID));
+  const targetHullTypeID = normalizePositiveInteger(resolvedRung && resolvedRung.hullTypeID);
+  const capitalRestricted = typeof isRestrictedCapitalHull === "function" && (
+    isRestrictedCapitalHull(activeShipTypeID) ||
+    Boolean(resolvedRung && resolvedRung.replenishOnly === true && isRestrictedCapitalHull(targetHullTypeID))
+  );
+  const fallbackHub = () => {
+    if (capitalRestricted && typeof capitalSafeFallbackStation === "function") {
+      return capitalSafeFallbackStation(bot, activeShipTypeID || targetHullTypeID);
+    }
+    return hubStationFor(bot);
+  };
+  let needs = getUpgradePackageNeeds(resolvedRung);
+  if (resolvedRung && resolvedRung.replenishOnly === true && typeof computeReplenishLocalCoverage === "function") {
+    const dockedAt = normalizePositiveInteger(char.stationID || char.structureID);
+    if (dockedAt > 0) {
+      const localCov = computeReplenishLocalCoverage(bot, resolvedRung, dockedAt);
+      if (localCov.allCoveredLocally) return dockedAt;
+      if (localCov.missingNeeds.length) needs = localCov.missingNeeds;
+    }
+  }
+  if (!needs.length) return fallbackHub();
+  const shipForDock = activeShipTypeID || targetHullTypeID;
   // The corporation's own market at home first, when it has the whole fit.
   try {
     const home = require("./playerBotCorpMarketRuntime").stocks(bot, needs);
-    if (home) return home;
+    if (home && canShipDockAtStationID(home, shipForDock, bot) &&
+        (!capitalRestricted || stationSecurityOf(home) < 0.45)) return home;
   } catch (_) { /* the hubs */ }
   const economy = require("./playerBotEconomyRuntime");
   const candidates = economy.findSellStationsForPackage(needs);
-  if (!candidates.length) return hubStationFor(bot);
-  // The pilot's own hub first, whenever it stocks the whole package.
-  const ownHub = Number(hubStationFor(bot)) || 0;
-  if (candidates.some((candidate) => Number(candidate.stationID) === ownHub && candidate.complete)) return ownHub;
-  const outsideJita = candidates.filter((candidate) => !candidate.isJita);
-  const preferred = outsideJita.length ? outsideJita : candidates.filter((candidate) => candidate.isJita);
+  if (!candidates.length) return fallbackHub();
+  // Partial regional supply must not hide a complete Jita package. Route
+  // safety is checked before preferring a complete regional station or hub.
+  const ownHub = capitalRestricted ? 0 : (Number(hubStationFor(bot)) || 0);
+  const preferred = candidates;
   const stationCandidatesBySystem = new Map();
   for (const candidate of preferred) {
-    const station = worldData.getStationByID(Number(candidate.stationID));
+    const candStationID = Number(candidate.stationID) || 0;
+    const station = worldData.getStationByID(candStationID) ||
+      (typeof worldData.getStructureByID === "function" ? worldData.getStructureByID(candStationID) : null);
     if (!station) continue;
     const systemID = Number(station.solarSystemID) || 0;
     const system = worldData.getSolarSystemByID(systemID) || {};
-    if (!systemID || Number(system.security) < 0.45) continue;
+    if (!systemID) continue;
+    if (capitalRestricted) {
+      if (!(Number(system.security) < 0.45)) continue;
+      if (!canShipDockAtStationID(candStationID, shipForDock, bot)) continue;
+    } else {
+      if (!(Number(system.security) >= 0.45)) continue;
+      if (candStationID >= 1_000_000_000 && !canShipDockAtStationID(candStationID, shipForDock, bot)) continue;
+    }
     if (!stationCandidatesBySystem.has(systemID)) stationCandidatesBySystem.set(systemID, []);
     stationCandidatesBySystem.get(systemID).push({ ...candidate, systemID, security: Number(system.security) || 0 });
   }
   const routeCandidates = [];
   for (const [systemID, systemCandidates] of stationCandidatesBySystem) {
     systemCandidates.sort((left, right) =>
+      Number(right.stationID === ownHub && right.complete) - Number(left.stationID === ownHub && left.complete) ||
       Number(right.complete) - Number(left.complete) ||
       right.coverage - left.coverage ||
       left.estimatedCost - right.estimatedCost ||
       left.stationID - right.stationID);
     const candidate = systemCandidates[0];
     const route = require("./playerBotSpaceRuntime").previewSystemRoute(bot, systemID);
-    if (!route.success || (route.risk && (
+    if (!route || !route.success) continue;
+    if (!capitalRestricted && route.risk && (
       (Array.isArray(route.risk.lowsecSystemIDs) && route.risk.lowsecSystemIDs.length) ||
       (Array.isArray(route.risk.nullsecSystemIDs) && route.risk.nullsecSystemIDs.length)
-    ))) continue;
+    )) continue;
     routeCandidates.push({ ...candidate, hops: Number(route.hops) || 0 });
   }
+  if (!capitalRestricted && routeCandidates.some((candidate) => candidate.stationID === ownHub && candidate.complete)) return ownHub;
   routeCandidates.sort((left, right) =>
     Number(right.complete) - Number(left.complete) ||
+    Number(left.isJita) - Number(right.isJita) ||
     right.coverage - left.coverage ||
     left.hops - right.hops ||
     right.security - left.security ||
     left.estimatedCost - right.estimatedCost ||
     left.stationID - right.stationID);
-  return Number(routeCandidates[0] && routeCandidates[0].stationID) || hubStationFor(bot);
+  return Number(routeCandidates[0] && routeCandidates[0].stationID) || fallbackHub();
 }
 
 function retargetUnpurchasedUpgrade(characterID, stationID) {
@@ -3698,17 +5041,21 @@ function hasRoleShipFit(bot, role, options = {}) {
   if (options.ignoreStyle !== true && Number(character.stationID || character.structureID) > 0 &&
       typeof styleAllowsHull === "function" && !styleAllowsHull(bot, role, character.shipTypeID) &&
       offMakerSwitchDue(bot)) return false;
-  const candidateRungs = (typeof matchingRoleRungs === "function"
+  const rawCandidateRungs = typeof matchingRoleRungs === "function"
     ? matchingRoleRungs(bot, role, character.shipTypeID)
-    : (SHIP_LADDER[role] || []).map(resolveShipLadderRung).filter((entry) => entry && Number(entry.hullTypeID) === Number(character.shipTypeID)))
+    : (SHIP_LADDER[role] || []).map(resolveShipLadderRung).filter((entry) => entry && Number(entry.hullTypeID) === Number(character.shipTypeID));
+  const nonEmptyRaw = rawCandidateRungs.filter((entry) => Array.isArray(entry.moduleTypeIDs) && entry.moduleTypeIDs.length > 0);
+  const candidateRungs = (nonEmptyRaw.length ? nonEmptyRaw : rawCandidateRungs)
     .filter((entry) => canUseRung(bot, entry));
   if (!candidateRungs.length) return false;
+  const nonEmptyUsable = candidateRungs.filter((entry) => Array.isArray(entry.moduleTypeIDs) && entry.moduleTypeIDs.length > 0);
+  const effectiveRungs = nonEmptyUsable.length ? nonEmptyUsable : candidateRungs;
   const itemStore = require("../inventory/itemStore");
   const fitting = require("../fitting/liveFittingState");
   const shipID = Number(character.shipID) || 0;
   const fitted = listItemsAtLocation(itemStore, bot.characterID, shipID)
     .filter((item) => fitting.isFittedModuleItem(item));
-  const rung = candidateRungs.find((entry) => shipMatchesRungModules(fitted, fitting, entry));
+  const rung = effectiveRungs.find((entry) => shipMatchesRungModules(fitted, fitting, entry));
   if (!rung) return false;
   const bay = listItemsAtLocation(
     itemStore,
@@ -3762,10 +5109,53 @@ function hasRoleShipFit(bot, role, options = {}) {
   for (const typeID of rung.cargoTypeIDs || []) requiredCargo.set(Number(typeID), (requiredCargo.get(Number(typeID)) || 0) + 1);
   if ([...requiredCargo].some(([typeID, quantity]) => (cargoCounts.get(typeID) || 0) < quantity)) return false;
   // Community fits only need some of each charge left; guns empty it as they fire.
+  // Never let utility cargo (Nanite Repair Paste, cap boosters, scripts) satisfy weapon ammo.
   const fitCharges = rung.fitCargoPlan || [];
-  if (fitCharges.length && !fitCharges.some((entry) => (totalChargeCounts.get(Number(entry.typeID)) || 0) > 0)) return false;
+  const ammoCharges = fitCharges.filter((entry) => entry && entry.ammunition === true);
+  if (ammoCharges.length) {
+    if (!ammoCharges.some((entry) => (totalChargeCounts.get(Number(entry.typeID)) || 0) > 0)) return false;
+  } else if (fitCharges.length && !fitCharges.some((entry) => (totalChargeCounts.get(Number(entry.typeID)) || 0) > 0)) {
+    return false;
+  }
   // Align doctrine ammo restock check with the 25% partial-load acceptance in advanceUpgrade.
-  if (rung.doctrine && fitCharges.some((entry) => (totalChargeCounts.get(Number(entry.typeID)) || 0) < Math.max(1, Math.floor(Number(entry.quantity) * 0.25)))) return false;
+  const doctrineRequiredCharges = ammoCharges.length ? ammoCharges : fitCharges;
+  if (rung.doctrine && doctrineRequiredCharges.some((entry) => (totalChargeCounts.get(Number(entry.typeID)) || 0) < Math.max(1, Math.floor(Number(entry.quantity) * 0.25)))) return false;
+  // For combat roles with fitted turrets/launchers, verify weapons are not dry
+  // (either loaded charge or compatible cargo charge).
+  if (["security", "piracy", "sovereignty"].includes(role) &&
+      typeof fitting.typeHasEffectName === "function" &&
+      typeof fitting.isChargeCompatibleWithModule === "function") {
+    const fittedWeapons = fitted.filter((item) => {
+      try {
+        return fitting.typeHasEffectName(Number(item.typeID), "turretFitted") ||
+          fitting.typeHasEffectName(Number(item.typeID), "launcherFitted");
+      } catch (_) { return false; }
+    });
+    if (fittedWeapons.length > 0) {
+      let hasDry = false;
+      try {
+        const rearmRt = require("./playerBotRearmRuntime");
+        if (rearmRt && typeof rearmRt.dryWeapons === "function") {
+          hasDry = rearmRt.dryWeapons(bot, shipID).length > 0;
+        } else {
+          throw new Error("no dryWeapons");
+        }
+      } catch (_) {
+        hasDry = fittedWeapons.some((weapon) => {
+          let loaded = false;
+          try {
+            loaded = typeof fitting.getLoadedChargeByFlag === "function" &&
+              Boolean(fitting.getLoadedChargeByFlag(Number(bot.characterID), shipID, weapon.flagID));
+          } catch (_) { loaded = false; }
+          if (loaded) return false;
+          return !cargo.some((item) => {
+            try { return fitting.isChargeCompatibleWithModule(Number(weapon.typeID), Number(item.typeID)) === true; } catch (_) { return false; }
+          });
+        });
+      }
+      if (hasDry) return false;
+    }
+  }
   if (["security", "piracy"].includes(role)) {
     const requiredDroneTypes = new Map();
     for (const typeID of rung.droneTypeIDs || []) requiredDroneTypes.set(Number(typeID), (requiredDroneTypes.get(Number(typeID)) || 0) + 1);
@@ -4250,6 +5640,28 @@ async function advanceUpgrade(operation, bot) {
     }
   }
   if (operation.stage === "to-market") {
+    if (operation.replenishOnly === true) {
+      const localChar = getCharacterRecord(bot.characterID) || {};
+      const localDockedAt = normalizePositiveInteger(localChar.stationID || localChar.structureID);
+      if (localDockedAt > 0 && localDockedAt !== Number(operation.marketStationID) &&
+          Number(localChar.shipTypeID) === Number(operation.hullTypeID) &&
+          Number(operation.localPartsFittedAtStationID || 0) !== localDockedAt) {
+        operation.localPartsFittedAtStationID = localDockedAt;
+        const localFitted = fitLocalHangarPartsInPlace(operation, bot, localDockedAt);
+        const postCov = computeReplenishLocalCoverage(bot, operation, localDockedAt);
+        if (postCov.allCoveredLocally) {
+          operation.marketStationID = localDockedAt;
+          operation.stage = "board";
+          record(operation, `Fitted ${localFitted} owned part(s) from local hangar at ${localDockedAt}; all parts covered locally with zero travel.`);
+          await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+          return { delayMs: STEP_DELAY_MS };
+        }
+        if (localFitted > 0) {
+          record(operation, `Fitted ${localFitted} owned part(s) from local hangar at ${localDockedAt} before departing for market.`);
+          await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+        }
+      }
+    }
     const step = await travelToStation(operation, bot, operation.marketStationID);
     if (step) return step;
     if (operation.modulesInTransit) {
@@ -4261,6 +5673,15 @@ async function advanceUpgrade(operation, bot) {
     }
     operation.stage = "buy";
     await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+  }
+  if (operation.kind === "upgrade" && ["buy", "board", "fit", "fetch-parts"].includes(operation.stage)) {
+    const compatible = skillCompatibleUpgradeRung(bot, operation);
+    if (compatible !== operation) {
+      operation.moduleTypeIDs = compatible.moduleTypeIDs;
+      if (Array.isArray(compatible.fitSlotPlan)) operation.fitSlotPlan = compatible.fitSlotPlan;
+      record(operation, "Using skill-compatible T1 module equivalents; all fitted types still require their real skills.");
+      await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+    }
   }
   // Before anything is bought or boarded, the pilot is made able to fly the
   // fit: skills (injectors, else free), then fitting implants; failing that,
@@ -4394,7 +5815,7 @@ async function advanceUpgrade(operation, bot) {
     }
     const needs = [
       ...(!operation.replenishOnly ? [[operation.hullTypeID, 1]] : []),
-      ...kitNeeds.map(({ typeID, quantity }) => [Number(typeID), quantity]),
+      ...(!operation.kitReturnStationID ? kitNeeds.map(({ typeID, quantity }) => [Number(typeID), quantity]) : []),
     ];
     for (const [typeID, count] of needs) {
       const cargoOwned = ((operation.cargoTypeIDs || []).map(Number).includes(Number(typeID)) ||
@@ -4421,7 +5842,7 @@ async function advanceUpgrade(operation, bot) {
         return { delayMs: STEP_DELAY_MS };
       }
       if (result.unavailable && Number(typeID) !== Number(operation.hullTypeID)) {
-        const subID = (typeof fitDoctrines === "function" && fitDoctrines()?.trySubstituteModule(operation, typeID)) || 0;
+        const subID = substitutePurchasableUpgradeModule(bot, operation, typeID);
         if (subID > 0) {
           record(operation, `Module ${typeID} is out of stock; substituting compatible module ${subID}.`);
           require("./playerBotFeatureLog").note("fitting", "substitute", `${typeID} -> ${subID} for ${operation.name}`);
@@ -4429,8 +5850,14 @@ async function advanceUpgrade(operation, bot) {
           return { delayMs: STEP_DELAY_MS };
         }
       }
-      if (result.unavailable) return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "blocked", `${result.error} The upgrade is paused and the bot can do other work.`);
-      if (result.error) return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "blocked", `${result.error} The upgrade is paused and the bot can do other work.`);
+      if (result.unavailable) {
+        if (operation.replenishOnly === true) noteRefitFailure(bot.characterID, operation.hullTypeID);
+        return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "blocked", `${result.error} The upgrade is paused and the bot can do other work.`);
+      }
+      if (result.error) {
+        if (operation.replenishOnly === true) noteRefitFailure(bot.characterID, operation.hullTypeID);
+        return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "blocked", `${result.error} The upgrade is paused and the bot can do other work.`);
+      }
       if (!(result.bought > 0)) return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "holding", `The market did not deliver ${typeID}; waiting before retrying.`);
       record(operation, `Bought ${result.bought}× ${typeID}; spent ${operation.spent.toFixed(2)} ISK.`);
       await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
@@ -4443,21 +5870,24 @@ async function advanceUpgrade(operation, bot) {
   if (["move-kit-to-jita", "move-kit-to-source"].includes(operation.stage)) {
     const origin = operation.marketStationID;
     const sourceStationID = Number(operation.sourceStationID) || require("./playerBotEconomyRuntime").JITA_BUY_STATION_ID;
-    for (const { typeID, quantity: count } of getUpgradePackageNeeds({ ...operation, replenishOnly: true })) {
-      const numericType = Number(typeID);
-      const expected = Math.min(count, inventory.countCargo(bot, numericType) + inventory.countHangar(bot, origin, numericType));
-      for (const stack of inventory.listHangar(bot, origin, numericType)) {
-        const missing = expected - inventory.countCargo(bot, numericType);
-        if (missing <= 0) break;
-        const loaded = inventory.loadToCargo(bot, stack.itemID, missing);
-        if (!loaded.success) return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "holding", `Could not move part ${numericType} to source ${sourceStationID}: ${loaded.message}`);
+    // Bring the hull back to its kit rather than stuffing a cruiser's fit
+    // into a frigate (or a capsule). Leave every owned part in real custody.
+    // Let quietTravel handle out-of-sight hops (still waits full jump time and
+    // flies live whenever a real player is near the route).
+    const originStep = await travelToStation(operation, bot, origin);
+    if (originStep) return originStep;
+    for (const { typeID } of getUpgradePackageNeeds({ ...operation, replenishOnly: true })) {
+      if (inventory.countCargo(bot, typeID) <= 0) continue;
+      const unloaded = inventory.unloadCargo(bot, typeID);
+      if (!unloaded.success || inventory.countCargo(bot, typeID) > 0) {
+        return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "holding", `Could not leave part ${typeID} in the hangar at ${origin}.`);
       }
-      if (inventory.countCargo(bot, numericType) < expected) return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "holding", `Could not load all units of ${numericType} for source ${sourceStationID}.`);
     }
+    operation.kitReturnStationID = Number(operation.kitReturnStationID) || Number(origin);
     operation.marketStationID = sourceStationID;
-    operation.modulesInTransit = true;
+    operation.modulesInTransit = false;
     operation.stage = "to-market";
-    record(operation, `Loaded owned parts; moving the upgrade kit to ${operation.marketStationID}.`);
+    record(operation, `Left the kit at ${operation.kitReturnStationID}; collecting the hull from ${sourceStationID}.`);
     await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
     return { delayMs: STEP_DELAY_MS };
   }
@@ -4502,6 +5932,16 @@ async function advanceUpgrade(operation, bot) {
       if (result.unavailable) {
         if (result.sourceStationID && Number(result.sourceStationID) !== sourceStationID) {
           part.sourceStationID = Number(result.sourceStationID);
+          await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+          return { delayMs: STEP_DELAY_MS };
+        }
+        const subID = !owned && Number(part.typeID) !== Number(operation.hullTypeID)
+          ? substitutePurchasableUpgradeModule(bot, operation, part.typeID)
+          : 0;
+        if (subID > 0) {
+          operation.fetchParts = null;
+          operation.stage = "buy";
+          record(operation, `Item ${part.typeID} is out of stock at ${sourceStationID}; substituting compatible ${subID}.`);
           await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
           return { delayMs: STEP_DELAY_MS };
         }
@@ -4596,6 +6036,18 @@ async function advanceUpgrade(operation, bot) {
     await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
     return { delayMs: STEP_DELAY_MS };
   }
+  if (operation.stage === "fit" && Number(operation.kitReturnStationID) > 0) {
+    const destination = Number(operation.kitReturnStationID);
+    const step = await travelToStation(operation, bot, destination);
+    if (step) return step;
+    operation.marketStationID = destination;
+    operation.kitReturnStationID = null;
+    operation.replenishOnly = true;
+    operation.stage = "buy";
+    record(operation, `Returned the new hull to its owned kit at ${destination}.`);
+    await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+    return { delayMs: STEP_DELAY_MS };
+  }
   if (operation.stage === "fit") {
     const session = getSpace().getActorSession(bot);
     const failFit = (status, reason) => failSavedFitting(operation, bot, status, reason, itemStore);
@@ -4603,6 +6055,8 @@ async function advanceUpgrade(operation, bot) {
     if (legacyFitError) return failFit("holding", legacyFitError);
     const shipID = Number(session.shipID) || 0;
     const fitting = require("../fitting/liveFittingState");
+    const incompatibleFitError = reconcileIncompatibleFittedModules(operation, bot, session, itemStore, fitting);
+    if (incompatibleFitError) return failFit("holding", incompatibleFitError);
     const fitted = itemStore.listCharacterItems(bot.characterID, { locationID: shipID })
       .filter((item) => fitting.isFittedModuleItem(item));
     let fittedNow = 0;
@@ -4910,11 +6364,40 @@ async function advanceUpgrade(operation, bot) {
             } catch (_) { /* not a catalog fit */ }
             return failFit("blocked", `Could not online required module ${typeID} (${shortage} short); this fit is retired and the pilot will pick another.`);
           }
-          // Only so many of this kind may be online at once: the extra one
-          // stays offline and the pilot flies with the rest.
+          // Only so many of this kind may be online at once: unfit the extra
+          // module back to hangar and strip it from the fit plan so the ship
+          // does not carry a dead offline module that breaks hasRoleShipFit.
           if (!retried && /MaxGroupOnline/i.test(getSpace().describeError(error))) {
-            operation.offlineTypeIDs = [...new Set([...(operation.offlineTypeIDs || []), Number(typeID)])];
-            record(operation, `Module ${typeID} stays offline: only so many of its kind can be online.`);
+            const unfitStationID = normalizePositiveInteger(here.stationID || here.structureID || operation.marketStationID);
+            let unfitted = false;
+            if (unfitStationID > 0 && Number(module.itemID) > 0) {
+              try {
+                runInvBrokerAdd(session, "GetInventory", unfitStationID, module.itemID, shipID, { flag: itemStore.ITEM_FLAGS.HANGAR, qty: 1 });
+                unfitted = true;
+              } catch (_) {
+                try {
+                  if (typeof itemStore.moveItemToLocation === "function") {
+                    itemStore.moveItemToLocation(Number(module.itemID), unfitStationID, itemStore.ITEM_FLAGS.HANGAR);
+                    unfitted = true;
+                  }
+                } catch (_) { unfitted = false; }
+              }
+            }
+            if (Array.isArray(operation.moduleTypeIDs)) {
+              const modIdx = operation.moduleTypeIDs.lastIndexOf(Number(typeID));
+              if (modIdx >= 0) operation.moduleTypeIDs.splice(modIdx, 1);
+            }
+            if (Array.isArray(operation.fitSlotPlan)) {
+              let slotIdx = operation.fitSlotPlan.findIndex((s) => Number(s && s.typeID) === Number(typeID) && Number(s && s.flagID) === Number(module.flagID));
+              if (slotIdx < 0) slotIdx = operation.fitSlotPlan.map((s) => Number(s && s.typeID)).lastIndexOf(Number(typeID));
+              if (slotIdx >= 0) operation.fitSlotPlan.splice(slotIdx, 1);
+            }
+            if (!unfitted) {
+              operation.offlineTypeIDs = [...new Set([...(operation.offlineTypeIDs || []), Number(typeID)])];
+            }
+            record(operation, unfitted
+              ? `Unfitted extra module ${typeID} back to hangar: max group online limit reached.`
+              : `Module ${typeID} stays offline: only so many of its kind can be online.`);
             require("./playerBotFeatureLog").note("fitting", "offline-group", `module ${typeID} on ${operation.name}`);
             continue;
           }
@@ -4929,6 +6412,15 @@ async function advanceUpgrade(operation, bot) {
     if (finalOnlineFailures.length) {
       return failFit("holding", `${finalOnlineFailures.length} combat fit module(s) remain offline.`);
     }
+    // Rearm any dry turrets/launchers while docked before loading weapons.
+    try {
+      const rearmRt = require("./playerBotRearmRuntime");
+      if (rearmRt && typeof rearmRt.dryWeapons === "function" && rearmRt.dryWeapons(bot, shipID).length > 0) {
+        const rearmed = await rearmRt.rearm(bot);
+        if (rearmed && rearmed.rearmed) record(operation, rearmed.message);
+      }
+    } catch (_) { /* best-effort post-fit rearm */ }
+    clearRefitFailure(bot.characterID, operation.hullTypeID);
     // Load the guns and launchers from the cargo, as a pilot does before undocking.
     try { require("./playerBotCombatRangeRuntime").loadEmptyWeapons(bot, session, shipID); } catch (_) { /* loaded in space instead */ }
     try { if (typeof fitDoctrines === "function") fitDoctrines()?.prepareDockedAfterFit(bot, session, shipID); } catch (_) {}
@@ -4999,19 +6491,30 @@ function startShipUpgrade(botQuery, role = "mining", options = {}) {
     allowIndependentIndustryReview: options.autonomous === true && options.industryReviewFallback === true,
   });
   if (refusal) return { success: false, message: refusal };
-  const rung = options.rung || nextShipUpgrade(bot, role);
+  const rung = skillCompatibleUpgradeRung(bot, options.rung || nextShipUpgrade(bot, role));
   if (!rung) return { success: false, message: `${bot.characterName} already flies the best ship on the ${role} upgrade ladder.` };
   const walletMod = require("../account/walletState");
   let balance = Number(walletMod.getCharacterWallet(bot.characterID)?.balance) || 0;
-  const targetMarketStationID = normalizePositiveInteger(options.marketStationID) || findUpgradeMarketStation(bot, rung);
-  const requiredBalance = getRequiredUpgradeBalance(rung, bot, targetMarketStationID);
+  let initialStage = "to-market";
+  let targetMarketStationID = normalizePositiveInteger(options.marketStationID) || 0;
+  if (rung.replenishOnly === true) {
+    const startChar = getCharacterRecord(bot.characterID) || {};
+    const dockedAt = normalizePositiveInteger(startChar.stationID || startChar.structureID);
+    if (dockedAt > 0 && computeReplenishLocalCoverage(bot, rung, dockedAt).allCoveredLocally) {
+      targetMarketStationID = dockedAt;
+      initialStage = "board";
+    }
+  }
+  if (!targetMarketStationID) targetMarketStationID = findUpgradeMarketStation(bot, rung);
+  const requiredBalance = initialStage === "board" ? 0 : getRequiredUpgradeBalance(rung, bot, targetMarketStationID);
   const explicitMaxSpend = Number(options.maxSpend) > 0 && options.capsuleRecovery !== true;
-  const eligibleAllowance = rung.doctrine && !rung.replenishOnly ? corpShipAllowance(bot) : 0;
+  const eligibleAllowance = (rung.doctrine || rung.replenishOnly === true) ? corpShipAllowance(bot) : 0;
   if (balance + eligibleAllowance < requiredBalance && !options.force && !(explicitMaxSpend && balance >= Number(options.maxSpend))) {
     return { success: false, message: `${bot.characterName} needs ${requiredBalance.toLocaleString("en-US")} ISK for a ${rung.name}; current balance is ${balance.toFixed(2)} ISK.` };
   }
-  if (rung.doctrine && !rung.replenishOnly && balance < requiredBalance) {
-    const issued = issueCorpShipFunds(bot, Math.max(Number(rung.minBalance) || 0, requiredBalance));
+  if ((rung.doctrine || rung.replenishOnly === true) && balance < requiredBalance) {
+    const issueTarget = rung.replenishOnly === true ? requiredBalance : Math.max(Number(rung.minBalance) || 0, requiredBalance);
+    const issued = issueCorpShipFunds(bot, issueTarget);
     if (issued) {
       balance = Number(walletMod.getCharacterWallet(bot.characterID)?.balance) || (balance + issued);
       require("../../utils/logger").info(`[PlayerBots] ${bot.characterName}'s corporation issued ${issued.toLocaleString("en-US")} ISK toward ${rung.name}.`);
@@ -5025,7 +6528,7 @@ function startShipUpgrade(botQuery, role = "mining", options = {}) {
     return { success: false, message: `${bot.characterName} needs ${requiredBalance.toLocaleString("en-US")} ISK for a ${rung.name}; current balance is ${balance.toFixed(2)} ISK.` };
   }
   const operation = baseOperation("upgrade", bot, {
-    stage: "to-market",
+    stage: initialStage,
     role,
     name: rung.name,
     hullTypeID: rung.hullTypeID,
@@ -5324,8 +6827,11 @@ function findSellableGoodsStation(bot) {
   return [...stockByStation.entries()]
     .map(([stationID, units]) => {
       const systemID = systemByStation.get(stationID) || 0;
+      const routeOpts = typeof space.routeOptionsFor === "function"
+        ? space.routeOptionsFor(bot, character.corporationID)
+        : undefined;
       const route = currentSystemID && systemID
-        ? space.findStargateRoute(currentSystemID, systemID)
+        ? space.findStargateRoute(currentSystemID, systemID, routeOpts)
         : null;
       if (route && route.success !== true) return null;
       return {
@@ -6465,6 +7971,14 @@ async function advancePlanetaryCollection(operation, bot) {
 }
 
 async function advanceRelocation(operation, bot) {
+  const destID = normalizePositiveInteger(operation && operation.destinationStationID);
+  if (destID >= 1_000_000_000) {
+    const char = getCharacterRecord(bot && bot.characterID) || {};
+    const shipTypeID = normalizePositiveInteger(char.shipTypeID || (bot && bot.shipTypeID));
+    if (shipTypeID && !canShipDockAtStationID(destID, shipTypeID, bot)) {
+      return await rerouteUndockableStation(operation, bot, destID, "SHIP_TOO_LARGE_FOR_STRUCTURE");
+    }
+  }
   const step = await travelToStation(operation, bot, Number(operation.destinationStationID));
   if (step) return step;
   return await (typeof finishDurable === "function" ? finishDurable : finish)(operation, operation.returningHome
@@ -6697,9 +8211,10 @@ const HANDLERS = {
     inventory: getInventory(),
     travelToStation: (current, actor, stationID) => travelToStation(current, actor, stationID),
     record,
-    save: saveOperation,
-    block,
-    finish,
+    save: (op) => (typeof saveOperationDurable === "function" ? void saveOperationDurable(op).catch(() => {}) : saveOperation(op)),
+    saveDurable: saveOperationDurable,
+    block: (op, st, rsn) => (typeof blockDurable === "function" ? blockDurable(op, st, rsn) : block(op, st, rsn)),
+    finish: (op, rsn) => (typeof finishDurable === "function" ? finishDurable(op, rsn) : finish(op, rsn)),
     // The haul (datacores, decryptors, relic salvage) is not in the mining
     // sale's categories, so the sale is told which types to take.
     sellLoot: async (current, actor, stationID, typeIDs) => {
@@ -7427,6 +8942,8 @@ function startCapital(botQuery, systemID, purpose, capitalKind) {
     purpose: String(purpose || "defense"), capitalKind: String(capitalKind || ""), autonomous: true });
   record(operation, `Capital ${capitalKind} committed to ${purpose} in ${systemID}.`);
   saveOperation(operation);
+  try { getSpace().admitForWork([bot.characterID]); } catch (_) { /* best effort */ }
+  try { Promise.resolve(require("./playerBotAutonomyRuntime").wakeIndustryCycleStep(bot.characterID, { immediate: true })).catch(() => {}); } catch (_) { /* best effort */ }
   return { success: true, operation };
 }
 
@@ -7496,6 +9013,8 @@ function startCyno(botQuery, systemID) {
   const operation = baseOperation("cyno", bot, { stage: "cyno", targetSystemID: normalizePositiveInteger(systemID), autonomous: true });
   record(operation, `Lighting a cyno in ${systemID}.`);
   saveOperation(operation);
+  try { getSpace().admitForWork([bot.characterID]); } catch (_) { /* best effort */ }
+  try { Promise.resolve(require("./playerBotAutonomyRuntime").wakeIndustryCycleStep(bot.characterID, { immediate: true })).catch(() => {}); } catch (_) { /* best effort */ }
   return { success: true, operation };
 }
 
@@ -7507,6 +9026,8 @@ function startGang(botQuery, gangID) {
   const operation = baseOperation("gang", bot, { stage: "gang", gangID: normalizePositiveInteger(gangID), autonomous: true });
   record(operation, `Joined corp gang ${gangID}.`);
   saveOperation(operation);
+  try { getSpace().admitForWork([bot.characterID]); } catch (_) { /* best effort */ }
+  try { Promise.resolve(require("./playerBotAutonomyRuntime").wakeIndustryCycleStep(bot.characterID, { immediate: true })).catch(() => {}); } catch (_) { /* best effort */ }
   return { success: true, operation, message: `${bot.characterName} joined gang ${gangID}.` };
 }
 
@@ -7521,7 +9042,42 @@ function startHunt(botQuery, targetCharacterID, targetSystemID) {
   const operation = baseOperation("hunt", bot, { stage: "to-system", targetCharacterID: target, targetSystemID: systemID, follows: 0, autonomous: true });
   record(operation, `Hunting pilot ${target}, last seen in system ${systemID}.`);
   saveOperation(operation);
+  try { getSpace().admitForWork([bot.characterID]); } catch (_) { /* best effort */ }
+  try { Promise.resolve(require("./playerBotAutonomyRuntime").wakeIndustryCycleStep(bot.characterID, { immediate: true })).catch(() => {}); } catch (_) { /* best effort */ }
   return { success: true, operation, message: `${bot.characterName} is hunting pilot ${target}.` };
+}
+
+function preemptOperationForQrf(characterID, reason = "QRF mobilization") {
+  const id = normalizePositiveInteger(characterID);
+  if (!id) return { preempted: false };
+  const current = getOperation(id);
+  if (!current || !ACTIVE_STATUSES.has(current.status) || current.pending) {
+    return { preempted: false };
+  }
+  const kind = String(current.kind || "");
+  if (!["combat", "fleet-duty", "upgrade", "relocate"].includes(kind)) {
+    return { preempted: false };
+  }
+  if (kind === "combat" && normalizePositiveInteger(current.defensiveTargetID)) {
+    return { preempted: false };
+  }
+  if (kind === "upgrade") {
+    const isCapitalDelivery = Boolean(current.capital) || current.stage === "delivering" ||
+      isRestrictedCapitalHull(current.hullTypeID);
+    if (current.resumeCombat || isCapitalDelivery) {
+      return { preempted: false };
+    }
+  }
+  clearRouteTask(current, { flush: false });
+  current.status = "stopped";
+  current.completedAtMs = Date.now();
+  current.completedAt = new Date(current.completedAtMs).toISOString();
+  current.stopReason = String(reason || "QRF mobilization").slice(0, 200);
+  current.loadSheddingPaused = false;
+  delete current.pendingCombatAction;
+  record(current, `Preempted for QRF: ${current.stopReason}.`);
+  saveOperation(current);
+  return { preempted: true, previousKind: kind, operationID: current.operationID };
 }
 
 function startAllianceCourier(botQuery, contractID, options = {}) {
@@ -8097,13 +9653,23 @@ function requestSafeOperationStop(operation, bot, reason, forCapacity = false) {
   return { success: true, operation, graceful: true };
 }
 
-function findThreatEvacuationStation(bot) {
+function findThreatEvacuationStation(bot, options = {}) {
   const character = getCharacterRecord(bot.characterID) || {};
   const economy = require("./playerBotEconomyRuntime");
   const currentSystemID = normalizePositiveInteger(character.solarSystemID);
+  const shipTypeID = normalizePositiveInteger(character.shipTypeID || (bot && bot.shipTypeID));
+  const capitalRestricted = isRestrictedCapitalHull(shipTypeID);
+  const excludeID = normalizePositiveInteger(options && options.excludeStationID);
+  const stationAllowedForShip = (sid) => {
+    const id = normalizePositiveInteger(sid);
+    if (!id || (excludeID && id === excludeID) || economy.isJitaStation(id)) return false;
+    if (!canShipDockAtStationID(id, shipTypeID, bot)) return false;
+    if (capitalRestricted && stationSecurityOf(id) >= 0.45) return false;
+    return true;
+  };
   try {
     const repair = require("./playerBotCombatRuntime").findNearestRepairStation(bot, 64, { excludeJita: true });
-    if (repair && repair.success && !economy.isJitaStation(repair.stationID)) return Number(repair.stationID);
+    if (repair && repair.success && stationAllowedForShip(repair.stationID)) return Number(repair.stationID);
   } catch (_) {
     // Fall through to a supported local NPC station.
   }
@@ -8112,13 +9678,41 @@ function findThreatEvacuationStation(bot) {
     : [];
   const localStation = (localStations || [])
     .map((station) => Number(station.stationID || station.itemID))
-    .filter((stationID) => stationID > 0 && !economy.isJitaStation(stationID))
+    .filter((stationID) => stationAllowedForShip(stationID))
     .sort((left, right) => left - right)[0];
   if (localStation) return localStation;
   const currentStation = normalizePositiveInteger(character.stationID || character.structureID);
-  return currentStation && !economy.isJitaStation(currentStation)
-    ? currentStation
-    : normalizePositiveInteger(hubStationFor(bot));
+  if (stationAllowedForShip(currentStation)) return currentStation;
+  if (capitalRestricted) {
+    const fallback = capitalSafeFallbackStation(bot, shipTypeID, excludeID);
+    return fallback && (!excludeID || fallback !== excludeID) ? fallback : 0;
+  }
+  const hub = normalizePositiveInteger(hubStationFor(bot));
+  return hub && (!excludeID || hub !== excludeID) ? hub : 0;
+}
+
+async function repairShipInStation(bot, stationID) {
+  try {
+    const session = getSpace().getActorSession(bot);
+    const shipID = normalizePositiveInteger(session && session.shipID);
+    if (!shipID) return { repaired: false };
+    const repairRuntime = require("../station/repairRuntime");
+    const quote = repairRuntime.buildRepairQuotesForSelection(session, [shipID]);
+    if (!quote || !quote.success || !quote.data) return { repaired: false };
+    const rows = (quote.data.groupedQuotes && quote.data.groupedQuotes.get(shipID)) || [];
+    const hasDamage = rows.some((row) => Number(row && row.damage) > 0);
+    const amount = Math.round(rows.reduce((total, row) =>
+      total + Math.ceil(Number(row.damage) || 0) * (Number(row.costToRepairOneUnitOfDamage) || 0), 0) * 100) / 100;
+    if (!hasDamage && !(amount > 0)) return { repaired: false };
+    if (amount > 0) {
+      const balance = Number(require("../account/walletState").getCharacterWallet(bot.characterID)?.balance) || 0;
+      if (amount > balance) return { repaired: false };
+    }
+    await new (require("../station/repairService"))().Handle_RepairItems([[shipID], amount], session);
+    return { repaired: true, amount, stationID };
+  } catch (_) {
+    return { repaired: false };
+  }
 }
 
 async function advanceThreatRetreat(operation, bot) {
@@ -8134,6 +9728,12 @@ async function advanceThreatRetreat(operation, bot) {
       const rearmed = await require("./playerBotRearmRuntime").rearm(bot);
       if (rearmed.needed) record(operation, rearmed.message);
     } catch (_) { /* resumes with what it has */ }
+    try {
+      const repaired = await repairShipInStation(bot, dockedStationID);
+      if (repaired && repaired.repaired) {
+        record(operation, `Repaired ship at station ${dockedStationID}${repaired.amount > 0 ? ` for ${repaired.amount.toFixed(0)} ISK` : ""}.`);
+      }
+    } catch (_) { /* best effort station repair */ }
     if (operation.kind === "threat-retreat") {
       return await (typeof finishDurable === "function" ? finishDurable : finish)(operation, `Evacuated to station ${dockedStationID} after incoming aggression from ${targetID || "an unknown attacker"}.`);
     }
@@ -8142,6 +9742,16 @@ async function advanceThreatRetreat(operation, bot) {
     record(operation, `Reached station ${dockedStationID} to get clear of an incoming attacker; the interrupted operation is safely resuming.`);
     await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
     return { delayMs: 1_000 };
+  }
+  const existingRetreatDestID = normalizePositiveInteger(operation.threatRetreat.destinationStationID);
+  if (existingRetreatDestID >= 1_000_000_000) {
+    const shipTypeID = normalizePositiveInteger(character.shipTypeID || (bot && bot.shipTypeID));
+    if (shipTypeID && !canShipDockAtStationID(existingRetreatDestID, shipTypeID, bot)) {
+      return await rerouteUndockableStation(operation, bot, existingRetreatDestID, "SHIP_TOO_LARGE_FOR_STRUCTURE");
+    }
+  }
+  if (Number(operation.threatRetreat.retryAtMs) > Date.now()) {
+    return { delayMs: Math.min(30_000, Number(operation.threatRetreat.retryAtMs) - Date.now()) };
   }
   if (!normalizePositiveInteger(operation.threatRetreat.destinationStationID)) {
     operation.threatRetreat.destinationStationID = findThreatEvacuationStation(bot);
@@ -8154,9 +9764,6 @@ async function advanceThreatRetreat(operation, bot) {
     operation.routeTaskID = null;
     record(operation, `Incoming aggression detected; abandoning the current route and evacuating to station ${operation.threatRetreat.destinationStationID}.`);
     await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
-  }
-  if (Number(operation.threatRetreat.retryAtMs) > Date.now()) {
-    return { delayMs: Math.min(5_000, Number(operation.threatRetreat.retryAtMs) - Date.now()) };
   }
   return await travelToStation(operation, bot, operation.threatRetreat.destinationStationID) || { delayMs: STEP_DELAY_MS };
 }
@@ -9256,6 +10863,9 @@ module.exports = {
     canStartCombatModeForPilot,
     startCapsuleRecovery,
     advanceFleetFollow,
+    advanceThreatRetreat,
+    applyPendingInterruption,
+    repairShipInStation,
     advanceFleetAttack: (operation, bot, dependencies = {}) => require("./playerBotFleetAttackRuntime").advance(operation, bot, {
       ...dependencies,
       record: dependencies.record || record,
@@ -9384,7 +10994,23 @@ module.exports = {
   startFleetAttack,
   requestFleetAttackStop,
   stopOperation,
+  preemptOperationForQrf,
   reconcileTransientOperations,
   reconcilePendingUpgradePurchases,
   deferUnavailableUpgradeWaiters,
+  substitutePurchasableUpgradeModule,
+  substitutePurchasableUpgradeAmmo,
+  reconcileIncompatibleFittedModules,
+  resolveRefitRungForHull,
+  resolveSeededT1Module,
+  buildRefitT1WeaponAmmo,
+  isActiveHullCompletelyNaked,
+  computeReplenishLocalCoverage,
+  fitLocalHangarPartsInPlace,
+  canShipDockAtStationID,
+  rerouteUndockableStation,
+  advanceRelocation,
+  findThreatEvacuationStation,
+  refitFailureCooldown,
+  refitRungCache,
 };

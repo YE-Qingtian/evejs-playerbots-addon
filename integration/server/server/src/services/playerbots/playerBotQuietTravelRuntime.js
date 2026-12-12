@@ -104,17 +104,100 @@ function computeWatched(sessions, buffer) {
   return watched;
 }
 
-// A place the bot can be moved to, docked, in this system: an NPC station, or
-// an online structure of its own corporation.
-function dockableIn(systemID, corporationID) {
-  const station = (worldData.getStationsForSystem(systemID) || [])[0];
-  if (station && positiveID(station.stationID || station.itemID)) return positiveID(station.stationID || station.itemID);
+const SUPER_CAPITAL_GROUPS = new Set([30, 659]); // Titan, Supercarrier
+const STANDARD_CAPITAL_GROUPS = new Set([485, 547, 1538, 883, 4594]); // Dread, Carrier, FAX, Rorqual, Lancer
+const XL_STRUCTURE_TYPES = new Set([35834, 40340]);
+const CAPITAL_STRUCTURE_TYPES = new Set([35833, 35834, 35827, 40340, 47512, 47513, 47514, 47515, 47516]);
+
+function shipGroupForDocking(shipTypeID) {
+  const id = positiveID(shipTypeID);
+  if (!id) return 0;
+  try {
+    return positiveID((require("../inventory/itemTypeRegistry").resolveItemByTypeID(id) || {}).groupID);
+  } catch (_) { return 0; }
+}
+
+function allianceOfCorp(corporationID) {
+  const cid = positiveID(corporationID);
+  if (!cid) return 0;
+  try { return positiveID((require("../corporation/corporationState").getCorporationRecord(cid) || {}).allianceID); } catch (_) { return 0; }
+}
+
+// A place the bot can be moved to, docked, in this system: an NPC station
+// (never for Supercarriers/Titans, and never in highsec for standard capitals),
+// or an online structure that allows the ship class to dock.
+function dockableIn(systemID, corporationID, shipTypeID = 0) {
+  const shipID = positiveID(shipTypeID);
+  const groupID = shipID ? shipGroupForDocking(shipID) : 0;
+  const isSuper = SUPER_CAPITAL_GROUPS.has(groupID);
+  const isStdCap = STANDARD_CAPITAL_GROUPS.has(groupID);
+  const isAnyCap = isSuper || isStdCap;
+
+  if (isAnyCap) {
+    try {
+      const sys = typeof worldData.getSolarSystemByID === "function" ? worldData.getSolarSystemByID(systemID) : null;
+      if (sys && Number.isFinite(Number(sys.security)) && Number(sys.security) >= 0.45) return 0;
+    } catch (_) { /* assume allowed */ }
+  }
+
+  if (!isSuper) {
+    const station = (worldData.getStationsForSystem(systemID) || [])[0];
+    const stationID = positiveID(station && (station.stationID || station.itemID));
+    if (stationID) {
+      let allowed = true;
+      if (isStdCap) {
+        try {
+          const sys = typeof worldData.getSolarSystemByID === "function" ? worldData.getSolarSystemByID(systemID) : null;
+          if (sys && Number(sys.security) >= 0.45) allowed = false;
+        } catch (_) { /* assume allowed */ }
+      }
+      if (allowed && shipID) {
+        try {
+          const npcDocking = require("../../space/npcStationDocking");
+          if (npcDocking && typeof npcDocking.getNpcStationDockingRefusal === "function") {
+            const refusal = npcDocking.getNpcStationDockingRefusal(0, station, { typeID: shipID, groupID });
+            if (refusal) allowed = false;
+          }
+        } catch (_) { /* optional */ }
+      }
+      if (allowed) return stationID;
+    }
+  }
   if (!corporationID) return 0;
   try {
     const structureState = require("../structure/structureState");
-    const online = (structureState.peekStructuresForSystem(systemID) || []).find((structure) =>
-      positiveID(structure.ownerCorpID) === corporationID && Number(structure.state) >= 100 &&
-      structure.dockable !== false && !structure.destroyedAt);
+    const corpAlliance = isAnyCap ? allianceOfCorp(corporationID) : 0;
+    const list = (typeof structureState.peekStructuresForSystem === "function"
+      ? structureState.peekStructuresForSystem(systemID)
+      : structureState.listStructuresForSystem && structureState.listStructuresForSystem(systemID)) || [];
+    const online = list.find((structure) => {
+      if (!structure || Number(structure.state) < 100 || structure.dockable === false || structure.destroyedAt || structure.unanchoring) {
+        return false;
+      }
+      const ownerCorp = positiveID(structure.ownerCorpID || structure.ownerID);
+      const ownerMatch = ownerCorp === corporationID ||
+        (corpAlliance > 0 && (positiveID(structure.allianceID) === corpAlliance || allianceOfCorp(ownerCorp) === corpAlliance));
+      if (!ownerMatch) return false;
+      if (isAnyCap) {
+        const stType = positiveID(structure.typeID);
+        if (typeof structureState.hasStructureOneWayUndockRestriction === "function") {
+          if (structureState.hasStructureOneWayUndockRestriction(structure, shipID) === true) return false;
+        } else if (stType === 35825 || stType === 35826 || (isSuper && stType === 35827)) {
+          return false;
+        }
+        if (typeof structureState.canShipTypeDockAtStructure === "function") {
+          const verdict = structureState.canShipTypeDockAtStructure(shipID, structure);
+          if (typeof verdict === "boolean") return verdict;
+          if (!verdict || verdict.success !== true) return false;
+          if (verdict.data && verdict.data.oneWayUndock === true) return false;
+          return true;
+        }
+        if (isSuper) return XL_STRUCTURE_TYPES.has(stType);
+        if (stType === 35836) return groupID === 883;
+        return CAPITAL_STRUCTURE_TYPES.has(stType);
+      }
+      return true;
+    });
     return online ? positiveID(online.structureID) : 0;
   } catch (_) {
     return 0;
@@ -122,12 +205,18 @@ function dockableIn(systemID, corporationID) {
 }
 
 // Plans a quiet trip along `path` (current system first). Returns null when
-// the route is watched or no system ahead has somewhere to dock.
-function planQuietTrip(path, { watched, corporationID, nowMs = Date.now() }) {
+// real players are on the route, when the entire route stays inside live-budget
+// watched hubs, or when no system ahead has somewhere to dock.
+function planQuietTrip(path, { watched, players = null, corporationID, shipTypeID = 0, nowMs = Date.now() }) {
   if (!Array.isArray(path) || path.length < 2) return null;
-  if (path.some((systemID) => watched.has(Number(systemID)))) return null;
+  if (players) {
+    if (path.some((systemID) => players.has(Number(systemID)))) return null;
+    if (watched && watched.size > 0 && path.every((systemID) => watched.has(Number(systemID)))) return null;
+  } else if (watched && path.some((systemID) => watched.has(Number(systemID)))) {
+    return null;
+  }
   for (let index = path.length - 1; index >= 1; index -= 1) {
-    const dockableID = dockableIn(Number(path[index]), corporationID);
+    const dockableID = dockableIn(Number(path[index]), corporationID, shipTypeID);
     if (dockableID) {
       return {
         systemID: Number(path[index]),
@@ -215,7 +304,7 @@ function planJumpTrip(session, currentID, destinationID, corporationID, characte
     ly = distance === null || distance === undefined ? Infinity : Number(distance);
   } catch (_) { ly = Infinity; }
   if (!(ly <= range)) return null;
-  const dockableID = dockableIn(destinationID, corporationID);
+  const dockableID = dockableIn(destinationID, corporationID, positiveID(session && session.shipTypeID));
   if (!dockableID || !hasCynoIn(destinationID, corporationID, characterID)) return null;
   return { systemID: destinationID, dockableID, hops: 1, jump: true, bridged, arriveAtMs: nowMs + JUMP_TRIP_MS, path: [currentID, destinationID] };
 }
@@ -231,11 +320,12 @@ function step(bot, task, deps = {}) {
   const session = space.getActorSession(bot);
   const docked = Boolean(session && (session.stationid || session.stationID || session.structureid || session.structureID));
   const watched = deps.watched || watchedSystems();
+  const players = deps.players || (deps.watched ? deps.watched : playerSystems());
   const nowMs = deps.nowMs || Date.now();
 
   if (quiet) {
     // A jump is made docked at both ends, so players nearby do not cancel it.
-    const stillQuiet = docked && (quiet.jump === true || !(quiet.path || []).some((systemID) => watched.has(Number(systemID))));
+    const stillQuiet = docked && (quiet.jump === true || !(quiet.path || []).some((systemID) => players.has(Number(systemID))));
     if (!stillQuiet) {
       return { success: true, deferred: true, delayMs: 1000, progress: { quiet: null, stage: "quiet-cancelled" },
         message: `${bot.characterName} will fly the rest of the route: a player is nearby.` };
@@ -274,14 +364,15 @@ function step(bot, task, deps = {}) {
     return null;
   }
   const corporationID = positiveID(session.corporationID || session.corpid || bot.corporationID);
+  const shipTypeID = positiveID(session && session.shipTypeID);
   // The alliance's Ansiblex bridges shorten the trip on paper too.
   const routeOptions = typeof space.routeOptionsFor === "function" ? space.routeOptionsFor(bot, corporationID) : {};
   const route = space.findStargateRoute(currentID, destinationID, routeOptions);
   if (!route || !route.success) return null;
   // A jump ship in space where players can see it docks in its system first
   // (in plain view), then jumps docked.
-  if (!docked && watched.has(currentID)) {
-    const jumpPlan = planJumpTrip(session, currentID, destinationID, corporationID, positiveID(bot.characterID), watched, nowMs);
+  if (!docked && players.has(currentID)) {
+    const jumpPlan = planJumpTrip(session, currentID, destinationID, corporationID, positiveID(bot.characterID), players, nowMs);
     // Live first: a lit corporation cyno and the jump drive (or a black ops
     // bridge), in plain view (playerBotLiveJumpRuntime); docking and jumping
     // out of sight when that is refused or the cyno does not come.
@@ -290,7 +381,7 @@ function step(bot, task, deps = {}) {
       try { live = (deps.liveJump || require("./playerBotLiveJumpRuntime")).step(bot, session, currentID, destinationID, corporationID, jumpPlan.bridged ? "bridge" : "jump"); } catch (_) { live = null; }
       if (live) return live;
     }
-    const hereID = jumpPlan ? dockableIn(currentID, corporationID) : 0;
+    const hereID = jumpPlan ? dockableIn(currentID, corporationID, shipTypeID) : 0;
     if (hereID && !dronesOut(bot, space) && typeof space.dock === "function") {
       const result = space.dock(bot, hereID);
       if (result && result.success) {
@@ -300,8 +391,8 @@ function step(bot, task, deps = {}) {
       }
     }
   }
-  const trip = (docked && planJumpTrip(session, currentID, destinationID, corporationID, positiveID(bot.characterID), watched, nowMs)) ||
-    planQuietTrip(route.systemIDs, { watched, corporationID, nowMs });
+  const trip = (docked && planJumpTrip(session, currentID, destinationID, corporationID, positiveID(bot.characterID), players, nowMs)) ||
+    planQuietTrip(route.systemIDs, { watched, players, corporationID, shipTypeID, nowMs });
   if (!trip) return null;
   if (trip.jump) require("./playerBotFeatureLog").note("jumps", trip.bridged ? "bridge-trip" : "jump-trip", `${bot.characterName} ${currentID} -> ${trip.systemID}`);
   // A ship already in space where no player can see it leaves space at once
@@ -310,7 +401,7 @@ function step(bot, task, deps = {}) {
   // are home.
   if (!docked) {
     if (deps.allowFromSpace === false || process.env.EVEJS_PLAYER_BOTS_QUIET_FROM_SPACE === "0") return null;
-    const hereID = dockableIn(currentID, corporationID);
+    const hereID = dockableIn(currentID, corporationID, shipTypeID);
     if (!hereID || dronesOut(bot, space)) return null;
     const transitions = deps.transitions || require("../../space/transitions");
     const left = transitions.jumpSessionToDockableLocation(session, hereID);

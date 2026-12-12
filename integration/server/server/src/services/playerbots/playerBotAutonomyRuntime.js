@@ -547,8 +547,8 @@ async function handleNavigationJob(job = {}) {
   } catch (_) { /* no hiring */ }
   const tasks = require("./playerBotTaskRuntime");
   const queuedTask = tasks.getTask(taskID);
-  const stalled = await releaseStalledRouteDurable(queuedTask);
-  if (stalled) return stalled;
+  const stalledUpdatedAtMs = checkStalledRouteMs(queuedTask, tasks);
+  if (stalledUpdatedAtMs !== null) return await releaseStalledRouteDurable(queuedTask);
   const interruptions = require("./playerBotInterruptRuntime");
   if (queuedTask && (interruptions.isBusy(queuedTask.resourceOwnerCharacterID) || interruptions.hasPending(queuedTask.resourceOwnerCharacterID))) {
     await scheduleNavigationTask(taskID, Date.now() + 1000);
@@ -571,6 +571,10 @@ async function handleNavigationJob(job = {}) {
     ? await tasks.claimNextTaskDurable(claimOptions)
     : tasks.claimNextTask(claimOptions);
   if (!assignment) {
+    const currentTask = tasks.getTask(taskID);
+    if (!currentTask || currentTask.status !== "queued") {
+      return { processed: false, reason: "task-not-queued" };
+    }
     const owner = getPlayerBotRuntime().listBots().find((bot) =>
       Number(bot.characterID) === Number(queuedTask.resourceOwnerCharacterID),
     );
@@ -1053,10 +1057,20 @@ function startNavigationRepair() {
 }
 
 
+function checkStalledRouteMs(task, tasks) {
+  if (!task || task.kind !== "playerbot.space.route" || task.status !== "queued") return null;
+  const parseTime = typeof tasks?._testingTaskIndex?.parseTaskTimeMs === "function"
+    ? tasks._testingTaskIndex.parseTaskTimeMs
+    : Date.parse;
+  const updatedAtMs = parseTime(task.updatedAt || task.createdAt || "");
+  if (!Number.isFinite(updatedAtMs) || Date.now() - updatedAtMs < ROUTE_STALL_MS) return null;
+  return updatedAtMs;
+}
+
 async function releaseStalledRouteDurable(task) {
-  const updatedAtMs = Date.parse(task && (task.updatedAt || task.createdAt) || "");
-  if (!task || task.kind !== "playerbot.space.route" || task.status !== "queued" ||
-      !Number.isFinite(updatedAtMs) || Date.now() - updatedAtMs < ROUTE_STALL_MS) return null;
+  const tasksRef = require("./playerBotTaskRuntime");
+  const updatedAtMs = checkStalledRouteMs(task, tasksRef);
+  if (updatedAtMs === null) return null;
   const characterID = Number(task.resourceOwnerCharacterID) || 0;
   const minutes = Math.round((Date.now() - updatedAtMs) / 60000);
   const blockers = routeStallBlockers(characterID);

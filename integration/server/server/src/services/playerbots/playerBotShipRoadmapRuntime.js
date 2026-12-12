@@ -44,8 +44,59 @@ const SPEC_ORDER = ["security", "mining", "trade", "piracy", "exploration", "sov
 const CUSTOM_LANE_ID = "sec-corp-custom";
 
 let cache = null; // { at, ttl, model }
+let baseLaddersCache = null; // { ops, ladders }
+const assembledCache = new WeakMap(); // model -> Map(scopeCorpID -> snapshot)
+const customDoctrineRungCache = new Map();
+const rorqualCommandRungCache = new WeakMap();
 
-function invalidate() { cache = null; }
+function stableBaseShipLadders(operations) {
+  if (baseLaddersCache && baseLaddersCache.ops === operations) {
+    return baseLaddersCache.ladders;
+  }
+  const raw = attempt(() => operations.getBaseShipLadders(), null);
+  if (!raw || typeof raw !== "object") return {};
+  const frozen = {};
+  for (const [role, rungs] of Object.entries(raw)) {
+    frozen[role] = Object.freeze(
+      (Array.isArray(rungs) ? rungs : []).map((rung) => (rung && typeof rung === "object" ? Object.freeze({ ...rung }) : rung)),
+    );
+  }
+  const ladders = Object.freeze(frozen);
+  baseLaddersCache = { ops: operations, ladders };
+  return ladders;
+}
+
+function stableCustomDoctrineRung(spec) {
+  const key = `${spec.hullTypeID}|${spec.moduleTypeIDs.join(",")}\u001f${spec.droneTypeIDs.join(",")}\u001f${spec.cargoTypeIDs.join(",")}\u001f${spec.minBalance}\u001f${spec.name}`;
+  let cached = customDoctrineRungCache.get(key);
+  if (!cached) {
+    if (customDoctrineRungCache.size > 4_096) customDoctrineRungCache.clear();
+    cached = Object.freeze({
+      name: spec.name,
+      hullTypeID: spec.hullTypeID,
+      moduleTypeIDs: Object.freeze(spec.moduleTypeIDs),
+      droneTypeIDs: Object.freeze(spec.droneTypeIDs),
+      cargoTypeIDs: Object.freeze(spec.cargoTypeIDs),
+      minBalance: spec.minBalance,
+    });
+    customDoctrineRungCache.set(key, cached);
+  }
+  return cached;
+}
+
+function stableRorqualCommandRung(rorqual) {
+  let cached = rorqualCommandRungCache.get(rorqual);
+  if (!cached) {
+    cached = Object.freeze({ ...rorqual, miningBranch: "command", miningTier: 5 });
+    rorqualCommandRungCache.set(rorqual, cached);
+  }
+  return cached;
+}
+
+function invalidate() {
+  cache = null;
+  baseLaddersCache = null;
+}
 
 function positive(value) {
   const number = Math.trunc(Number(value) || 0);
@@ -221,14 +272,14 @@ function customLaneForCorp(corporationID) {
       const hullTypeID = positive(entry.hullTypeID) || resolveName(entry.hull);
       if (!hullTypeID) continue;
       const ids = (names) => (names || []).map((name) => positive(name) || resolveName(name)).filter(Boolean);
-      rungs.push({
+      rungs.push(stableCustomDoctrineRung({
         name: entry.name || entry.hull || "",
         hullTypeID,
         moduleTypeIDs: ids(entry.modules || entry.moduleTypeIDs),
         droneTypeIDs: ids(entry.drones || entry.droneTypeIDs),
         cargoTypeIDs: ids(entry.charges || entry.cargoTypeIDs),
         minBalance: Number(entry.minBalance) || 0,
-      });
+      }));
     }
     if (rungs.length) return { kind: "doctrine", rungs };
   }
@@ -261,7 +312,7 @@ function buildGraph(corpIDs) {
   const lanesOf = (spec) => (spec.lanes || []);
   const specs = [];
   const operations = deps.operations();
-  const ladders = attempt(() => operations.getBaseShipLadders(), {}) || {};
+  const ladders = stableBaseShipLadders(operations);
   const catalog = attempt(() => deps.progression().getDoctrineCatalog(), {}) || {};
   const doctrines = attempt(() => deps.progression().DOCTRINES, null) || DOCTRINES;
 
@@ -387,11 +438,12 @@ function buildGraph(corpIDs) {
       const rorqual = (ladders["mining-command"] || []).find((rung) => positive(rung.hullTypeID) === 28352)
         || (ladders["mining-command"] || [])[1];
       if (rorqual && !rungs.some((rung) => positive(rung.hullTypeID) === positive(rorqual.hullTypeID))) {
-        rungs = [...rungs, { ...rorqual, miningBranch: "command", miningTier: 5 }];
+        rungs = [...rungs, stableRorqualCommandRung(rorqual)];
       }
     }
     const branchNodes = rungs.map((rung, index) => addNode(makeNode("mining", `mining-${branch}`, rung,
       { classLabel: miningClass(branch, rung.miningTier || index + 2),
+        capitalKind: positive(rung.hullTypeID) === 28352 ? "rorqual" : "",
         gate: positive(rung.hullTypeID) === 28352 ? needText("rorqual") : "" }))).filter(Boolean);
     connectChain(branchNodes);
     branches.push({ id: branch, label, hint, rungs: branchNodes.map((node) => node.key) });
@@ -844,13 +896,6 @@ function buildModel(now) {
     const styleRows = attempt(() => deps.styles().describe(corpID), []) || [];
     const shipStyle = (Array.isArray(styleRows) ? styleRows : [])
       .map((row) => String(row.text || "")).filter(Boolean).join("; ");
-    const byType = supplyByCorpType.get(corpID) || new Map();
-    let topBottleneck = null;
-    for (const [typeID, supply] of byType) {
-      if (supply.shortage > 0 && (!topBottleneck || supply.shortage > topBottleneck.shortage)) {
-        topBottleneck = { typeID, name: typeName(typeID), shortage: supply.shortage };
-      }
-    }
     return {
       corporationID: corpID,
       corporationName: String(record.corporationName || record.name || `Corporation ${corpID}`),
@@ -873,14 +918,32 @@ function buildModel(now) {
 
 // ---------------------------------------------------------------- assembly
 
+const ZERO_AGG = Object.freeze({ pilots: 0, readyForNext: 0, upgradingNow: 0, waitingIsk: 0, waitingHull: 0, training: 0 });
 function zeroAgg() {
   return { pilots: 0, readyForNext: 0, upgradingNow: 0, waitingIsk: 0, waitingHull: 0, training: 0 };
+}
+
+function aggForCorp(model, nodeKey, corpID) {
+  const byCorp = model.pilotAgg.get(nodeKey);
+  return (byCorp && byCorp.get(corpID)) || ZERO_AGG;
 }
 
 function sumAgg(model, nodeKey, corpFilter) {
   const out = zeroAgg();
   const byCorp = model.pilotAgg.get(nodeKey);
   if (!byCorp) return out;
+  if (corpFilter && corpFilter.size === 1) {
+    const onlyCorpID = corpFilter.values().next().value;
+    const agg = byCorp.get(onlyCorpID);
+    if (!agg) return out;
+    out.pilots = agg.pilots;
+    out.readyForNext = agg.readyForNext;
+    out.upgradingNow = agg.upgradingNow;
+    out.waitingIsk = agg.waitingIsk;
+    out.waitingHull = agg.waitingHull;
+    out.training = agg.training;
+    return out;
+  }
   for (const [corpID, agg] of byCorp) {
     if (corpFilter && !corpFilter.has(corpID)) continue;
     out.pilots += agg.pilots;
@@ -897,7 +960,8 @@ function supplySum(model, typeID, corpFilter) {
   const out = { stock: 0, inProduction: 0, queued: 0, shortage: 0 };
   for (const corpID of model.corpIDs) {
     if (corpFilter && !corpFilter.has(corpID)) continue;
-    const supply = (model.supplyByCorpType.get(corpID) || new Map()).get(typeID);
+    const byType = model.supplyByCorpType.get(corpID);
+    const supply = byType && byType.get(typeID);
     if (!supply) continue;
     out.stock += supply.stock;
     out.inProduction += supply.inProduction;
@@ -908,15 +972,13 @@ function supplySum(model, typeID, corpFilter) {
 }
 
 function dedupedSupplyTotals(model, typeIDs, corpFilter) {
-  const seen = new Set();
+  const uniqueTypes = typeIDs instanceof Set ? typeIDs : new Set(typeIDs);
   const out = { inProduction: 0, queued: 0, shortage: 0, shortageHulls: 0 };
   for (const corpID of model.corpIDs) {
     if (corpFilter && !corpFilter.has(corpID)) continue;
-    const byType = model.supplyByCorpType.get(corpID) || new Map();
-    for (const typeID of typeIDs) {
-      const key = `${corpID}:${typeID}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+    const byType = model.supplyByCorpType.get(corpID);
+    if (!byType) continue;
+    for (const typeID of uniqueTypes) {
       const supply = byType.get(typeID);
       if (!supply) continue;
       out.inProduction += supply.inProduction;
@@ -944,11 +1006,12 @@ function nodeJson(model, node, corpFilter, scopeCorpID) {
   const miss = attempt(() => deps.doctrineMiss().getHullMissStatus(node.typeID, Date.parse(model.generatedAt) || Date.now()),
     { count: 0, locked: false }) || { count: 0, locked: false };
   const byCorporation = [];
+  const ZERO_SUPPLY = { inProduction: 0, queued: 0, stock: 0, shortage: 0 };
   for (const corp of model.corporations) {
     if (corpFilter && !corpFilter.has(corp.corporationID)) continue;
-    const corpAgg = sumAgg(model, node.key, new Set([corp.corporationID]));
-    const corpSupply = (model.supplyByCorpType.get(corp.corporationID) || new Map()).get(node.typeID)
-      || { inProduction: 0, queued: 0, stock: 0, shortage: 0 };
+    const corpAgg = aggForCorp(model, node.key, corp.corporationID);
+    const byType = model.supplyByCorpType.get(corp.corporationID);
+    const corpSupply = (byType && byType.get(node.typeID)) || ZERO_SUPPLY;
     if (!corpAgg.pilots && !corpAgg.readyForNext && !corpSupply.inProduction && !corpSupply.queued
       && !corpSupply.stock && !corpSupply.shortage) continue;
     byCorporation.push({
@@ -1091,7 +1154,7 @@ function assemble(model, scopeCorpID) {
     const byType = model.supplyByCorpType.get(scopeCorpID) || new Map();
     for (const [typeID, supply] of byType) if (supply.demand > 0) corpLockedTypes.add(typeID);
     for (const node of model.graph.nodes) {
-      if (sumAgg(model, node.key, new Set([scopeCorpID])).pilots > 0) corpLockedTypes.add(node.typeID);
+      if (aggForCorp(model, node.key, scopeCorpID).pilots > 0) corpLockedTypes.add(node.typeID);
     }
     for (const key of model.waitingHullByCorpType?.keys() || []) {
       const [corpKey, typeKey] = String(key).split(":");
@@ -1105,19 +1168,34 @@ function assemble(model, scopeCorpID) {
     if (miss && miss.locked === true) lockedHulls += 1;
   }
   const rosterPilots = model.pilots.filter((pilot) => inScope(pilot.corporationID)).length;
-  const corporations = model.corporations.map((corp) => {
-    const byType = model.supplyByCorpType.get(corp.corporationID) || new Map();
-    const supply = dedupedSupplyTotals(model, [...model.hullTypes], new Set([corp.corporationID]));
-    void byType;
-    let corpReady = 0;
-    for (const node of model.graph.nodes) {
-      corpReady += sumAgg(model, node.key, new Set([corp.corporationID])).readyForNext;
+  const readyByCorp = new Map();
+  for (const node of model.graph.nodes) {
+    const byCorp = model.pilotAgg.get(node.key);
+    if (!byCorp) continue;
+    for (const [corpID, agg] of byCorp) {
+      if (agg.readyForNext) readyByCorp.set(corpID, (readyByCorp.get(corpID) || 0) + agg.readyForNext);
     }
+  }
+  const corporations = model.corporations.map((corp) => {
+    const byType = model.supplyByCorpType.get(corp.corporationID);
+    let inProduction = 0;
+    let queued = 0;
+    let shortage = 0;
+    let shortageHulls = 0;
     let topBottleneck = null;
-    for (const typeID of model.hullTypes) {
-      const entry = byType.get(typeID);
-      if (entry && entry.shortage > 0 && (!topBottleneck || entry.shortage > topBottleneck.shortage)) {
-        topBottleneck = { typeID, name: typeName(typeID), shortage: entry.shortage };
+    if (byType) {
+      for (const typeID of model.hullTypes) {
+        const entry = byType.get(typeID);
+        if (!entry) continue;
+        inProduction += entry.inProduction;
+        queued += entry.queued;
+        shortage += entry.shortage;
+        if (entry.shortage > 0) {
+          shortageHulls += 1;
+          if (!topBottleneck || entry.shortage > topBottleneck.shortage) {
+            topBottleneck = { typeID, name: typeName(typeID), shortage: entry.shortage };
+          }
+        }
       }
     }
     return {
@@ -1130,11 +1208,11 @@ function assemble(model, scopeCorpID) {
       hqName: corp.hqName,
       shipStyle: corp.shipStyle,
       pilots: corp.pilots,
-      readyForNext: corpReady,
-      inProduction: supply.inProduction,
-      queued: supply.queued,
-      shortage: supply.shortage,
-      shortageHulls: supply.shortageHulls,
+      readyForNext: readyByCorp.get(corp.corporationID) || 0,
+      inProduction,
+      queued,
+      shortage,
+      shortageHulls,
       topBottleneck,
     };
   }).sort((a, b) => b.pilots - a.pilots || a.corporationName.localeCompare(b.corporationName));
@@ -1176,7 +1254,15 @@ function getSnapshot(options = {}) {
     const ttl = Math.min(MAX_CACHE_MS, Math.max(MIN_CACHE_MS, elapsed * CACHE_COST_FACTOR));
     cache = { at: now, ttl, model };
   }
-  return assemble(cache.model, scopeCorpID);
+  let byScope = assembledCache.get(cache.model);
+  if (!byScope) {
+    byScope = new Map();
+    assembledCache.set(cache.model, byScope);
+  }
+  if (byScope.has(scopeCorpID)) return byScope.get(scopeCorpID);
+  const snapshot = assemble(cache.model, scopeCorpID);
+  byScope.set(scopeCorpID, snapshot);
+  return snapshot;
 }
 
 module.exports = {

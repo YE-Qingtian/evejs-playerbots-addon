@@ -27,7 +27,9 @@ const deps = {
 };
 
 const CYNO_WAIT_MS = 5 * 60_000;
-const PORTAL_RANGE_METERS = 5_000;
+const PORTAL_RANGE_METERS = 2_400;
+const MIN_WARP_DISTANCE_METERS = 150_000;
+const PORTAL_APPROACH_RANGE_METERS = 1_500;
 const BLACK_OPS_GROUP = 898;
 const JUMP_FREIGHTER_GROUP = 902;
 const waits = new Map(); // characterID -> { destinationID, since }
@@ -74,12 +76,21 @@ function blackOpsInSpace(corporationID, systemID, exceptID) {
 }
 
 // The lit cyno of the corporation in the destination, or null (and asks for one).
-function litCyno(corporationID, destinationID) {
+function litCyno(corporationID, destinationID, options = {}) {
+  const covert = Boolean(options && options.covert === true);
+  const allowAnyJumpCyno = Boolean(options && options.allowAnyJumpCyno === true);
   const capital = deps.capital();
   const cyno = capital._testing && capital._testing.cynos ? capital._testing.cynos.get(corporationID) : null;
-  if (cyno && positive(cyno.systemID) === destinationID && cyno.litAt) return cyno;
-  if (!cyno || positive(cyno.systemID) !== destinationID) {
-    try { capital.requestCyno(corporationID, destinationID); } catch (_) { /* no cyno pilot */ }
+  const typeMatches = !cyno ? false
+    : covert ? cyno.covert !== false
+      : allowAnyJumpCyno ? true
+        : cyno.covert !== true;
+  if (cyno && positive(cyno.systemID) === destinationID && cyno.litAt && typeMatches) return cyno;
+  if (!cyno || positive(cyno.systemID) !== destinationID || !typeMatches) {
+    try {
+      if (covert) capital.requestCyno(corporationID, destinationID, { covert: true });
+      else capital.requestCyno(corporationID, destinationID);
+    } catch (_) { /* no cyno pilot */ }
   }
   return null;
 }
@@ -99,7 +110,9 @@ function step(bot, session, currentID, destinationID, corporationID, kind) {
     return null;
   }
   if (waits.size > 5_000) waits.clear();
-  const cyno = litCyno(corporationID, destinationID);
+  const needCovertCyno = kind === "bridge";
+  const allowAnyJumpCyno = kind === "jump" && groupOf(readRecord(id).shipTypeID) === BLACK_OPS_GROUP;
+  const cyno = litCyno(corporationID, destinationID, { covert: needCovertCyno, allowAnyJumpCyno });
   if (!cyno) {
     return { success: true, deferred: true, delayMs: 15_000, progress: { stage: "waiting-for-cyno", destinationSystemID: destinationID },
       message: `${bot.characterName} is waiting for a corporation cyno in system ${destinationID}.` };
@@ -117,20 +130,32 @@ function step(bot, session, currentID, destinationID, corporationID, kind) {
       return { success: true, deferred: true, delayMs: 10_000, progress: { stage: "cyno-jump", destinationSystemID: destinationID },
         message: `${bot.characterName} jumped to the corporation cyno in system ${destinationID}.` };
     }
-    // Bridge: the black ops pilot opens the portal; the passenger warps to
-    // the black ops ship and jumps through.
+    // Bridge: join the Black Ops and passenger into the cyno pilot's existing
+    // fleet so the cyno pilot is never orphaned in Fleet A while Black Ops
+    // forms Fleet B, then approach (<150km) or warp (>150km) to within 2,400 m.
     const blackOps = blackOpsInSpace(corporationID, currentID, id);
     if (!blackOps) return null;
     const blackOpsID = positive(blackOps.bot.characterID);
     const blackOpsShipID = positive(blackOps.record.shipID);
     const blackOpsSession = deps.space().getActorSession(blackOps.bot);
-    capital.ensureFleet(blackOps.bot, id);
-    capital.ensureFleet(blackOps.bot, positive(cyno.pilotID));
+    const cynoBot = deps.bots().getBotByCharacterID(positive(cyno.pilotID));
+    if (cynoBot) {
+      capital.ensureFleet(cynoBot, blackOpsID);
+      capital.ensureFleet(cynoBot, id);
+    } else {
+      capital.ensureFleet(blackOps.bot, id);
+      capital.ensureFleet(blackOps.bot, positive(cyno.pilotID));
+    }
     const attached = deps.space().getActorSpace(bot);
     const portal = attached && attached.scene && attached.scene.getEntityByID(blackOpsShipID);
     if (!portal) return null;
     const distance = surfaceDistance(attached.entity, portal);
     if (distance > PORTAL_RANGE_METERS) {
+      if (distance <= MIN_WARP_DISTANCE_METERS) {
+        const approached = deps.space().approach(bot, blackOpsShipID, PORTAL_APPROACH_RANGE_METERS);
+        return { success: true, deferred: true, delayMs: 5_000, progress: { stage: "to-bridge", destinationSystemID: destinationID },
+          message: approached && approached.success ? `${bot.characterName} is approaching the corporation black ops ship for a bridge.` : `${bot.characterName} is closing in on the black ops ship.` };
+      }
       const warped = deps.space().warp(bot, blackOpsShipID);
       return { success: true, deferred: true, delayMs: 10_000, progress: { stage: "to-bridge", destinationSystemID: destinationID },
         message: warped && warped.success ? `${bot.characterName} is warping to the corporation black ops ship for a bridge.` : `${bot.characterName} is waiting to reach the black ops ship.` };
@@ -155,4 +180,4 @@ function step(bot, session, currentID, destinationID, corporationID, kind) {
 
 function summary() { return { ...stats, waiting: waits.size }; }
 
-module.exports = { step, summary, JUMP_FREIGHTER_GROUP, BLACK_OPS_GROUP, _testing: { deps, waits, reset() { waits.clear(); Object.assign(stats, { cynoJumps: 0, bridges: 0, refusals: 0, timeouts: 0, last: "" }); } } };
+module.exports = { step, summary, JUMP_FREIGHTER_GROUP, BLACK_OPS_GROUP, PORTAL_RANGE_METERS, _testing: { deps, waits, PORTAL_RANGE_METERS, MIN_WARP_DISTANCE_METERS, PORTAL_APPROACH_RANGE_METERS, reset() { waits.clear(); Object.assign(stats, { cynoJumps: 0, bridges: 0, refusals: 0, timeouts: 0, last: "" }); } } };

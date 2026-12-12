@@ -903,7 +903,7 @@ function adaptRungToLocalFaction(rung, bot) {
     }
     if (!pair) return rung;
     let changed = false;
-    const nextModules = rung.moduleTypeIDs.map((modID) => {
+    const swapType = (modID) => {
       for (const [fromID, toID] of pair) {
         if (Number(modID) === fromID) {
           changed = true;
@@ -911,8 +911,20 @@ function adaptRungToLocalFaction(rung, bot) {
         }
       }
       return modID;
-    });
-    return changed ? { ...rung, moduleTypeIDs: nextModules } : rung;
+    };
+    const nextModules = rung.moduleTypeIDs.map(swapType);
+    const hasSlotPlan = Array.isArray(rung.fitSlotPlan);
+    const nextSlotPlan = hasSlotPlan
+      ? rung.fitSlotPlan.map((entry) => {
+          if (!entry) return entry;
+          const mapped = swapType(entry.typeID);
+          return mapped === entry.typeID ? entry : { ...entry, typeID: mapped };
+        })
+      : null;
+    if (!changed) return rung;
+    return hasSlotPlan
+      ? { ...rung, moduleTypeIDs: nextModules, fitSlotPlan: nextSlotPlan }
+      : { ...rung, moduleTypeIDs: nextModules };
   } catch (_) {
     return rung;
   }
@@ -1035,7 +1047,8 @@ function needsAmmunitionOrFighters(bot, rung, shipID) {
   const plan = (Array.isArray(rung.fitCargoPlan) ? rung.fitCargoPlan : [])
     .filter((entry) => entry && entry.ammunition === true);
   if (plan.length) {
-    const isLaser = rung.weaponDoctrine === "laser";
+    const isLaser = (rung.weaponDoctrine || rung.doctrine) === "laser" &&
+      !(Array.isArray(rung.fighterTypeIDs) && rung.fighterTypeIDs.length > 0);
     const cargoItems = readCargoItems(bot.characterID, shipID);
     const unitsByType = new Map();
     for (const item of cargoItems) {
@@ -1043,6 +1056,7 @@ function needsAmmunitionOrFighters(bot, rung, shipID) {
       const t = Number(item.typeID);
       unitsByType.set(t, (unitsByType.get(t) || 0) + itemUnits(item));
     }
+    let laserSatisfied = false;
     if (isLaser) {
       try {
         const fitting = require("../fitting/liveFittingState");
@@ -1053,17 +1067,17 @@ function needsAmmunitionOrFighters(bot, rung, shipID) {
           if (ch) unitsByType.set(Number(ch.typeID), (unitsByType.get(Number(ch.typeID)) || 0) + itemUnits(ch));
         }
       } catch (_) {}
-      if (plan.every((entry) => (unitsByType.get(Number(entry.typeID)) || 0) >= 1)) {
-        return false;
+      laserSatisfied = plan.every((entry) => (unitsByType.get(Number(entry.typeID)) || 0) >= 1);
+    }
+    if (!laserSatisfied) {
+      let planned = 0;
+      let aboard = 0;
+      for (const entry of plan) {
+        planned += Number(entry.quantity) || 0;
+        aboard += unitsByType.get(Number(entry.typeID)) || 0;
       }
+      if (aboard < planned * RESTOCK_BELOW) return true;
     }
-    let planned = 0;
-    let aboard = 0;
-    for (const entry of plan) {
-      planned += Number(entry.quantity) || 0;
-      aboard += unitsByType.get(Number(entry.typeID)) || 0;
-    }
-    if (aboard < planned * RESTOCK_BELOW) return true;
   }
 
   if (Array.isArray(rung.fighterTypeIDs) && rung.fighterTypeIDs.length > 0) {
@@ -1157,6 +1171,10 @@ function substituteUnavailableModule(operation, unavailableTypeID) {
     }
     return id;
   });
+  if (replaced > 0 && Array.isArray(operation.fitSlotPlan) && operation.progressionFit) {
+    operation.fitSlotPlan = operation.fitSlotPlan.map((slot) =>
+      slot && Number(slot.typeID) === Number(unavailableTypeID) ? { ...slot, typeID: replacementID } : slot);
+  }
   return replaced > 0 ? replacementID : 0;
 }
 

@@ -3,6 +3,17 @@
 const MAX_FIT_ROWS = 512;
 const MAX_FIT_CARGO_UNITS = 1_000_000;
 const MAX_FIT_BAY_UNITS = 500;
+const NON_AMMO_CHARGE_GROUPS = new Set([
+  87, 907, 908, 909, 910, 911, 916, 1153, 1400, 1549, 1551, 1559, 1569, 1701, 1702,
+]);
+const AUTO_TARGETING_MISSILE_GROUPS = new Set([394, 395, 396]);
+
+function isAutoTargetingMissile(type) {
+  if (!type) return false;
+  const groupID = Math.trunc(Number(type.groupID) || 0);
+  if (AUTO_TARGETING_MISSILE_GROUPS.has(groupID)) return true;
+  return /\bAuto-Targeting\b|\bF\.O\.F\./i.test(String(type.name || ""));
+}
 
 function buildFitPlan(fittingRecord) {
   const fitting = require("../fitting/liveFittingState");
@@ -39,6 +50,7 @@ function buildFitPlan(fittingRecord) {
     }
 
     if (Number(type.categoryID) === 8 && fitting.isShipFittingFlag(flagID)) {
+      if (isAutoTargetingMissile(type)) continue;
       // Some client saves encode a loaded charge in the module's fitting flag.
       // The operation loads ammunition into cargo; the pilot can load it into
       // each weapon using the normal ship UI after the fit is delivered.
@@ -96,7 +108,7 @@ function buildFitPlan(fittingRecord) {
       // A saved ship fitting can contain arbitrary killmail cargo. Only copy
       // charges/ammunition, and only the quantity that fits in the hull's
       // standard hold; spare loot and modules are not part of a ship fit.
-      if (Number(type.categoryID) !== 8 || remainingCargoVolume <= 0) continue;
+      if (Number(type.categoryID) !== 8 || isAutoTargetingMissile(type) || remainingCargoVolume <= 0) continue;
       const unitVolume = Math.max(0, Number(type.volume ?? type.packagedVolume) || 0);
       if (!unitVolume) continue;
       const loadedQuantity = Math.min(quantity, Math.floor((remainingCargoVolume + 1e-9) / unitVolume));
@@ -121,7 +133,32 @@ function buildFitPlan(fittingRecord) {
       moduleTypeIDs: fitSlotPlan.map((entry) => entry.typeID),
       droneTypeIDs: [...droneCounts].flatMap(([typeID, count]) => Array(count).fill(typeID)),
       fighterTypeIDs: [...fighterCounts].flatMap(([typeID, count]) => Array(count).fill(typeID)),
-      cargoPlan: [...cargoCounts].map(([typeID, quantity]) => ({ typeID, quantity })),
+      cargoPlan: (() => {
+        const weaponTypes = [...new Set(fitSlotPlan
+          .map((entry) => entry.typeID)
+          .filter((id) => {
+            try {
+              return typeof fitting.typeHasEffectName === "function" &&
+                (fitting.typeHasEffectName(id, "turretFitted") || fitting.typeHasEffectName(id, "launcherFitted"));
+            } catch (_) {
+              return false;
+            }
+          }))];
+        return [...cargoCounts]
+          .filter(([typeID]) => !isAutoTargetingMissile(registry.resolveItemByTypeID(typeID)))
+          .map(([typeID, quantity]) => {
+            const type = registry.resolveItemByTypeID(typeID) || {};
+            const isUtility = NON_AMMO_CHARGE_GROUPS.has(Math.trunc(Number(type.groupID) || 0));
+            const isWeaponAmmo = !isUtility &&
+              Number(type.categoryID) === 8 &&
+              weaponTypes.length > 0 &&
+              typeof fitting.isChargeCompatibleWithModule === "function" &&
+              weaponTypes.some((weaponID) => {
+                try { return fitting.isChargeCompatibleWithModule(weaponID, typeID) === true; } catch (_) { return false; }
+              });
+            return isWeaponAmmo ? { typeID, quantity, ammunition: true } : { typeID, quantity };
+          });
+      })(),
     },
   };
 }

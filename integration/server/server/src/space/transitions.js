@@ -77,6 +77,7 @@ const {
   clearDeferredDockedShipSessionChange,
   flushCharacterSessionNotificationPlan,
   getCharacterRecord,
+  peekCharacterRecord,
   getCharacterShips,
   findCharacterShip,
   getActiveShipRecord,
@@ -1813,6 +1814,98 @@ function resolveReusableCapsuleForCharacter(
   return ensureCapsuleForCharacter(characterID, preferredStationID);
 }
 
+function positiveGateJumpInt(value) {
+  const numeric = Number(value);
+  return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : 0;
+}
+
+function validateSkippedGateArrival(characterID, identity, expectedActiveShipID) {
+  const character = positiveGateJumpInt(characterID);
+  if (!character || !identity || typeof identity !== "object") {
+    return { success: false, errorMsg: "CHARACTER_NOT_FOUND" };
+  }
+  const peekChar = typeof peekCharacterRecord === "function"
+    ? peekCharacterRecord
+    : require(path.join(__dirname, "../services/character/characterState")).peekCharacterRecord || getCharacterRecord;
+  const shipID = positiveGateJumpInt(identity.shipID);
+  const sourceSystemID = positiveGateJumpInt(identity.sourceSystemID);
+  const destinationSystemID = positiveGateJumpInt(identity.destinationSystemID);
+  const rawActiveShipID = peekChar(character)?.shipID;
+  const before = getCharacterRecord(character, { expectedLocationTransitionReason: "stargate-jump" });
+  if (!before) return { success: false, errorMsg: "CHARACTER_NOT_FOUND" };
+  const current = peekChar(character) || before;
+  const ship = findShipItemById(shipID);
+  const expectedShip = expectedActiveShipID === undefined ? rawActiveShipID : expectedActiveShipID;
+  if (
+    !shipID ||
+    !sourceSystemID ||
+    !destinationSystemID ||
+    Number(expectedShip) !== shipID ||
+    Number(current?.shipID) !== shipID ||
+    Number(ship?.ownerID) !== character ||
+    Number(ship?.flagID) !== 0 ||
+    Number(ship?.locationID) !== sourceSystemID ||
+    Number(ship?.spaceState?.systemID) !== sourceSystemID
+  ) {
+    return { success: false, errorMsg: "CAREER_GATE_SOURCE_CHANGED" };
+  }
+  return {
+    success: true,
+    skipped: true,
+    identity: {
+      characterID: character,
+      transitionID: identity.transitionID,
+      shipID,
+      sourceSystemID,
+      destinationSystemID,
+    },
+  };
+}
+
+function projectSkippedGateArrival(characterID, identity, moveResult) {
+  const character = positiveGateJumpInt(characterID);
+  const peekChar = typeof peekCharacterRecord === "function"
+    ? peekCharacterRecord
+    : require(path.join(__dirname, "../services/character/characterState")).peekCharacterRecord || getCharacterRecord;
+  const before = moveResult?.previousData;
+  const moved = moveResult?.data;
+  const current = peekChar(character);
+  const ship = findShipItemById(identity?.shipID);
+  const matches = (item, systemID) =>
+    Number(item?.itemID) === identity.shipID &&
+    Number(item?.ownerID) === character &&
+    Number(item?.flagID) === 0 &&
+    Number(item?.locationID) === systemID &&
+    Number(item?.spaceState?.systemID) === systemID;
+  if (
+    !identity ||
+    identity.characterID !== character ||
+    !moveResult?.success ||
+    Number(current?.shipID) !== identity.shipID ||
+    !matches(before, identity.sourceSystemID) ||
+    !matches(moved, identity.destinationSystemID) ||
+    !matches(ship, identity.destinationSystemID)
+  ) {
+    return { success: false, errorMsg: "CAREER_GATE_PROJECTION_CHANGED" };
+  }
+  // Update only owned location fields on the latest character, never a prepare
+  // snapshot. Do not roll the ship or a stale character snapshot back on a
+  // failed write: reconnect retains the ordinary item-authoritative read-repair.
+  try {
+    return updateCharacterRecord(
+      character,
+      (record) =>
+        buildLocationIdentityPatch(record, identity.destinationSystemID, {
+          stationID: null,
+          structureID: null,
+        }),
+      { expectedLocationTransitionReason: "stargate-jump" },
+    );
+  } catch (error) {
+    return { success: false, errorMsg: error.message || "CAREER_GATE_PROJECTION_FAILED" };
+  }
+}
+
 function completeStargateJump(
   session,
   sourceGate,
@@ -1843,6 +1936,18 @@ function completeStargateJump(
     };
   }
 
+  const gateArrivalTransition = session._transitionState;
+  const preparedArrival = validateSkippedGateArrival(session.characterID, {
+    transitionID: gateArrivalTransition.transitionID,
+    shipID: activeShip.itemID,
+    sourceSystemID: sourceGate.solarSystemID,
+    destinationSystemID: destinationGate.solarSystemID,
+  });
+  if (!preparedArrival.success) {
+    endTransition(session, "stargate-jump");
+    return preparedArrival;
+  }
+
   const spawnState = buildGateSpawnState(destinationGate, activeShip);
   const sourceSimTimeMs =
     session && session._space
@@ -1869,6 +1974,22 @@ function completeStargateJump(
     lifecycleReason: "stargate-jump",
   });
 
+  if (
+    session._transitionState !== gateArrivalTransition ||
+    session._transitionState?.transitionID !== preparedArrival.identity.transitionID
+  ) {
+    endTransition(session, "stargate-jump");
+    return { success: false, errorMsg: "STARGATE_JUMP_CANCELLED" };
+  }
+  const admission = validateSkippedGateArrival(
+    session.characterID,
+    preparedArrival.identity,
+    preparedArrival.identity.shipID,
+  );
+  if (!admission.success) {
+    endTransition(session, "stargate-jump");
+    return admission;
+  }
   const moveResult = moveShipToSpace(activeShip.itemID, destinationGate.solarSystemID, {
     position: spawnState.position,
     direction: spawnState.direction,
@@ -1897,16 +2018,21 @@ function completeStargateJump(
     },
   );
 
-  const updateResult = updateCharacterRecord(session.characterID, (record) =>
-    buildLocationIdentityPatch(record, destinationGate.solarSystemID, {
-      stationID: null,
-      structureID: null,
-    }),
-    { expectedLocationTransitionReason: "stargate-jump" },
-  );
-  if (!updateResult.success) {
+  if (
+    session._transitionState !== gateArrivalTransition ||
+    session._transitionState?.transitionID !== preparedArrival.identity.transitionID
+  ) {
     endTransition(session, "stargate-jump");
-    return updateResult;
+    return { success: false, errorMsg: "STARGATE_JUMP_CANCELLED" };
+  }
+  const updateResult = projectSkippedGateArrival(
+    session.characterID,
+    preparedArrival.identity,
+    moveResult,
+  );
+  if (!updateResult?.success) {
+    endTransition(session, "stargate-jump");
+    return updateResult || { success: false, errorMsg: "CAREER_GATE_PROJECTION_FAILED" };
   }
 
   const previousLocalChannelID = Number(
@@ -5499,6 +5625,8 @@ module.exports._testing = {
   buildGateSpawnState,
   buildStargateJumpHandoffDeadline,
   completeStargateJumpForTesting: completeStargateJump,
+  validateSkippedGateArrival,
+  projectSkippedGateArrival,
   presentCynosuralArrivalForTesting: presentCynosuralArrival,
   clearStargateJumpQueuesForTesting() {
     stargateJumpQueuesByDestination.clear();

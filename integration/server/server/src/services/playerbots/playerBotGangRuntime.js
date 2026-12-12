@@ -122,12 +122,18 @@ function roleOfDocked(bot) {
   } catch (_) { return "brawler"; }
 }
 
-function available(bot) {
+function available(bot, purpose = "") {
   if (!bot || !["security", "piracy"].includes(bot.specialty) || bot.status === "paused" || bot.autonomyPaused === true) return false;
   if (memberOf.has(positive(bot.characterID))) return false;
   const ops = deps.operations();
   const job = typeof ops.peekOperation === "function" ? ops.peekOperation(bot.characterID) : ops.getOperation(bot.characterID);
-  if (job && ["active", "holding"].includes(job.status) && !(job.kind === "combat" && !job.defensiveTargetID)) return false;
+  if (job && ["active", "holding"].includes(job.status)) {
+    const canPreemptForDefense = purpose === "defense" && !job.pending && (
+      job.kind === "fleet-duty" ||
+      (job.kind === "upgrade" && !job.resumeCombat && !job.capital && job.stage !== "delivering")
+    );
+    if (!(job.kind === "combat" && !job.defensiveTargetID) && !canPreemptForDefense) return false;
+  }
   try { return ops.hasRoleShipFit(bot, bot.specialty === "piracy" ? "piracy" : "security", { allowPartialDrones: true }); } catch (_) { return false; }
 }
 
@@ -141,13 +147,69 @@ function form(corporationID, purpose, systemID, extra = {}) {
   corporationID = positive(corporationID);
   if (!corporationID || gangs.size >= MAX_GANGS) return null;
   const own = [...gangs.values()].filter((gang) => gang.corporationID === corporationID);
+  const targetSys = positive(systemID);
+  if (purpose === "defense" && targetSys) {
+    const existing = own.find((gang) => gang.purpose === "defense" && gang.targetSystemID === targetSys);
+    if (existing) {
+      const aliveCount = existing.members.filter((m) => !m.lost).length;
+      const openSlots = Math.max(0, MAX_SIZE - aliveCount);
+      if (openSlots > 0 && !existing.retreating) {
+        const runtime = deps.bots();
+        const roster = typeof runtime.getPlanningRoster === "function" ? runtime.getPlanningRoster() : runtime.listBots();
+        const ops = deps.operations();
+        const recruits = roster
+          .filter((bot) => positive(bot.corporationID) === corporationID && available(bot, purpose))
+          .map((bot) => ({ bot, away: jumps(systemOf(bot.characterID), targetSys, RECRUIT_JUMPS) }))
+          .filter((entry) => entry.away <= RECRUIT_JUMPS)
+          .map((entry) => ({ ...entry, role: roleOfDocked(entry.bot) }))
+          .filter((entry) => entry.role !== "salvager")
+          .map((entry) => ({ ...entry, online: online(entry.bot, roster) }))
+          .sort((a, b) => Number(b.online) - Number(a.online) || a.away - b.away)
+          .slice(0, openSlots);
+        let added = 0;
+        for (const entry of recruits) {
+          const id = positive(entry.bot.characterID);
+          try {
+            if (typeof ops.preemptOperationForQrf === "function") {
+              ops.preemptOperationForQrf(id, `reinforcing defense gang ${existing.id}`);
+            } else if (typeof ops.stopOperation === "function") {
+              ops.stopOperation(entry.bot.characterName);
+            }
+          } catch (_) { /* idle */ }
+          let started;
+          try { started = ops.startGang(entry.bot.characterName, existing.id); } catch (_) { started = { success: false }; }
+          if (started && started.success === false) continue;
+          existing.members.push({ id, role: entry.role, lost: false });
+          memberOf.set(id, existing.id);
+          if (existing.fleetID) {
+            try {
+              const leaderBot = runtime.getBotByCharacterID(existing.leaderID);
+              if (leaderBot) {
+                deps.fleetRuntime().inviteCharacter(deps.space().getActorSession(leaderBot), existing.fleetID, id, null, null, null, { autoAccept: true });
+              }
+            } catch (_) { /* joins on grid */ }
+          }
+          added += 1;
+        }
+        if (added > 0) {
+          existing.lastEnemyAt = Date.now();
+          if (positive(extra.targetCharacterID) && !existing.targetCharacterID) {
+            existing.targetCharacterID = positive(extra.targetCharacterID);
+          }
+          return existing;
+        }
+      }
+      return null;
+    }
+  }
   if (own.length >= MAX_GANGS_PER_CORP) return null;
-  if (own.some((gang) => gang.purpose === purpose && gang.targetSystemID === positive(systemID))) return null;
+  if (own.some((gang) => gang.purpose === purpose && gang.targetSystemID === targetSys)) return null;
   const runtime = deps.bots();
   const roster = typeof runtime.getPlanningRoster === "function" ? runtime.getPlanningRoster() : runtime.listBots();
-  const pool = roster.filter((bot) => positive(bot.corporationID) === corporationID && available(bot))
-    .map((bot) => ({ bot, role: roleOfDocked(bot), away: jumps(systemOf(bot.characterID), positive(systemID), RECRUIT_JUMPS) }))
+  const pool = roster.filter((bot) => positive(bot.corporationID) === corporationID && available(bot, purpose))
+    .map((bot) => ({ bot, away: jumps(systemOf(bot.characterID), targetSys, RECRUIT_JUMPS) }))
     .filter((entry) => entry.away <= RECRUIT_JUMPS)
+    .map((entry) => ({ ...entry, role: roleOfDocked(entry.bot) }))
     .map((entry) => ({ ...entry, online: online(entry.bot, roster) }))
     // Online pilots first: they act at once, the rest wait to be connected.
     .sort((a, b) => Number(b.online) - Number(a.online) || a.away - b.away);
@@ -188,10 +250,40 @@ function form(corporationID, purpose, systemID, extra = {}) {
   gangs.set(gang.id, gang);
   for (const member of gang.members) memberOf.set(member.id, gang.id);
   makeFleet(gang);
+  const ops = deps.operations();
+  const failedIDs = new Set();
   for (const member of gang.members) {
     const bot = runtime.getBotByCharacterID(member.id);
-    try { deps.operations().stopOperation(bot.characterName); } catch (_) { /* idle */ }
-    try { deps.operations().startGang(bot.characterName, gang.id); } catch (_) { /* joins on the next pass */ }
+    if (!bot) { failedIDs.add(member.id); continue; }
+    try {
+      if (typeof ops.preemptOperationForQrf === "function") {
+        ops.preemptOperationForQrf(bot.characterID, `joining ${purpose} gang ${gang.id}`);
+      } else if (typeof ops.stopOperation === "function") {
+        ops.stopOperation(bot.characterName);
+      }
+    } catch (_) { /* idle */ }
+    let started;
+    try { started = ops.startGang(bot.characterName, gang.id); } catch (_) { started = { success: false }; }
+    if (started && started.success === false) failedIDs.add(member.id);
+  }
+  if (failedIDs.size) {
+    for (const id of failedIDs) memberOf.delete(id);
+    gang.members = gang.members.filter((member) => !failedIDs.has(member.id));
+    if (!gang.members.some((member) => member.id === gang.leaderID) && gang.members.length) {
+      const nextLeader = gang.members.filter((member) => !["tackle", "logistics", "ewar", "salvager"].includes(member.role))
+        .sort((a, b) => experience(b.id) - experience(a.id))[0] || gang.members[0];
+      gang.leaderID = nextLeader.id;
+    }
+    if (!gang.members.length) {
+      if (gang.fleetID) {
+        try {
+          const leaderBot = runtime.getBotByCharacterID(gang.leaderID);
+          deps.fleetRuntime().disbandFleet(deps.space().getActorSession(leaderBot || { characterID: gang.leaderID }), gang.fleetID);
+        } catch (_) { /* fleet already gone */ }
+      }
+      gangs.delete(gang.id);
+      return null;
+    }
   }
   try { require("../../utils/logger").info(`[PlayerBots] Gang ${gang.id} (${purpose}) of corporation ${corporationID}: ${gang.members.map((m) => m.role).join(", ")} for system ${gang.targetSystemID}.`); } catch (_) { /* log */ }
   return gang;
@@ -238,7 +330,8 @@ function disband(gang, reason) {
 function maintain(now = Date.now()) {
   for (const gang of [...gangs.values()]) {
     const alive = gang.members.filter((member) => !member.lost);
-    if (alive.length < 2) { disband(gang, "too few pilots left"); continue; }
+    const keepLastDefender = gang.purpose === "defense" && alive.length >= 1 && now - gang.lastEnemyAt <= 120_000;
+    if (alive.length < 2 && !keepLastDefender) { disband(gang, "too few pilots left"); continue; }
     const roaming = gang.purpose === "patrol" || gang.purpose === "raid";
     if (gang.retreating) {
       const ops = deps.operations();
@@ -408,8 +501,11 @@ function enemiesOnGrid(gang, attached) {
 }
 
 function tankOf(entity) {
-  const state = entity && entity.conditionState || {};
-  return Math.min(Number(state.shieldCharge ?? 1), 1 - Number(state.armorDamage || 0));
+  const state = (entity && entity.conditionState) || {};
+  const shield = Number(state.shieldCharge ?? 1);
+  const armor = 1 - Number(state.armorDamage || 0);
+  const hull = 1 - Number(state.damage ?? state.hullDamage ?? 0);
+  return Math.min(hull, Math.max(shield, armor));
 }
 
 // Biggest threat, then logistics, then tackle, then the rest; nearest first.
@@ -493,7 +589,10 @@ function lead(gang, bot, attached) {
       defend(gang.corporationID, positive(attached.scene.systemID), positive(enemies[0].session && enemies[0].session.characterID));
     } catch (_) { /* reinforcements are best effort */ }
   }
-  if (!gang.retreating && (average < 0.25 || gang.losses >= 2 || brainRetreat)) {
+  const committedPurpose = ["defense", "war", "hunt"].includes(gang.purpose);
+  const tankRetreatFloor = committedPurpose ? 0.15 : 0.25;
+  const lossRetreatLimit = committedPurpose ? Math.max(3, Math.ceil(gang.members.length * 0.6)) : 2;
+  if (!gang.retreating && (average < tankRetreatFloor || gang.losses >= lossRetreatLimit || brainRetreat)) {
     gang.retreating = true;
     gang.coverUntil = Date.now() + COVER_MS;
     say(gang, gang.leaderID, "Getting out. Cover the tackled, then warp off together.");
@@ -627,5 +726,5 @@ module.exports = {
   raid,
   status,
   warTarget,
-  _testing: { gangs, memberOf, choosePrimary, isEnemy, raidTarget, deps, reset() { gangs.clear(); memberOf.clear(); lastPatrol.clear(); lastRaid.clear(); nextID = 1; } },
+  _testing: { gangs, memberOf, tankOf, lead, available, choosePrimary, isEnemy, raidTarget, deps, reset() { gangs.clear(); memberOf.clear(); lastPatrol.clear(); lastRaid.clear(); nextID = 1; } },
 };

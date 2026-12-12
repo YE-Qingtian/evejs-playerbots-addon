@@ -5,9 +5,14 @@ const MAX_OPPONENT_EHP_RATIO = 2.0;
 // Pure decision shared by the patrol and its asynchronous incoming-hit path.
 // Only an observed assignment counts as fighting; selection alone is not a hit.
 function decide(input, previous = {}, now) {
-  const { state, fit, tankLayer, engaged } = input;
+  const { state, fit, tankLayer, engaged, fighters = 0, isLogi = false, inQrfOrGang = false } = input;
   const tank = tankLayer === "armor" ? 1 - state.armorDamage : state.shield;
-  const lowSince = tank < 0.35 ? (previous.lowSince ?? now) : null;
+  const sustainedLowFloor = inQrfOrGang ? 0.20 : 0.35;
+  const sustainedLowMs = inQrfOrGang ? 5_000 : 3_000;
+  const criticalHullLimit = inQrfOrGang ? 0.45 : 0.20;
+  const criticalTankLimit = inQrfOrGang ? 0.12 : 0.20;
+  const shieldArmorLimit = inQrfOrGang ? 0.65 : 0.50;
+  const lowSince = tank < sustainedLowFloor ? (previous.lowSince ?? now) : null;
   const withdraw = (reason) => ({
     action: state.warpScrambleStatus > 0 ? "clear-tackle" : "withdraw",
     reason, memory: { withdrawing: true, lowSince },
@@ -15,15 +20,13 @@ function decide(input, previous = {}, now) {
 
   if (input.forcedReason) return withdraw(input.forcedReason);
   if (!state.inSpace || state.isCapsule) return withdraw("ship-unavailable");
-  if (state.hullDamage >= 0.20) return withdraw("structure-damage");
-  if (tankLayer === "shield" && state.armorDamage >= 0.50) return withdraw("shield-tank-armor-damage");
-  // A ship with guns or launchers fights on without drones.
-  // Online guns count even when no range could be read yet (charges still in
-  // the hold, a fresh fit): the combat step loads them before it fires.
-  if (!(Number(fit.weaponRange) > 0) && !(Number(input.guns) > 0) && !(Math.max(fit.totalDrones || 0, input.deployed) > 0)) return withdraw("no-combat-drones");
-  if (fit.capacitorUsePerSecond > 0 && state.capacitorRatio < 0.15) return withdraw("active-capacitor-low");
-  if (tank < 0.20) return withdraw("tank-critical");
-  if (lowSince !== null && now - lowSince >= 3_000) return withdraw("tank-low-for-three-seconds");
+  if (state.hullDamage >= criticalHullLimit) return withdraw("structure-damage");
+  if (tankLayer === "shield" && state.armorDamage >= shieldArmorLimit) return withdraw("shield-tank-armor-damage");
+  // A ship with guns, launchers, fighters, or logistics role fights on without drones.
+  if (!isLogi && !(Number(fighters) > 0) && !(Number(fit.weaponRange) > 0) && !(Number(input.guns) > 0) && !(Math.max(fit.totalDrones || 0, input.deployed) > 0)) return withdraw("no-combat-drones");
+  if (fit.capacitorUsePerSecond > 0 && state.capacitorRatio < 0.05) return withdraw("active-capacitor-low");
+  if (tank < criticalTankLimit) return withdraw("tank-critical");
+  if (lowSince !== null && now - lowSince >= sustainedLowMs) return withdraw("tank-low-for-three-seconds");
   if (previous.withdrawing && tank < 0.65) return withdraw("recovering-before-reentry");
   if (!engaged && tank < 0.60) return withdraw("entry-reserve-low");
   if (!engaged && input.compareStrength) {

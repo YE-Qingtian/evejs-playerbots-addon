@@ -293,7 +293,7 @@ test("gang targets: the biggest threat, then logistics, then tackle", () => {
   const gangs = require(`${root}playerBotGangRuntime`);
   const deps = gangs._testing.deps;
   const saved = { ...deps };
-  const scene = { getEntityByID: (id) => (id === 50 ? { conditionState: { shieldCharge: 0.2, armorDamage: 0.5 } } : null) };
+  const scene = { getEntityByID: (id) => (id === 50 ? { conditionState: { shieldCharge: 0.2, armorDamage: 0.7 } } : null) };
   deps.bridge = () => ({ gangPrimary: () => 0 });
   deps.bots = () => ({ getBotByCharacterID: (id) => ({ characterID: id }) });
   deps.space = () => ({ getActorSpace: () => ({ entity: { itemID: 50 } }) });

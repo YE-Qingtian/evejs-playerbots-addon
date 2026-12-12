@@ -133,7 +133,8 @@ function pickCuts(entries, { cap, humanControlled, protectedIDs, now }) {
     const work = entry.work || {};
     // An installed build or a fleet duty finishes first.
     if (entry.source === "cycle" && positive(work.jobID)) return false;
-    if (["fleet-duty", "fleet-follow", "fleet-attack"].includes(String(entry.kind))) return false;
+    if (["fleet-duty", "fleet-follow", "fleet-attack", "gang", "hunt", "capital", "cyno", "local-defense"].includes(String(entry.kind))) return false;
+    if (String(entry.kind) === "combat" && positive(work.defensiveTargetID)) return false;
     return !nearPlayer(id);
   }).sort((a, b) => started(a) - started(b));
   // Pilots already told to stop still count as working until their stop

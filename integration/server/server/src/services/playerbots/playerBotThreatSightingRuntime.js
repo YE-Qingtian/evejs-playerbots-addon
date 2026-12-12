@@ -92,8 +92,28 @@ function hostileCorp(bot, player) {
   try { return deps.grievance().isHostileCorporation(positive(bot.corporationID), player.corporationID) === true; } catch (_) { return false; }
 }
 
+function botAffiliation(bot, corpAllianceCache = null) {
+  const corporationID = positive(bot && bot.corporationID);
+  const chars = deps.characters();
+  const readChar = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  const record = (typeof readChar === "function" ? readChar(positive(bot && bot.characterID)) : null) || {};
+  let allianceID = positive(record.allianceID);
+  if (!allianceID && corporationID) {
+    if (corpAllianceCache && corpAllianceCache.has(corporationID)) {
+      allianceID = corpAllianceCache.get(corporationID);
+    } else {
+      try {
+        allianceID = positive((require("../corporation/corporationState").getCorporationRecord(corporationID) || {}).allianceID);
+      } catch (_) { /* optional corporationState */ }
+      if (corpAllianceCache) corpAllianceCache.set(corporationID, allianceID);
+    }
+  }
+  return { corporationID, allianceID };
+}
+
 function fighter(bot, operation) {
-  return ["security", "piracy"].includes(bot.specialty) || Boolean(operation && ["combat", "fleet-duty"].includes(operation.kind));
+  return ["security", "piracy"].includes(bot.specialty) ||
+    Boolean(operation && ["combat", "fleet-duty", "gang", "hunt", "capital", "fleet-attack"].includes(operation.kind));
 }
 
 // What a bot does about one sighted threat. Pure decision, for tests.
@@ -135,6 +155,20 @@ function scan(intruders, roster, now = Date.now()) {
     if (attached.entity.mode === "WARP") continue;
     local.push({ bot, entity: attached.entity, systemID: positive(systemID) });
   }
+  const corpAllianceCache = new Map();
+  const affByChar = new Map();
+  const opByChar = new Map();
+  const opsMod = deps.operations();
+  for (const entry of local) {
+    const cid = positive(entry && entry.bot && entry.bot.characterID);
+    if (!cid) continue;
+    affByChar.set(cid, botAffiliation(entry.bot, corpAllianceCache));
+    let op = null;
+    try {
+      op = typeof opsMod.peekOperation === "function" ? opsMod.peekOperation(cid) : opsMod.getOperation(cid);
+    } catch (_) { op = null; }
+    opByChar.set(cid, op);
+  }
   let reactions = 0;
   for (const mine of local) {
     if (reactions >= MAX_REACTIONS_PER_SCAN) break;
@@ -152,32 +186,46 @@ function scan(intruders, roster, now = Date.now()) {
     const hostile = hostileCorp(mine.bot, biggest.player) || isOutlaw || isAtWar;
     const dangerous = lowOrNull || hostile;
     const legalOpenFire = lowOrNull || isOutlaw || isAtWar;
-    let operation = null;
-    try {
-      const ops = deps.operations();
-      operation = typeof ops.peekOperation === "function" ? ops.peekOperation(mine.bot.characterID) : ops.getOperation(mine.bot.characterID);
-    } catch (_) { operation = null; }
+    const mineCharID = positive(mine.bot.characterID);
+    const operation = opByChar.get(mineCharID) || null;
     const isFighter = fighter(mine.bot, operation);
-    // Strength on grid: hull sizes of armed friends near the threat vs the players' ships there.
-    const corporationID = positive(mine.bot.corporationID);
-    const friendlyStrength = local.filter((other) => positive(other.bot.corporationID) === corporationID &&
-      fighter(other.bot, null) && distance(other.entity.position, biggest.ship.position) <= GRID_METERS)
-      .reduce((sum, other) => sum + size(other.entity.typeID), 0) + (isFighter ? 0 : size(mine.entity.typeID) * 0.25);
+    const committedCombatOp = Boolean(
+      operation && ["active", "holding"].includes(operation.status) &&
+      (["gang", "hunt", "capital", "cyno", "fleet-attack"].includes(operation.kind) ||
+        (operation.kind === "combat" && positive(operation.defensiveTargetID))),
+    );
+    // Strength on grid: hull sizes of armed corp & allied friends near the threat vs the players' ships there.
+    const mineAff = affByChar.get(mineCharID) || botAffiliation(mine.bot, corpAllianceCache);
+    const friendlyStrength = local.filter((other) => {
+      if (distance(other.entity.position, biggest.ship.position) > GRID_METERS) return false;
+      const otherCorp = positive(other.bot.corporationID);
+      const otherCharID = positive(other.bot.characterID);
+      const otherAff = affByChar.get(otherCharID);
+      const sameSide = (mineAff.corporationID && otherCorp === mineAff.corporationID) ||
+        (mineAff.allianceID > 0 && (otherAff ? otherAff.allianceID : botAffiliation(other.bot, corpAllianceCache).allianceID) === mineAff.allianceID);
+      if (!sameSide) return false;
+      const otherOp = other === mine ? operation : (opByChar.get(otherCharID) || null);
+      return fighter(other.bot, otherOp);
+    }).reduce((sum, other) => sum + size(other.entity.typeID), 0) + (isFighter ? 0 : size(mine.entity.typeID) * 0.25);
     const threatStrength = threats.filter((threat) => distance(threat.ship.position, biggest.ship.position) <= GRID_METERS)
       .reduce((sum, threat) => sum + threat.size, 0);
     const action = decide({ botSize: size(mine.entity.typeID), threatSize: biggest.size, friendlyStrength, threatStrength,
       isFighter, mayOpenFire: legalOpenFire, dangerous });
     if (action === "watch") continue;
+    const shouldEngage = action === "engage" || (committedCombatOp && isFighter && legalOpenFire);
+    if (!shouldEngage && committedCombatOp) continue;
     lastReaction.set(key, now);
     stats.sighted += 1;
     reactions += 1;
-    stats.last = { at: new Date(now).toISOString(), botID: positive(mine.bot.characterID), threat: biggest.shipID, action, friendlyStrength, threatStrength };
-    if (action === "engage") {
+    stats.last = { at: new Date(now).toISOString(), botID: positive(mine.bot.characterID), threat: biggest.shipID, action: shouldEngage ? "engage" : action, friendlyStrength, threatStrength };
+    if (shouldEngage) {
       try {
         const result = deps.fightBack().engage(mine.bot, biggest.shipID, { force: true });
         if (result && result.engaged) {
           stats.engaged += 1;
-          try { deps.operations().setDefensiveCombatTarget(mine.bot.characterID, biggest.shipID, "outguns a hostile on grid"); } catch (_) { /* non-combat job */ }
+          if (operation && operation.kind === "combat" && ["active", "holding"].includes(operation.status)) {
+            try { deps.operations().setDefensiveCombatTarget(mine.bot.characterID, biggest.shipID, "outguns a hostile on grid"); } catch (_) { /* non-combat job */ }
+          }
         }
       } catch (_) { /* next scan */ }
       continue;

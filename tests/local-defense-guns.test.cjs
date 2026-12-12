@@ -46,6 +46,6 @@ test("a retreating pilot calls its drones home and waits for them only when it c
   assert.equal(can({ conditionState: { armorDamage: 1, damage: 0.1 } }, {}), false, "into the hull");
   assert.equal(can({ conditionState: {} }, { warpScrambleStatus: 1 }), false, "scrambled: it leaves the drones");
   assert.match(adapter, /const DRONE_GRACE_MS = 8000;/);
-  const withdraw = body(stepSource, 'if (verdict.action !== "continue") {', "if (isDry(");
+  const withdraw = body(stepSource, 'if (verdict.action === "withdraw") {', "if (isDry(");
   assert.match(withdraw, /deps\.drones\(\)\.commandReturnBay\(attached\.session/, "the combat step recalls drones as it withdraws");
 });

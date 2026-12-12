@@ -97,10 +97,48 @@ function assess(bot, target, scene, operation, legal, options = {}) {
       operations.hasRoleShipFit(bot, role, { allowPartialDrones: true }));
   const profile = roleFit ? operations.getRoleShipFitProfile(bot, role) : null;
   const nominalDrones = profile?.droneTypeIDs?.length || 5;
-  const outputFraction = Math.min(
-    1,
-    Math.max(0, Number(fit.totalDrones) || 0) / nominalDrones,
-  );
+  let hasGunsOrFighters = Number(fit.weaponRange) > 0;
+  if (!hasGunsOrFighters) {
+    try {
+      const fitting = require("../fitting/liveFittingState");
+      const fitted = Array.isArray(fit.modules) && fit.modules.length > 0
+        ? fit.modules
+        : (fitting.getFittedModuleItems(Number(bot.characterID), Number(entity.itemID)) || []);
+      hasGunsOrFighters = fitted.some((item) =>
+        fitting.typeHasEffectName(Number(item && item.typeID), "turretFitted") ||
+        fitting.typeHasEffectName(Number(item && item.typeID), "launcherFitted"),
+      );
+    } catch (_) {
+      hasGunsOrFighters = (fit.modules || []).some((m) =>
+        /turret|launcher|blaster|railgun|cannon|artillery|laser/i.test(String((m && m.name) || "")),
+      );
+    }
+  }
+  if (!hasGunsOrFighters) {
+    try {
+      const stepMod = require("./playerBotCombatStepRuntime");
+      if (stepMod && stepMod._testing && typeof stepMod._testing.hasFighterTubes === "function" &&
+          stepMod._testing.hasFighterTubes(entity.typeID)) {
+        if (typeof stepMod._testing.controlledFightersInSpace === "function" &&
+            stepMod._testing.controlledFightersInSpace(scene, entity.itemID).length > 0) {
+          hasGunsOrFighters = true;
+        } else {
+          const store = require("../inventory/itemStore");
+          const shipID = Number(entity.itemID);
+          const items = typeof store.listContainerItems === "function"
+            ? (store.listContainerItems(Number(bot.characterID), shipID) || [])
+            : (store.listCharacterItems(Number(bot.characterID), { locationID: shipID }) || []);
+          if (items.some((item) => { const f = Number(item && item.flagID); return f === 158 || (f >= 159 && f <= 163); })) {
+            hasGunsOrFighters = true;
+          }
+        }
+      }
+    } catch (_) { /* optional fighter check */ }
+  }
+  const outputFraction = hasGunsOrFighters
+    ? 1
+    : Math.min(1, Math.max(0, Number(fit.totalDrones) || 0) / nominalDrones);
+  const tankLayer = Number(fit.armorHP) > Number(fit.shieldCapacity) * 1.2 ? "armor" : "shield";
   const now = Date.now(),
     identity = `${entity.itemID}:${target?.itemID || 0}`;
   let memory =
@@ -133,6 +171,7 @@ function assess(bot, target, scene, operation, legal, options = {}) {
       legal,
       state,
       fit,
+      tankLayer,
       parameters: config.get().policy,
       validated: fitResult.success && roleFit && fit.ready,
       hasOutput: outputFraction > 0,

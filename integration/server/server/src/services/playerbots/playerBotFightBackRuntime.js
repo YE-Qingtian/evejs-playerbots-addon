@@ -170,22 +170,76 @@ function roster() {
   return typeof runtime.getPlanningRoster === "function" ? runtime.getPlanningRoster() : runtime.listBots();
 }
 
-// Shield or armor left: a ship this healthy stands and fights.
+// Shield, armor or hull left: a ship this healthy stands and fights.
 function healthy(entity) {
   const condition = (entity && entity.conditionState) || {};
   const shield = Number(condition.shieldCharge ?? 1);
   const armorLeft = 1 - Number(condition.armorDamage ?? 0);
-  return shield > 0.25 || armorLeft > 0.5;
+  const hullLeft = 1 - Number(condition.damage ?? condition.hullDamage ?? 0);
+  return shield > 0.12 || armorLeft > 0.25 || hullLeft > 0.40;
 }
 
 function armament(bot, attached) {
   const shipID = positive(attached.entity.itemID);
-  const items = deps.itemStore().listCharacterItems(bot.characterID, { locationID: shipID });
+  const store = deps.itemStore();
+  const items = typeof store.listContainerItems === "function"
+    ? (store.listContainerItems(bot.characterID, shipID) || [])
+    : (store.listCharacterItems(bot.characterID, { locationID: shipID }) || []);
   const weapons = deps.fleet()._combatKit.weaponModules(items).length;
   const dronesInSpace = deps.combat().getControlledCombatDrones(attached.scene, shipID).length;
-  const dronesInBay = items.filter((item) => Number(item.flagID) === Number(deps.itemStore().ITEM_FLAGS.DRONE_BAY) &&
+  const droneBayFlag = Number(store.ITEM_FLAGS && store.ITEM_FLAGS.DRONE_BAY);
+  const dronesInBay = items.filter((item) => Number(item.flagID) === droneBayFlag &&
     deps.combat().isCombatDroneType(item.typeID)).length;
-  return { weapons, drones: dronesInSpace + dronesInBay, armed: weapons + dronesInSpace + dronesInBay > 0 };
+  let fighters = 0;
+  let hullGroup = 0;
+  let canCarryFighters = false;
+  try {
+    const reg = require("../inventory/itemTypeRegistry");
+    hullGroup = positive((reg.resolveItemByTypeID(positive(attached.entity.typeID)) || {}).groupID);
+    if (hullGroup === 547 || hullGroup === 659) canCarryFighters = true;
+  } catch (_) { /* registry optional */ }
+  if (!canCarryFighters) {
+    try {
+      const stepMod = require("./playerBotCombatStepRuntime");
+      if (stepMod && stepMod._testing && typeof stepMod._testing.hasFighterTubes === "function" &&
+          stepMod._testing.hasFighterTubes(attached.entity.typeID)) {
+        canCarryFighters = true;
+      }
+    } catch (_) { /* optional combatStep */ }
+  }
+  if (canCarryFighters) {
+    let fightersInSpace = 0;
+    try {
+      const fr = require("../fighter/fighterRuntime");
+      if (fr && typeof fr.listActiveFightersForController === "function") {
+        fightersInSpace = (fr.listActiveFightersForController(shipID) || []).length;
+      } else if (fr && typeof fr.getControlledFighters === "function") {
+        fightersInSpace = (fr.getControlledFighters(attached.scene, shipID) || []).length;
+      } else if (fr && typeof fr.buildFightersInSpaceRowsForShip === "function" && attached.scene) {
+        fightersInSpace = (fr.buildFightersInSpaceRowsForShip(attached.scene, shipID) || []).length;
+      }
+    } catch (_) { /* optional fighterRuntime */ }
+    if (!fightersInSpace && attached.scene && attached.scene.dynamicEntities && typeof attached.scene.dynamicEntities.values === "function") {
+      for (const entity of attached.scene.dynamicEntities.values()) {
+        if (entity && positive(entity.controllerID || entity.ownerShipID) === shipID && /fighter/i.test(String(entity.kind || ""))) {
+          fightersInSpace += 1;
+        }
+      }
+    }
+    const fighterBayFlag = Number((store.ITEM_FLAGS && store.ITEM_FLAGS.FIGHTER_BAY) || 158);
+    let fightersInShip = items.filter((item) => {
+      const flag = Number(item && item.flagID);
+      return flag === fighterBayFlag || flag === 158 || (flag >= 159 && flag <= 163);
+    }).length;
+    if (!fightersInShip && !fightersInSpace && (hullGroup === 547 || hullGroup === 659)) {
+      try {
+        const reg = require("../inventory/itemTypeRegistry");
+        fightersInShip = items.filter((item) => positive((reg.resolveItemByTypeID(positive(item && item.typeID)) || {}).categoryID) === 87).length;
+      } catch (_) { /* registry optional */ }
+    }
+    fighters = fightersInSpace + fightersInShip;
+  }
+  return { weapons, drones: dronesInSpace + dronesInBay, fighters, armed: weapons + dronesInSpace + dronesInBay + fighters > 0 };
 }
 
 // Lock, drones, guns and an orbit at fighting range. Returns what was used.
@@ -269,7 +323,7 @@ function respond(bot, attacker, scene, operation) {
   } catch (_) { /* the brain is optional for decisions */ }
   // Miners do not fight pilots (they warp off); fighters and combat jobs do.
   const fighter = ["security", "piracy"].includes(bot.specialty) ||
-    (operation && operation.kind === "combat");
+    Boolean(operation && ["combat", "gang", "hunt", "capital", "fleet-attack", "fleet-duty"].includes(operation.kind));
   if (!fighter) {
     // A pilot that will not fight still runs its tank and its escape
     // modules (micro jump drive, ECM burst) as it gets away.
@@ -394,7 +448,12 @@ function scanIntruders(now = Date.now()) {
       if (!result.engaged) continue;
       intruder.hunters += 1;
       engaged += 1;
-      try { deps.operations().setDefensiveCombatTarget(bot.characterID, intruder.shipID, owner ? "intruder in claimed space" : "hostile pilot"); } catch (_) { /* non-combat jobs keep working */ }
+      try {
+        const activeOp = peekBotOperation(bot.characterID);
+        if (activeOp && activeOp.kind === "combat" && ["active", "holding"].includes(activeOp.status)) {
+          deps.operations().setDefensiveCombatTarget(bot.characterID, intruder.shipID, owner ? "intruder in claimed space" : "hostile pilot");
+        }
+      } catch (_) { /* non-combat jobs keep working */ }
       if (intruder.hunters === 1) {
         try { deps.chat().onIntruder(bot, { intruderCharacterID: intruder.characterID, systemID: intruder.systemID, claimed: owner }); } catch (_) { /* chat is best effort */ }
       }
@@ -553,5 +612,5 @@ module.exports = {
   noteLoss,
   respond,
   scanIntruders,
-  _testing: { healthy, findIntruders, systemOwners, huntingCorporations, nearHome, reset() { lastEngage.clear(); lastScanAt = 0; hunts = {}; lastWarn.clear(); lastRecall.clear(); reachCache.clear(); }, deps },
+  _testing: { armament, healthy, findIntruders, systemOwners, huntingCorporations, nearHome, reset() { lastEngage.clear(); lastScanAt = 0; hunts = {}; lastWarn.clear(); lastRecall.clear(); reachCache.clear(); }, deps },
 };

@@ -692,7 +692,8 @@ function manageEwar(session, entity, cap, target, distance, angularVel, mode = "
       spaceRuntime.deactivateGenericModule(session, ew.moduleID, { reason: "manual" });
       continue;
     }
-    if (capRatio < 0.28 || distance > ew.range) {
+    const isTackle = ew.kind === "scram" || ew.kind === "disrupt" || ew.kind === "web";
+    if (capRatio < (isTackle ? 0.05 : 0.28) || distance > ew.range) {
       if (active) spaceRuntime.deactivateGenericModule(session, ew.moduleID, { reason: "manual" });
       continue;
     }

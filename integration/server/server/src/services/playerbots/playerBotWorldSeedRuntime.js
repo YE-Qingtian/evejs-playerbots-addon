@@ -181,11 +181,29 @@ function getStatus() {
 
 // ------------------------------------------------------------ planning
 
+let typeByNameCacheRegistry = null;
+const typeByNameCache = new Map();
+const TYPE_BY_NAME_CACHE_LIMIT = 256;
+
 function typeID(name) {
+  const key = String(name || "").trim();
+  if (!key) return 0;
   try {
-    const result = require("../inventory/itemTypeRegistry").resolveItemByName(name);
+    const registry = require("../inventory/itemTypeRegistry");
+    if (!registry || typeof registry.resolveItemByName !== "function") return 0;
+    if (registry !== typeByNameCacheRegistry) {
+      typeByNameCache.clear();
+      typeByNameCacheRegistry = registry;
+    }
+    if (typeByNameCache.has(key)) return typeByNameCache.get(key);
+    const result = registry.resolveItemByName(key, { exactOnly: true });
     const match = result && result.success && result.match;
-    return match && String(match.name).toLowerCase() === name.toLowerCase() ? positiveID(match.typeID) : 0;
+    const resolved = match && String(match.name).toLowerCase() === key.toLowerCase() ? positiveID(match.typeID) : 0;
+    if (typeByNameCache.size >= TYPE_BY_NAME_CACHE_LIMIT) {
+      typeByNameCache.delete(typeByNameCache.keys().next().value);
+    }
+    typeByNameCache.set(key, resolved);
+    return resolved;
   } catch (_) { return 0; }
 }
 
@@ -644,8 +662,16 @@ function outfitBot(job) {
   const itemStore = require("../inventory/itemStore");
   const hangar = itemStore.ITEM_FLAGS ? itemStore.ITEM_FLAGS.HANGAR : 4;
   const counts = new Map();
-  for (const typeID of [...(rung.moduleTypeIDs || []), ...(rung.droneTypeIDs || []), ...(rung.cargoTypeIDs || [])]) {
-    counts.set(Number(typeID), (counts.get(Number(typeID)) || 0) + 1);
+  for (const itemTypeID of [...(rung.moduleTypeIDs || []), ...(rung.droneTypeIDs || []), ...(rung.fighterTypeIDs || []), ...(rung.cargoTypeIDs || [])]) {
+    const numericID = positiveID(itemTypeID);
+    if (numericID) counts.set(numericID, (counts.get(numericID) || 0) + 1);
+  }
+  for (const entry of rung.fitCargoPlan || []) {
+    const numericID = positiveID(entry && entry.typeID);
+    const quantity = Math.trunc(Number(entry && entry.quantity) || 0);
+    if (numericID > 0 && quantity > 0) {
+      counts.set(numericID, (counts.get(numericID) || 0) + quantity);
+    }
   }
   grant(job.characterID, job.target, hangar, [[rung.hullTypeID, 1, { singleton: 1 }], ...[...counts].map(([typeID, n]) => [typeID, n])],
     `world-seed:ship:${job.characterID}:${rung.hullTypeID}`);

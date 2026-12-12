@@ -41,9 +41,9 @@
 //   supercarrier     25        held null sov (one per 25 members)
 //   titan            40        held null sov (richest corp of the alliance)
 //
-// Moving: jump drive to a cyno lit by a corp cyno pilot (a cheap frigate with
-// a cynosural field generator, fuel and ozone bought on the market); gates
-// when a jump is not possible.
+// Moving: jump drive to a cyno lit by a corp cyno pilot (a Force Recon ship
+// with a cynosural field generator, fuel and ozone bought on the market);
+// gates when a jump is not possible.
 
 const lazy = (path) => { let cached; return () => (cached ||= require(path)); };
 const deps = {
@@ -64,6 +64,11 @@ const deps = {
   world: lazy("../../space/worldData"),
   corporations: lazy("../corporation/corporationState"),
   sov: lazy("../sovereignty/sovState"),
+  homeBase: lazy("./playerBotHomeBaseRuntime"),
+  corpDeposit: lazy("./playerBotCorpDepositRuntime"),
+  corpCommands: lazy("./playerBotCorpCommands"),
+  structures: lazy("../structure/structureState"),
+  economy: lazy("./playerBotEconomyRuntime"),
   repo: () => require("../../gameStore/tableRepository").createTableRepository("service:playerbots", { strict: true }),
 };
 
@@ -179,10 +184,44 @@ function securityOf(systemID) {
 }
 
 function homeSystem(corporationID) {
+  const id = positive(corporationID);
+  if (!id) return 0;
   try {
-    const corp = deps.corporations().getCorporationRecord(positive(corporationID)) || {};
-    return positive((deps.world().getStationByID(positive(corp.stationID)) || {}).solarSystemID);
-  } catch (_) { return 0; }
+    const hb = deps.homeBase();
+    const base = hb && typeof hb.getHomeBase === "function" ? hb.getHomeBase(id) : null;
+    const sys = positive(base && (base.systemID || base.solarSystemID));
+    if (sys) return sys;
+  } catch (_) { /* next */ }
+  try {
+    const dep = deps.corpDeposit();
+    const resolved = dep && typeof dep.resolveDepot === "function" ? dep.resolveDepot(id) : null;
+    const sys = positive(resolved && (resolved.systemID || resolved.solarSystemID));
+    if (sys) return sys;
+  } catch (_) { /* next */ }
+  try {
+    const cmd = deps.corpCommands();
+    const hq = cmd && typeof cmd.getHeadquarters === "function" ? cmd.getHeadquarters(id) : null;
+    if (hq && !hq.error) {
+      const sys = positive(hq.systemID || hq.solarSystemID);
+      if (sys) return sys;
+    }
+  } catch (_) { /* next */ }
+  let stationID = 0;
+  try {
+    const corp = deps.corporations().getCorporationRecord(id) || {};
+    stationID = positive(corp.stationID);
+    const sys = positive(stationID && (deps.world().getStationByID(stationID) || {}).solarSystemID);
+    if (sys) return sys;
+  } catch (_) { /* next */ }
+  if (stationID) {
+    try {
+      const st = deps.structures();
+      const structure = st && typeof st.getStructureByID === "function" ? st.getStructureByID(stationID, { refresh: false }) : null;
+      const sys = positive(structure && (structure.solarSystemID || structure.systemID));
+      if (sys) return sys;
+    } catch (_) { /* none */ }
+  }
+  return 0;
 }
 
 function homeSecurity(corporationID) {
@@ -212,21 +251,61 @@ function setLimit(corporationID, value) {
   return { success: true, message: `Capital limit set to ${number}.` };
 }
 
-// Pilots of the corporation flying a capital now, or holding one it bought
-// (kept a minute: ship ladders ask for every capital rung they weigh).
+// Pilots of the corporation flying a combat capital now, or holding one it
+// bought (commercial Freighters, Jump Freighters, and Rorquals are excluded
+// so logistics/mining fleets never exhaust combat-capital slots).
 const flownCache = new Map(); // corpID -> { at, pilots }
+const COMBAT_CAPITAL_KINDS = new Set(["carrier", "fax", "dread", "super", "titan"]);
 function flown(corporationID) {
   const id = positive(corporationID);
   const cached = flownCache.get(id);
   if (cached && Date.now() - cached.at < 60_000) return cached.pilots;
-  const pilots = new Set(corpEntry(id).capitals.filter((cap) => !cap.lostAt).map((cap) => positive(cap.pilotID)));
+  const pilots = new Set(
+    corpEntry(id).capitals
+      .filter((cap) => !cap.lostAt && (!cap.kind || COMBAT_CAPITAL_KINDS.has(cap.kind)))
+      .map((cap) => positive(cap.pilotID)),
+  );
   for (const bot of roster()) {
     if (positive(bot.corporationID) !== id) continue;
-    if (anyCapital(readCharacter(bot.characterID).shipTypeID)) pilots.add(positive(bot.characterID));
+    if (isCapitalType(readCharacter(bot.characterID).shipTypeID)) pilots.add(positive(bot.characterID));
   }
   pilots.delete(0);
   flownCache.set(id, { at: Date.now(), pilots });
   return pilots;
+}
+
+function flownRorquals(corporationID) {
+  const id = positive(corporationID);
+  const pilots = new Set();
+  for (const bot of roster()) {
+    if (positive(bot.corporationID) !== id) continue;
+    const shipTypeID = positive(readCharacter(bot.characterID).shipTypeID);
+    const groupID = positive((deps.registry().resolveItemByTypeID(shipTypeID) || {}).groupID);
+    if (groupID === 883) pilots.add(positive(bot.characterID));
+  }
+  pilots.delete(0);
+  return pilots;
+}
+
+function combatFlagshipStatus(corporationID) {
+  const id = positive(corporationID);
+  let hasSuper = false;
+  let hasTitan = false;
+  for (const cap of corpEntry(id).capitals) {
+    if (cap.lostAt) continue;
+    if (cap.kind === "super") hasSuper = true;
+    if (cap.kind === "titan") hasTitan = true;
+  }
+  if (!hasSuper || !hasTitan) {
+    for (const bot of roster()) {
+      if (positive(bot.corporationID) !== id) continue;
+      const shipTypeID = positive(readCharacter(bot.characterID).shipTypeID);
+      const groupID = positive((deps.registry().resolveItemByTypeID(shipTypeID) || {}).groupID);
+      if (groupID === 659) hasSuper = true;
+      if (groupID === 30) hasTitan = true;
+    }
+  }
+  return { hasSuper, hasTitan };
 }
 
 // Whether the corporation may add a capital of the kind: { ok, reason }.
@@ -236,11 +315,42 @@ function allowed(corporationID, kind, { pilotID = 0 } = {}) {
   if (!need) return { ok: true, reason: "" };
   const npc = isNpcCorporation(id);
   if (npc && need.space !== "any") return { ok: false, reason: "NPC corporations fly no combat capitals." };
+  if (kind === "freighter" || kind === "jump-freighter") {
+    if (!npc) {
+      const count = members(id);
+      if (count < need.members) return { ok: false, reason: `needs ${need.members} members (has ${count})` };
+    }
+    return { ok: true, reason: "" };
+  }
+  if (kind === "rorqual") {
+    if (!npc) {
+      const count = members(id);
+      if (count < need.members) return { ok: false, reason: `needs ${need.members} members (has ${count})` };
+      const rorqCap = Math.max(1, Math.floor(count / 20));
+      const rorqPilots = flownRorquals(id);
+      if (!rorqPilots.has(positive(pilotID)) && rorqPilots.size >= rorqCap) {
+        return { ok: false, reason: `at its rorqual limit (${rorqCap})` };
+      }
+    }
+    if (homeSecurity(id) >= 0.45) return { ok: false, reason: "needs a home in low or null security space" };
+    return { ok: true, reason: "" };
+  }
   if (!npc) {
     const count = members(id);
     if (count < need.members) return { ok: false, reason: `needs ${need.members} members (has ${count})` };
+    const limit = limitOf(id);
     const pilots = flown(id);
-    if (!pilots.has(positive(pilotID)) && pilots.size >= limitOf(id)) return { ok: false, reason: `at its capital limit (${limitOf(id)})` };
+    if (!pilots.has(positive(pilotID)) && pilots.size >= limit) {
+      return { ok: false, reason: `at its capital limit (${limit})` };
+    }
+    if (["carrier", "fax", "dread"].includes(kind) && holdsNullSov(id) && count >= 40 && limit >= 4) {
+      const { hasSuper, hasTitan } = combatFlagshipStatus(id);
+      const reservedForFlagships = (hasSuper ? 0 : 1) + (hasTitan ? 0 : 1);
+      const standardMax = Math.max(1, limit - reservedForFlagships);
+      if (!pilots.has(positive(pilotID)) && reservedForFlagships > 0 && pilots.size >= standardMax) {
+        return { ok: false, reason: `reserving ${reservedForFlagships} flagship slot(s) for supercarrier/titan` };
+      }
+    }
   }
   if (need.space === "low" && homeSecurity(id) >= 0.45) return { ok: false, reason: "needs a home in low or null security space" };
   if (need.space === "sov" && !holdsNullSov(id)) return { ok: false, reason: "needs null-sec sovereignty held by its alliance" };
@@ -269,44 +379,529 @@ function summary(corporationID) {
 
 // --------------------------------------------------------------- the fits
 
-// The best-scored catalog fit of a capital kind, with jump fuel added.
+// The best-scored catalog fit of a capital kind, normalized to pure T1 and
+// stocked with ammo, booster charges, strontium/ozone and jump isotopes.
+const EMPIRE_RACES = new Set([1, 2, 4, 8]);
+const EMPIRE_BASE_CAPITALS = Object.freeze({
+  dread: Object.freeze([19720, 19722, 19724, 19726]),   // Revelation, Naglfar, Moros, Phoenix
+  carrier: Object.freeze([23757, 23915, 24483, 23911]), // Archon, Chimera, Nidhoggur, Thanatos
+  fax: Object.freeze([37604, 37605, 37606, 37607]),     // Apostle, Minokawa, Lif, Ninazu
+  super: Object.freeze([23919, 23917, 22852, 23913]),   // Aeon, Wyvern, Hel, Nyx
+  titan: Object.freeze([11567, 3764, 23773, 671]),      // Avatar, Leviathan, Ragnarok, Erebus
+});
+const CAP_BOOSTER_CHARGE_CANDIDATES = Object.freeze([41489, 11289, 11287, 11285, 11283, 3554, 3552, 264, 263]);
+const SPECIAL_CAPITAL_ITEM_NAME = /^(Imperial Navy|Federation Navy|Republic Fleet|Caldari Navy|Ammatar Navy|Khanid Navy|Syndicate|Thukker|Sisters|Sentient|Shadow Serpentis|Dread Guristas|True Sansha|Dark Blood|Arch Angel|Guristas|Serpentis|Sansha|Blood|Angel|Domination|Shadow|Mordu|CONCORD|Corpii|Centii|Pithi|Gisti|Coreli|Corelum|Centum|Pithum|Gistum|Corpum|Centus|Pith|Gist|Corpus)\b|\b[A-EX]-Type\b|'s Modified\b|'Guise'|Abyssal|Mutated/;
+const FACTION_HULL_NAME = /\b(?:Navy|Fleet)\s+Issue\b|^Sarathiel$/i;
 const fitCache = new Map();
+let t1GroupIndexCache = { registry: null, byGroup: null };
+
+function jitaPriceOf(typeID) {
+  try {
+    const eco = deps.economy();
+    if (eco && typeof eco.getJitaReferencePrice === "function") {
+      const price = Number(eco.getJitaReferencePrice(positive(typeID)));
+      return Number.isFinite(price) && price > 0 ? price : 0;
+    }
+  } catch (_) { /* market db unavailable */ }
+  return 0;
+}
+
+function itemMetaGroupOf(typeID) {
+  const id = positive(typeID);
+  try {
+    const v = Number(deps.fitting().getTypeAttributeValue(id, "metaGroupID"));
+    if (Number.isFinite(v) && v > 0) return v;
+  } catch (_) { /* fallback */ }
+  return Number((deps.registry().resolveItemByTypeID(id) || {}).metaGroupID) || 0;
+}
+
+function itemTechLevelOf(typeID) {
+  const id = positive(typeID);
+  try {
+    const v = Number(deps.fitting().getTypeAttributeValue(id, "techLevel"));
+    if (Number.isFinite(v) && v > 0) return v;
+  } catch (_) { /* fallback */ }
+  return 1;
+}
+
+function isPureT1Item(typeID) {
+  const id = positive(typeID);
+  if (!id) return false;
+  const info = deps.registry().resolveItemByTypeID(id) || {};
+  const name = String(info.name || "");
+  if (!name || SPECIAL_CAPITAL_ITEM_NAME.test(name)) return false;
+  const mg = itemMetaGroupOf(id);
+  if (mg !== 0 && mg !== 1) return false;
+  if (itemTechLevelOf(id) > 1) return false;
+  if (/\s+II$/.test(name)) return false;
+  return true;
+}
+
+function getT1GroupIndex() {
+  const registry = deps.registry();
+  if (t1GroupIndexCache.registry === registry && t1GroupIndexCache.byGroup) {
+    return t1GroupIndexCache.byGroup;
+  }
+  const byGroup = new Map();
+  try {
+    const all = typeof registry.listItemTypes === "function" ? registry.listItemTypes() : [];
+    for (const item of all || []) {
+      if (!item || item.published === false) continue;
+      const tid = positive(item.typeID);
+      const gid = positive(item.groupID);
+      if (!tid || !gid || !isPureT1Item(tid)) continue;
+      if (!byGroup.has(gid)) byGroup.set(gid, []);
+      byGroup.get(gid).push(item);
+    }
+  } catch (_) { /* minimal mock registry */ }
+  t1GroupIndexCache = { registry, byGroup };
+  return byGroup;
+}
+
+function stripSpecialItemPrefixes(rawName) {
+  return String(rawName || "")
+    .replace(/^[A-Z][\w-]*(?:\s+[\w-]+)*'s Modified\s+/, "")
+    .replace(/^(Imperial Navy|Federation Navy|Republic Fleet|Caldari Navy|Ammatar Navy|Khanid Navy|Syndicate|Thukker|Sisters|Sentient|Shadow Serpentis|Dread Guristas|True Sansha|Dark Blood|Arch Angel|Guristas|Serpentis|Sansha|Blood|Angel|Domination|Shadow|Mordu's|CONCORD Modified|CONCORD|Corpii|Centii|Pithi|Gisti|Coreli|Corelum|Centum|Pithum|Gistum|Corpum|Centus|Pith|Gist|Corpus|Core)\s+/, "")
+    .replace(/^[A-EX]-Type\s+/, "")
+    .replace(/\s+'Guise'\s+/, " ")
+    .replace(/\bAbyssal\s+/g, "")
+    .replace(/\s+(I|II|III|IV)$/, "")
+    .trim();
+}
+
+function toCapitalT1Type(typeID) {
+  const originalID = positive(typeID);
+  if (!originalID) return 0;
+  let current = originalID;
+  try {
+    const catalog = deps.catalog();
+    if (catalog && typeof catalog.plainTypeOf === "function") {
+      const plain = positive(catalog.plainTypeOf(originalID));
+      if (plain) current = plain;
+    }
+  } catch (_) { /* keep original */ }
+  const registry = deps.registry();
+  if (isPureT1Item(current)) {
+    const curPrice = jitaPriceOf(current);
+    if (curPrice > 0 || jitaPriceOf(originalID) <= 0) return current;
+  }
+  const item = registry.resolveItemByTypeID(current) || registry.resolveItemByTypeID(originalID) || {};
+  const groupID = positive(item.groupID);
+  const base = stripSpecialItemPrefixes(item.name || "");
+  if (base && typeof registry.resolveItemByName === "function") {
+    for (const candidateName of [`${base} I`, base]) {
+      try {
+        const hit = registry.resolveItemByName(candidateName, { exactOnly: true });
+        const candID = hit && hit.success === true ? positive(hit.match && hit.match.typeID) : 0;
+        if (!candID) continue;
+        const candInfo = registry.resolveItemByTypeID(candID) || {};
+        if (groupID && positive(candInfo.groupID) !== groupID) continue;
+        if (isPureT1Item(candID)) return candID;
+      } catch (_) { /* try next */ }
+    }
+  }
+  if (groupID) {
+    const groupCandidates = getT1GroupIndex().get(groupID) || [];
+    if (groupCandidates.length) {
+      const words = base ? base.split(/\s+/) : [];
+      let best = null;
+      for (const cand of groupCandidates) {
+        const candID = positive(cand.typeID);
+        const otherWords = String(cand.name || "").replace(/\s+I$/, "").split(/\s+/);
+        let shared = 0;
+        while (shared < words.length && shared < otherWords.length &&
+          words[words.length - 1 - shared] === otherWords[otherWords.length - 1 - shared]) {
+          shared += 1;
+        }
+        const hasJita = jitaPriceOf(candID) > 0 ? 1 : 0;
+        const score = shared * 10 + (shared === otherWords.length && shared > 0 ? 5 : 0) - Math.abs(otherWords.length - shared) + hasJita * 2;
+        if (shared > 0 && (!best || score > best.score)) best = { id: candID, score };
+      }
+      if (best) return best.id;
+    }
+  }
+  return current;
+}
+
+function resolveNamedTypeID(name) {
+  try {
+    const hit = deps.registry().resolveItemByName(name, { exactOnly: true });
+    return hit && hit.success ? positive(hit.match && hit.match.typeID) : 0;
+  } catch (_) { return 0; }
+}
+
+function isAutoTargetingMissile(item) {
+  if (!item) return false;
+  const gid = positive(item.groupID);
+  if (gid === 394 || gid === 395 || gid === 396) return true;
+  return /\bAuto-Targeting\b|\bF\.O\.F\./i.test(String(item.name || ""));
+}
+
+function buildCapitalWeaponAmmo(hullTypeID, moduleTypeIDs) {
+  const out = [];
+  let fitting;
+  try { fitting = deps.fitting(); } catch (_) { return out; }
+  if (!fitting || typeof fitting.typeHasEffectName !== "function" || typeof fitting.isChargeCompatibleWithModule !== "function") {
+    return out;
+  }
+  const weapons = [...new Set((moduleTypeIDs || []).filter((id) =>
+    fitting.typeHasEffectName(id, "turretFitted") || fitting.typeHasEffectName(id, "launcherFitted"),
+  ))];
+  if (!weapons.length) return out;
+  const registry = deps.registry();
+  let allCharges = [];
+  try {
+    allCharges = (typeof registry.listItemTypes === "function" ? registry.listItemTypes() : [])
+      .filter((t) => t && t.published !== false && Number(t.categoryID) === 8 && isPureT1Item(t.typeID));
+  } catch (_) { allCharges = []; }
+  if (!allCharges.length) return out;
+  const hullCap = Number(fitting.getTypeAttributeValue(hullTypeID, "capacity")) || Number((registry.resolveItemByTypeID(hullTypeID) || {}).capacity) || 3_000;
+  const budgetPerWeapon = Math.max(50, (hullCap * 0.25) / weapons.length);
+  for (const weaponID of weapons) {
+    let compat = allCharges.filter((c) => {
+      try { return fitting.isChargeCompatibleWithModule(weaponID, positive(c.typeID)); } catch (_) { return false; }
+    });
+    if (!compat.length) continue;
+    const nonFof = compat.filter((c) => !isAutoTargetingMissile(c));
+    if (nonFof.length) compat = nonFof;
+    compat.sort((a, b) => {
+      const aJita = jitaPriceOf(a.typeID) > 0 ? 1 : 0;
+      const bJita = jitaPriceOf(b.typeID) > 0 ? 1 : 0;
+      if (aJita !== bJita) return bJita - aJita;
+      return String(a.name || "").localeCompare(String(b.name || ""));
+    });
+    const pick = compat[0];
+    const isCrystal = Number(pick.groupID) === 86;
+    const vol = Math.max(0.01, Number(pick.volume) || 1);
+    const qty = isCrystal ? Math.max(4, Math.min(16, Math.floor(budgetPerWeapon / vol))) : Math.max(20, Math.min(200, Math.floor(budgetPerWeapon / vol)));
+    out.push({ typeID: positive(pick.typeID), quantity: qty, ammunition: true });
+  }
+  return out;
+}
+
+function buildCapitalBoosterCharges(hullTypeID, moduleTypeIDs) {
+  const out = [];
+  let fitting;
+  try { fitting = deps.fitting(); } catch (_) { return out; }
+  if (!fitting) return out;
+  const registry = deps.registry();
+  const boosterCounts = new Map();
+  for (const rawID of moduleTypeIDs || []) {
+    const modID = positive(rawID);
+    if (!modID) continue;
+    const gid = positive((registry.resolveItemByTypeID(modID) || {}).groupID);
+    if (gid === 76 || gid === 1156) {
+      boosterCounts.set(modID, (boosterCounts.get(modID) || 0) + 1);
+    }
+  }
+  if (!boosterCounts.size) return out;
+  const hullCap = Number(fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(hullTypeID, "capacity")) ||
+    Number((registry.resolveItemByTypeID(hullTypeID) || {}).capacity) || 3_000;
+  const volBudgetPerBoosterType = Math.max(256, (hullCap * 0.15) / boosterCounts.size);
+  const chargeTotals = new Map();
+  for (const [modID, modCount] of boosterCounts) {
+    let picked = null;
+    for (const chargeID of CAP_BOOSTER_CHARGE_CANDIDATES) {
+      let ok = false;
+      let maxPerLoad = 0;
+      try {
+        if (typeof fitting.evaluateModuleChargeCompatibility === "function") {
+          const res = fitting.evaluateModuleChargeCompatibility(modID, chargeID);
+          ok = Boolean(res && (res.accepted === true || res.compatible === true));
+          maxPerLoad = Math.max(0, Math.trunc(Number(res && res.maximumQuantity) || 0));
+          if (ok && maxPerLoad < 1) ok = false;
+        } else if (typeof fitting.isChargeCompatibleWithModule === "function") {
+          ok = fitting.isChargeCompatibleWithModule(modID, chargeID) === true;
+          if (ok) {
+            const modCap = Number(fitting.getTypeAttributeValue && fitting.getTypeAttributeValue(modID, "capacity")) ||
+              Number((registry.resolveItemByTypeID(modID) || {}).capacity) || 0;
+            const chargeVol = Math.max(0.01, Number((registry.resolveItemByTypeID(chargeID) || {}).volume) || 0);
+            if (modCap > 0 && chargeVol > 0) {
+              maxPerLoad = Math.floor(modCap / chargeVol);
+              if (maxPerLoad < 1) ok = false;
+            } else {
+              maxPerLoad = 1;
+            }
+          }
+        }
+      } catch (_) { ok = false; }
+      if (ok && maxPerLoad >= 1) {
+        const chargeVol = Math.max(1, Number((registry.resolveItemByTypeID(chargeID) || {}).volume) || 32);
+        picked = { chargeID, maxPerLoad, chargeVol };
+        break;
+      }
+    }
+    if (!picked) continue;
+    const perBooster = Math.min(20, Math.max(1, picked.maxPerLoad * 3));
+    const maxByVol = Math.max(1, Math.floor(volBudgetPerBoosterType / picked.chargeVol));
+    const qty = Math.max(1, Math.min(perBooster * modCount, maxByVol));
+    chargeTotals.set(picked.chargeID, (chargeTotals.get(picked.chargeID) || 0) + qty);
+  }
+  for (const [typeID, quantity] of chargeTotals) {
+    out.push({ typeID, quantity });
+  }
+  return out;
+}
+
 function capitalRung(kind) {
   if (fitCache.has(kind)) return fitCache.get(kind);
   const catalog = deps.catalog();
   const index = catalog._testing.index();
+  const allowedHulls = EMPIRE_BASE_CAPITALS[kind] ? new Set(EMPIRE_BASE_CAPITALS[kind]) : null;
   let found = null;
-  let fallbackFound = null;
   for (const group of KINDS[kind].groups) {
-    for (const entry of (index.get(group) || []).slice(0, 60)) {
+    for (const entry of (index.get(group) || [])) {
+      const shipTypeID = positive(entry.shipTypeID);
+      if (allowedHulls && !allowedHulls.has(shipTypeID)) continue;
+      const hullInfo = deps.registry().resolveItemByTypeID(shipTypeID) || {};
+      const hullRace = positive(hullInfo.raceID);
+      if (!EMPIRE_RACES.has(hullRace)) continue;
+      if (FACTION_HULL_NAME.test(String(hullInfo.name || ""))) continue;
+      let plainHull = true;
+      try { if (typeof catalog._testing.plainTech === "function") plainHull = catalog._testing.plainTech(shipTypeID) === true; } catch (_) { plainHull = true; }
+      if (!plainHull) continue;
       const rung = catalog._testing.rungFor(entry.index, 5, "trade");
       if (!rung) continue;
-      const names = rung.moduleTypeIDs.map(typeName).join("|");
+      const names = (rung.moduleTypeIDs || []).map(typeName).join("|");
       const fighters = kind === "carrier" || kind === "super";
       if (!fighters && !KINDS[kind].module.test(names)) continue;
       if (fighters && !(rung.fighterTypeIDs || []).length) continue;
-      if (!fallbackFound) fallbackFound = rung;
-      // Prefer a buildable Empire hull over a faction one (Revelation Navy
-      // Issue, Molok): corporations cannot manufacture faction capitals.
-      let plainHull = false;
-      try { plainHull = catalog._testing.plainTech?.(rung.hullTypeID) === true; } catch (_) { plainHull = false; }
-      if (!plainHull) continue;
       found = rung;
       break;
     }
     if (found) break;
   }
-  found = found || fallbackFound;
   if (found) {
+    let commandBurstsKept = 0;
+    const keepModule = (tid) => {
+      const gid = positive((deps.registry().resolveItemByTypeID(tid) || {}).groupID);
+      if (gid === 1770) {
+        if (commandBurstsKept >= 1) return false;
+        commandBurstsKept += 1;
+      }
+      return true;
+    };
+    const normSlotPlan = Array.isArray(found.fitSlotPlan)
+      ? found.fitSlotPlan
+        .map((slot) => ({ ...slot, typeID: toCapitalT1Type(slot.typeID) }))
+        .filter((slot) => keepModule(slot.typeID))
+      : null;
+    const normModuleTypeIDs = normSlotPlan
+      ? normSlotPlan.map((slot) => slot.typeID)
+      : (found.moduleTypeIDs || []).map(toCapitalT1Type).filter(keepModule);
+    const normFighterTypeIDs = (found.fighterTypeIDs || []).map(toCapitalT1Type);
+    const normDroneTypeIDs = (found.droneTypeIDs || []).map(toCapitalT1Type);
     const race = positive((deps.registry().resolveItemByTypeID(positive(found.hullTypeID)) || {}).raceID);
-    const fuel = FUEL_BY_RACE[race];
-    const fuelType = fuel && (() => { try { const hit = deps.registry().resolveItemByName(fuel, { exactOnly: true }); return hit && hit.success ? positive(hit.match.typeID) : 0; } catch (_) { return 0; } })();
-    found = Object.freeze({ ...found, capital: kind, maxSiteDifficulty: 5, tier: 5,
-      fitCargoPlan: [...found.fitCargoPlan, ...(fuelType ? [{ typeID: fuelType, quantity: 6_000 }] : [])],
-      name: `${found.name.split(" (")[0]} (${kind}, corp capital)` });
+    const fuelName = FUEL_BY_RACE[race];
+    const fuelType = fuelName ? resolveNamedTypeID(fuelName) : 0;
+    const cleanCargo = [];
+    const weaponAmmo = buildCapitalWeaponAmmo(positive(found.hullTypeID), normModuleTypeIDs);
+    for (const ammo of weaponAmmo) cleanCargo.push(ammo);
+    const boosterCharges = buildCapitalBoosterCharges(positive(found.hullTypeID), normModuleTypeIDs);
+    for (const charge of boosterCharges) cleanCargo.push(charge);
+    if (kind === "dread" || kind === "fax") {
+      const strontType = resolveNamedTypeID("Strontium Clathrates");
+      if (strontType) cleanCargo.push({ typeID: strontType, quantity: 1_000 });
+    }
+    if (kind === "titan") {
+      const strontType = resolveNamedTypeID("Strontium Clathrates");
+      if (strontType) cleanCargo.push({ typeID: strontType, quantity: 1_500 });
+      const ozoneType = resolveNamedTypeID("Liquid Ozone");
+      if (ozoneType) cleanCargo.push({ typeID: ozoneType, quantity: 1_000 });
+    }
+    // Keep jump fuel isotopes last so advanceCapital's fitCargoPlan.slice(-1)[0]
+    // fuel lookup resolves the exact racial isotope typeID.
+    if (fuelType) cleanCargo.push({ typeID: fuelType, quantity: kind === "titan" ? 100_000 : 6_000 });
+    found = Object.freeze({
+      ...found,
+      capital: kind,
+      maxSiteDifficulty: 5,
+      tier: 5,
+      moduleTypeIDs: Object.freeze(normModuleTypeIDs),
+      ...(normSlotPlan ? { fitSlotPlan: Object.freeze(normSlotPlan) } : {}),
+      fighterTypeIDs: Object.freeze(normFighterTypeIDs),
+      droneTypeIDs: Object.freeze(normDroneTypeIDs),
+      cargoTypeIDs: Object.freeze([]),
+      fitCargoPlan: Object.freeze(cleanCargo),
+      name: `${found.name.split(" (")[0]} (${kind}, corp capital)`,
+    });
   }
   fitCache.set(kind, found);
   return found;
+}
+
+// ----------------------------------------------------------------- staging
+
+const SUPER_CAPITAL_KINDS = new Set(["super", "titan"]);
+const SUPER_CAPITAL_GROUPS = new Set([30, 659]);
+const XL_STAGING_TYPES = new Set([35834, 40340]); // Keepstar, Palatine Keepstar
+const LARGE_OR_XL_STAGING_TYPES = new Set([35833, 35834, 35827, 40340, 47512, 47513, 47514, 47515, 47516]); // Fortizar, Keepstar, Sotiyo, Faction Fortizars (incl. 'Prometheus' Fortizar, excl. Azbel one-way)
+
+function capitalPartCounts(rung) {
+  const counts = new Map();
+  for (const typeID of [
+    ...(rung.moduleTypeIDs || []),
+    ...(rung.droneTypeIDs || []),
+    ...(rung.fighterTypeIDs || []),
+    ...(rung.cargoTypeIDs || []),
+  ]) {
+    const id = positive(typeID);
+    if (id) counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  for (const entry of rung.fitCargoPlan || []) {
+    const id = positive(entry && entry.typeID);
+    const qty = Math.max(0, Math.trunc(Number(entry && entry.quantity) || 0));
+    if (id && qty > 0) counts.set(id, (counts.get(id) || 0) + qty);
+  }
+  return counts;
+}
+
+function allStructuresReadOnly() {
+  try {
+    const st = deps.structures();
+    if (!st) return [];
+    if (typeof st.peekStructures === "function") return st.peekStructures() || [];
+    if (typeof st.listStructures === "function") return st.listStructures() || [];
+  } catch (_) { /* unavailable */ }
+  return [];
+}
+
+function isOwnedByCorpOrAlliance(structure, corporationID, allianceID) {
+  const ownerCorp = positive(structure && (structure.ownerCorpID || structure.ownerID));
+  if (!ownerCorp) return false;
+  if (ownerCorp === corporationID) return true;
+  if (!allianceID) return false;
+  return positive(structure.allianceID) === allianceID || allianceOf(ownerCorp) === allianceID;
+}
+
+function isStructureOnlineDockable(structure) {
+  if (!structure || structure.destroyedAt || structure.unanchoring || structure.dockable === false) return false;
+  try {
+    const st = deps.structures();
+    if (st && typeof st.isDockingServiceOnline === "function") {
+      return st.isDockingServiceOnline(structure) === true;
+    }
+  } catch (_) { /* fall through */ }
+  return Number(structure.state) >= 100;
+}
+
+function canStructureDockCapital(structure, hullTypeID, kind) {
+  if (!isStructureOnlineDockable(structure)) return false;
+  const sysID = positive(structure.solarSystemID || structure.systemID);
+  if (!sysID || securityOf(sysID) >= 0.45) return false;
+  const shipID = positive(hullTypeID);
+  const groupID = shipID ? positive((deps.registry().resolveItemByTypeID(shipID) || {}).groupID) : 0;
+  const isSuper = SUPER_CAPITAL_KINDS.has(kind) || SUPER_CAPITAL_GROUPS.has(groupID);
+  const stType = positive(structure.typeID);
+  try {
+    const st = deps.structures();
+    if (st && shipID > 0) {
+      if (typeof st.hasStructureOneWayUndockRestriction === "function") {
+        if (st.hasStructureOneWayUndockRestriction(structure, shipID) === true) return false;
+      } else if (stType === 35825 || stType === 35826 || (isSuper && stType === 35827)) {
+        return false;
+      }
+      if (typeof st.canShipTypeDockAtStructure === "function") {
+        const res = st.canShipTypeDockAtStructure(shipID, structure);
+        if (typeof res === "boolean") return res;
+        if (res && typeof res === "object") {
+          if (res.success !== true) return false;
+          if (res.data && res.data.oneWayUndock === true) return false;
+          return true;
+        }
+      }
+    }
+  } catch (_) { /* fallback by structure typeID */ }
+  if (isSuper) return XL_STAGING_TYPES.has(stType);
+  if (stType === 35836) return groupID === 883;
+  return LARGE_OR_XL_STAGING_TYPES.has(stType);
+}
+
+function findOwnedCapitalStructure(corporationID, hullTypeID, kind) {
+  const id = positive(corporationID);
+  const allianceID = allianceOf(id);
+  const homeSys = homeSystem(id);
+  const matches = allStructuresReadOnly()
+    .filter((s) => isOwnedByCorpOrAlliance(s, id, allianceID) && canStructureDockCapital(s, hullTypeID, kind))
+    .sort((a, b) => {
+      const aHome = positive(a.solarSystemID) === homeSys ? 0 : 1;
+      const bHome = positive(b.solarSystemID) === homeSys ? 0 : 1;
+      const aOwn = positive(a.ownerCorpID || a.ownerID) === id ? 0 : 1;
+      const bOwn = positive(b.ownerCorpID || b.ownerID) === id ? 0 : 1;
+      return aHome - bHome || aOwn - bOwn || positive(a.structureID || a.itemID) - positive(b.structureID || b.itemID);
+    });
+  return matches.length ? positive(matches[0].structureID || matches[0].itemID) : 0;
+}
+
+function lowNullNeighbours(systemID) {
+  const out = [];
+  const world = deps.world();
+  try {
+    for (const gate of (world.getStargatesForSystem && world.getStargatesForSystem(systemID)) || []) {
+      const dest = world.getStargateByID ? world.getStargateByID(gate.destinationID) : null;
+      const next = positive(gate.destinationSolarSystemID) || positive(dest && dest.solarSystemID);
+      if (next && next < 31_000_000 && securityOf(next) < 0.45) out.push(next);
+    }
+  } catch (_) { /* no gates */ }
+  return out;
+}
+
+function firstLowNullNpcStationInSystem(systemID) {
+  if (!systemID || securityOf(systemID) >= 0.45) return 0;
+  try {
+    const stations = deps.world().getStationsForSystem(systemID) || [];
+    for (const station of stations) {
+      const sid = positive(station && (station.stationID || station.itemID));
+      if (sid) return sid;
+    }
+  } catch (_) { /* none */ }
+  return 0;
+}
+
+function findCapitalStagingLocation(corporationID, hullTypeID, kind) {
+  const id = positive(corporationID);
+  if (!id) return 0;
+  const isSuper = SUPER_CAPITAL_KINDS.has(kind) ||
+    SUPER_CAPITAL_GROUPS.has(positive((deps.registry().resolveItemByTypeID(positive(hullTypeID)) || {}).groupID));
+  const structureID = findOwnedCapitalStructure(id, hullTypeID, kind);
+  if (structureID) return structureID;
+  // Supercarriers & Titans may only dock at an owned/allied Keepstar.
+  if (isSuper) return 0;
+  const homeSys = homeSystem(id);
+  if (!homeSys || securityOf(homeSys) >= 0.45) return 0;
+  const visited = new Set([homeSys]);
+  let frontier = [homeSys];
+  for (let hop = 0; hop <= 24 && frontier.length; hop += 1) {
+    for (const sysID of frontier) {
+      const stationID = firstLowNullNpcStationInSystem(sysID);
+      if (stationID) return stationID;
+    }
+    const next = [];
+    for (const sysID of frontier) {
+      for (const n of lowNullNeighbours(sysID)) {
+        if (!visited.has(n)) {
+          visited.add(n);
+          next.push(n);
+        }
+      }
+    }
+    frontier = next;
+  }
+  try {
+    const world = deps.world();
+    const homeRec = world.getSolarSystemByID ? world.getSolarSystemByID(homeSys) : null;
+    const regionID = positive(homeRec && homeRec.regionID);
+    if (regionID && typeof world.getSolarSystems === "function") {
+      for (const sys of world.getSolarSystems() || []) {
+        const sid = positive(sys && sys.solarSystemID);
+        if (!sid || sid >= 31_000_000 || positive(sys.regionID) !== regionID) continue;
+        if (!(Number(sys.security) < 0.45)) continue;
+        const stationID = firstLowNullNpcStationInSystem(sid);
+        if (stationID) return stationID;
+      }
+    }
+  } catch (_) { /* none */ }
+  return 0;
 }
 
 // ----------------------------------------------------------------- buying
@@ -363,14 +958,24 @@ function buyCapitals(roster, now = Date.now()) {
       }
       const rung = capitalRung(kind);
       if (!rung) continue;
+      if (SUPER_CAPITAL_KINDS.has(kind) && !findOwnedCapitalStructure(corporationID, rung.hullTypeID, kind)) continue;
       const price = Number(deps.gm().costOf(rung)) || 0;
       const balance = corpBalance(corporationID);
       if (!(price > 0) || balance * (1 - RESERVE) < price * 3) continue;
+      const activeCapPilots = new Set(entry.capitals.filter((c) => !c.lostAt).map((c) => positive(c.pilotID)));
       const pilot = pilots.find((bot) => {
         try {
+          const pid = positive(bot && bot.characterID);
+          if (!pid || activeCapPilots.has(pid)) return false;
+          if (bot.status === "paused" || bot.autonomyPaused === true) return false;
+          if (isCapitalType(readCharacter(pid).shipTypeID)) return false;
           const ops = deps.operations();
-          const busy = typeof ops.hasActiveOperation === "function" ? ops.hasActiveOperation(bot.characterID) : Boolean(ops.getOperation(bot.characterID));
-          return !busy && ops._testing.canUseRung(bot, rung);
+          const busy = typeof ops.hasActiveOperation === "function" ? ops.hasActiveOperation(pid) : Boolean(ops.getOperation(pid));
+          if (busy) return false;
+          const canUse = typeof ops.canUseRung === "function"
+            ? ops.canUseRung(bot, rung)
+            : (ops._testing && typeof ops._testing.canUseRung === "function" ? ops._testing.canUseRung(bot, rung) : false);
+          return Boolean(canUse);
         } catch (_) { return false; }
       });
       if (!pilot) continue;
@@ -398,6 +1003,11 @@ function buyCapitals(roster, now = Date.now()) {
           try { deps.catalog().remember(pilot, "security", rung); } catch (_) { /* recognised later */ }
           save();
         })().catch(() => {});
+        owned.set(kind, (owned.get(kind) || 0) + 1);
+        if (kind === "titan") {
+          const alliance = allianceOf(corporationID);
+          if (alliance) titansByAlliance.set(alliance, (titansByAlliance.get(alliance) || 0) + 1);
+        }
         bought += 1;
         continue;
       }
@@ -419,6 +1029,11 @@ function buyCapitals(roster, now = Date.now()) {
       }
       entry.capitals.push({ pilotID: positive(pilot.characterID), kind, hullTypeID: positive(rung.hullTypeID), at: now });
       flownCache.delete(positive(corporationID));
+      owned.set(kind, (owned.get(kind) || 0) + 1);
+      if (kind === "titan") {
+        const alliance = allianceOf(corporationID);
+        if (alliance) titansByAlliance.set(alliance, (titansByAlliance.get(alliance) || 0) + 1);
+      }
       try { deps.catalog().remember(pilot, "security", rung); } catch (_) { /* recognised later */ }
       save();
       bought += 1;
@@ -460,81 +1075,255 @@ function commit(corporationID, systemID, purpose, strength = {}) {
   const entry = corpEntry(corporationID);
   const ready = entry.capitals.filter((cap) => !cap.lostAt);
   if (!ready.length) return false;
+  const targetSystemID = positive(systemID);
+  const ops = deps.operations();
   const existing = commits.get(corporationID);
-  if (existing && existing.until > Date.now() && existing.systemID === positive(systemID)) return true;
-  commits.set(corporationID, { systemID: positive(systemID), purpose, until: Date.now() + 30 * 60_000 });
+  if (existing && existing.until > Date.now() && existing.systemID === targetSystemID) {
+    const needCyno = ready.some((cap) => {
+      const rec = readCharacter(cap.pilotID);
+      if (positive(rec.shipTypeID) !== cap.hullTypeID) return false;
+      const curSys = positive(rec.solarSystemID);
+      return curSys !== targetSystemID;
+    });
+    if (needCyno) requestCyno(corporationID, targetSystemID);
+    return true;
+  }
+  const distBySys = new Map();
+  const distanceOfSys = (curSys) => {
+    if (!curSys || !targetSystemID) return Infinity;
+    if (curSys === targetSystemID) return 0;
+    if (distBySys.has(curSys)) return distBySys.get(curSys);
+    const d = jumpsBetween(curSys, targetSystemID, 32);
+    distBySys.set(curSys, d);
+    return d;
+  };
+  const rankedReady = ready
+    .map((cap) => ({
+      cap,
+      dist: distanceOfSys(positive(readCharacter(cap.pilotID).solarSystemID)),
+      pilotID: positive(cap.pilotID),
+    }))
+    .sort((a, b) => a.dist - b.dist || a.pilotID - b.pilotID)
+    .map((entry) => entry.cap);
+  commits.set(corporationID, { systemID: targetSystemID, purpose, until: Date.now() + 30 * 60_000 });
   let sent = 0;
-  for (const cap of ready) {
+  let anyOutsideSystem = false;
+  for (const cap of rankedReady) {
     const bot = deps.bots().getBotByCharacterID(cap.pilotID);
     if (!bot) continue;
     const record = readCharacter(cap.pilotID);
     if (positive(record.shipTypeID) !== cap.hullTypeID) continue;
-    const job = deps.operations().getOperation(cap.pilotID);
-    if (job && job.kind === "capital" && ["active", "holding"].includes(job.status)) continue;
-    try { if (job) deps.operations().stopOperation(bot.characterName); } catch (_) { /* idle */ }
-    const started = deps.operations().startCapital(bot.characterName, positive(systemID), purpose, cap.kind);
-    if (started && started.success) sent += 1;
+    const job = typeof ops.peekOperation === "function" ? ops.peekOperation(cap.pilotID) : ops.getOperation(cap.pilotID);
+    if (job && job.kind === "capital" && ["active", "holding"].includes(job.status)) {
+      if (positive(record.solarSystemID) !== targetSystemID) anyOutsideSystem = true;
+      continue;
+    }
+    try {
+      if (job && ["active", "holding"].includes(job.status)) {
+        if (typeof ops.preemptOperationForQrf === "function") {
+          ops.preemptOperationForQrf(bot.characterID, "capital QRF commitment");
+        } else if (typeof ops.stopOperation === "function") {
+          ops.stopOperation(bot.characterName);
+        }
+      }
+    } catch (_) { /* idle */ }
+    const started = ops.startCapital(bot.characterName, targetSystemID, purpose, cap.kind);
+    if (started && started.success) {
+      sent += 1;
+      if (positive(record.solarSystemID) !== targetSystemID) anyOutsideSystem = true;
+    }
   }
-  if (sent) requestCyno(corporationID, positive(systemID));
+  if (anyOutsideSystem) requestCyno(corporationID, targetSystemID);
   return sent > 0;
 }
 
-// A corp cyno pilot (any security or piracy pilot with a cyno fit) lights in
-// the target system.
-function requestCyno(corporationID, systemID) {
+const FORCE_RECON_CYNO_HULLS = Object.freeze(["Arazu", "Rapier", "Falcon", "Pilgrim"]);
+const CYNO_GENERATOR_TYPE_ID = 21096;        // Cynosural Field Generator I
+const COVERT_CYNO_GENERATOR_TYPE_ID = 28646; // Covert Cynosural Field Generator I
+
+function jumpsBetween(fromSystemID, toSystemID, limit = 16) {
+  const from = positive(fromSystemID);
+  const to = positive(toSystemID);
+  if (!from || !to) return Infinity;
+  if (from === to) return 0;
+  try {
+    const qt = require("./playerBotQuietTravelRuntime");
+    const neighbours = qt && qt._testing && typeof qt._testing.neighbours === "function" ? qt._testing.neighbours : null;
+    if (!neighbours) return Infinity;
+    let frontier = [from];
+    const seen = new Set(frontier);
+    for (let hop = 1; hop <= limit && frontier.length; hop += 1) {
+      const next = [];
+      for (const id of frontier) {
+        for (const other of neighbours(id) || []) {
+          const oid = positive(other);
+          if (oid === to) return hop;
+          if (oid && !seen.has(oid)) { seen.add(oid); next.push(oid); }
+        }
+      }
+      frontier = next;
+    }
+  } catch (_) { /* optional quietTravel graph */ }
+  return Infinity;
+}
+
+const CYNO_NEGATIVE_COOLDOWN_MS = 60_000;
+const cynoNegativeCooldown = new Map(); // `${corporationID}:${targetSys}:${covert ? 1 : 0}` -> untilMs
+
+// A corp cyno pilot (any security or piracy pilot with a matching cyno fit)
+// lights in the target system. Pass { covert: true } for Black Ops Covert
+// Jump Portal bridges (which require Covert Cynosural Field Generator I).
+function requestCyno(corporationID, systemID, options = {}) {
+  const covert = Boolean(options && options.covert === true);
+  const targetSys = positive(systemID);
+  const now = Date.now();
   const current = cynos.get(corporationID);
-  if (current && current.systemID === systemID && Date.now() - current.litAt < CYNO_STAY_MS) return true;
+  if (current && current.systemID === targetSys && Boolean(current.covert) === covert &&
+      now - Number(current.litAt || 0) < CYNO_STAY_MS) {
+    return true;
+  }
+  const negKey = `${corporationID}:${targetSys}:${covert ? 1 : 0}`;
+  if (Number(cynoNegativeCooldown.get(negKey) || 0) > now) {
+    return false;
+  }
   const roster = (() => { const runtime = deps.bots(); return typeof runtime.getPlanningRoster === "function" ? runtime.getPlanningRoster() : runtime.listBots(); })();
-  const pilot = roster.find((bot) => positive(bot.corporationID) === corporationID && ["security", "piracy"].includes(bot.specialty) &&
-    !deps.operations().getOperation(bot.characterID) && hasCynoFit(bot));
+  const ops = deps.operations();
+  const isBusyOp = (charID) => {
+    if (typeof ops.hasActiveOperation === "function") return ops.hasActiveOperation(charID) === true;
+    const op = typeof ops.peekOperation === "function" ? ops.peekOperation(charID) : ops.getOperation(charID);
+    return Boolean(op && ["active", "holding"].includes(op.status));
+  };
+  const isPreemptibleForCyno = (charID) => {
+    const op = typeof ops.peekOperation === "function" ? ops.peekOperation(charID) : ops.getOperation(charID);
+    if (!op || !["active", "holding"].includes(op.status) || op.pending) return false;
+    if (op.kind === "combat" && !positive(op.defensiveTargetID)) return true;
+    if (op.kind === "fleet-duty" || op.kind === "relocate") return true;
+    if (op.kind === "upgrade" && !op.resumeCombat && !op.capital && op.stage !== "delivering") return true;
+    return false;
+  };
+  const cynoCandidates = roster.filter((bot) => positive(bot.corporationID) === corporationID &&
+    ["security", "piracy"].includes(bot.specialty) && bot.status !== "paused" && bot.autonomyPaused !== true &&
+    hasCynoFit(bot, { covert }));
+  const distBySys = new Map();
+  const jumpsToTarget = (sysID) => {
+    const s = positive(sysID);
+    if (!s || !targetSys) return Infinity;
+    if (s === targetSys) return 0;
+    if (distBySys.has(s)) return distBySys.get(s);
+    const d = jumpsBetween(s, targetSys, 16);
+    distBySys.set(s, d);
+    return d;
+  };
+  const rankCandidates = (list) => list
+    .map((bot) => {
+      const rec = readCharacter(bot.characterID);
+      const isRecon = positive((deps.registry().resolveItemByTypeID(positive(rec.shipTypeID)) || {}).groupID) === 833 ? 1 : 0;
+      const dist = jumpsToTarget(rec.solarSystemID);
+      return { bot, isRecon, dist, id: positive(bot.characterID) };
+    })
+    .sort((a, b) => (b.isRecon - a.isRecon) || (a.dist - b.dist) || (a.id - b.id))
+    .map((entry) => entry.bot);
+  const idleCyno = rankCandidates(cynoCandidates.filter((bot) => !isBusyOp(bot.characterID)));
+  let pilot = idleCyno[0] || null;
+  if (!pilot && typeof ops.preemptOperationForQrf === "function") {
+    const preemptible = rankCandidates(cynoCandidates.filter((bot) => isPreemptibleForCyno(bot.characterID)));
+    for (const candidate of preemptible) {
+      try {
+        const res = ops.preemptOperationForQrf(candidate.characterID, `cyno dispatch to ${targetSys}`);
+        if (res && res.preempted) { pilot = candidate; break; }
+      } catch (_) { /* try next */ }
+    }
+  }
   if (!pilot) {
-    // No cyno pilot yet: the corporation outfits one for next time.
-    const candidate = roster.find((bot) => positive(bot.corporationID) === corporationID && ["security", "piracy"].includes(bot.specialty) &&
-      !deps.operations().getOperation(bot.characterID));
-    const rung = cynoRung();
-    if (candidate && rung) {
-      try { deps.operations().startShipUpgrade(candidate.characterName, "security", { rung: { ...rung, minBalance: 2_000_000 }, autonomous: true }); } catch (_) { /* next commit */ }
+    cynoNegativeCooldown.set(negKey, now + CYNO_NEGATIVE_COOLDOWN_MS);
+    if (cynoNegativeCooldown.size > 1024) {
+      cynoNegativeCooldown.delete(cynoNegativeCooldown.keys().next().value);
+    }
+    // No matching cyno pilot yet: the corporation outfits an eligible pilot for next time.
+    const rung = cynoRung({ covert });
+    if (rung) {
+      const idleCombat = roster.filter((bot) => positive(bot.corporationID) === corporationID && ["security", "piracy"].includes(bot.specialty) &&
+        bot.status !== "paused" && bot.autonomyPaused !== true && !isBusyOp(bot.characterID));
+      const canUse = typeof ops.canUseRung === "function"
+        ? (bot) => { try { return ops.canUseRung(bot, rung) === true; } catch (_) { return false; } }
+        : ops._testing && typeof ops._testing.canUseRung === "function"
+          ? (bot) => { try { return ops._testing.canUseRung(bot, rung) === true; } catch (_) { return false; } }
+          : null;
+      const candidate = (canUse ? idleCombat.find(canUse) : null) || idleCombat[0] || null;
+      if (candidate) {
+        try { ops.startShipUpgrade(candidate.characterName, "security", { rung: { ...rung, minBalance: 2_000_000 }, autonomous: true }); } catch (_) { /* next commit */ }
+      }
     }
     return false;
   }
-  const started = deps.operations().startCyno(pilot.characterName, systemID);
-  if (started && started.success) cynos.set(corporationID, { pilotID: positive(pilot.characterID), systemID, litAt: 0 });
+  cynoNegativeCooldown.delete(negKey);
+  const started = ops.startCyno(pilot.characterName, targetSys);
+  if (started && started.success) cynos.set(corporationID, { pilotID: positive(pilot.characterID), systemID: targetSys, litAt: 0, covert });
   return Boolean(started && started.success);
 }
 
 let cynoFit = null;
-function cynoRung() {
-  if (cynoFit) return cynoFit;
+let covertCynoFit = null;
+function cynoRung(options = {}) {
+  const covert = Boolean(options && options.covert === true);
+  if (covert ? covertCynoFit : cynoFit) return covert ? covertCynoFit : cynoFit;
   const id = (name) => { try { const hit = deps.registry().resolveItemByName(name, { exactOnly: true }); return hit && hit.success ? positive(hit.match.typeID) : 0; } catch (_) { return 0; } };
-  // A Venture with an Industrial Cynosural Field Generator: the frigate
-  // generator fits only Force Recon/Black Ops/HIC hulls, and a frigate
-  // cannot carry enough ozone for a beacon.
-  const hull = id("Venture");
-  const generator = id("Industrial Cynosural Field Generator");
+  // Force Recon ships (group 833: Arazu, Rapier, Falcon, Pilgrim) fit both
+  // Cynosural Field Generator I (21096, usable by all combat capitals, Titan
+  // portals, Black Ops, JFs & Rorquals) and Covert Cynosural Field Generator I
+  // (28646, required by Black Ops Covert Jump Portal Generator I), with an
+  // -80% cyno ozone consumption bonus so 1,000 Liquid Ozone fuels 4+ cynos.
+  let hull = 0;
+  let hullName = "";
+  for (const candidateName of FORCE_RECON_CYNO_HULLS) {
+    const foundID = id(candidateName);
+    if (foundID) { hull = foundID; hullName = candidateName; break; }
+  }
+  const generatorName = covert ? "Covert Cynosural Field Generator I" : "Cynosural Field Generator I";
+  const generator = id(generatorName) || (covert ? COVERT_CYNO_GENERATOR_TYPE_ID : CYNO_GENERATOR_TYPE_ID);
   const ozone = id("Liquid Ozone");
   if (!hull || !generator) return null;
   const cargohold = id("Expanded Cargohold I");
-  const rig = id("Small Cargohold Optimization I");
+  const rig = id("Medium Cargohold Optimization I");
   const fitSlotPlan = [
     [cargohold, 11, "low"],
-    [id("1MN Afterburner I"), 19, "med"],
+    [cargohold, 12, "low"],
+    [id("Damage Control I"), 13, "low"],
+    [id("10MN Afterburner I"), 19, "med"],
     [id("Medium Shield Extender I"), 20, "med"],
     [id("Multispectrum Shield Hardener I"), 21, "med"],
     [generator, 27, "high"],
-    [rig, 92, "rig"], [rig, 93, "rig"], [rig, 94, "rig"],
+    [rig, 92, "rig"], [rig, 93, "rig"],
   ].filter(([typeID]) => typeID > 0).map(([typeID, flagID, family]) => ({ typeID, flagID, family }));
-  cynoFit = Object.freeze({ name: "Venture (cyno industrial)", hullTypeID: hull,
-    moduleTypeIDs: fitSlotPlan.map((slot) => slot.typeID), droneTypeIDs: [],
-    cargoTypeIDs: [], fitSlotPlan,
-    fitCargoPlan: ozone ? [{ typeID: ozone, quantity: 200 }] : [], maxSiteDifficulty: 1 });
-  return cynoFit;
+  const built = Object.freeze({
+    name: `${hullName} (${covert ? "covert cyno" : "cyno"})`,
+    hullTypeID: hull,
+    moduleTypeIDs: fitSlotPlan.map((slot) => slot.typeID),
+    droneTypeIDs: [],
+    cargoTypeIDs: [],
+    fitSlotPlan,
+    fitCargoPlan: ozone ? [{ typeID: ozone, quantity: 1_000 }] : [],
+    maxSiteDifficulty: 1,
+    ...(covert ? { covertCyno: true } : {}),
+  });
+  if (covert) covertCynoFit = built;
+  else cynoFit = built;
+  return built;
 }
 
-function hasCynoFit(bot) {
+function hasCynoFit(bot, options = {}) {
+  const covert = Boolean(options && options.covert === true);
   const shipID = positive(readCharacter(bot.characterID).shipID);
   if (!shipID) return false;
   try {
-    return (deps.fitting().getFittedModuleItems(positive(bot.characterID), shipID) || []).some((item) => /Cynosural Field Generator/.test(typeName(item.typeID)));
+    return (deps.fitting().getFittedModuleItems(positive(bot.characterID), shipID) || []).some((item) => {
+      const tid = positive(item && item.typeID);
+      const name = typeName(tid);
+      if (covert) {
+        return tid === COVERT_CYNO_GENERATOR_TYPE_ID || /^Covert Cynosural Field Generator/i.test(name);
+      }
+      return tid === CYNO_GENERATOR_TYPE_ID || /^Cynosural Field Generator/i.test(name);
+    });
   } catch (_) { return false; }
 }
 
@@ -752,8 +1541,11 @@ async function advanceCyno(operation, bot, kit) {
   if (!attached || !attached.entity) return { delayMs: 5_000 };
   // Cyno pilot must be in a fleet before lighting so cynosuralField registers a fleet beacon.
   ensureFleet(bot, bot.characterID);
-  if (activateByName(bot, attached, /Cynosural Field Generator/)) {
-    const cyno = cynos.get(corporationID) || { pilotID: positive(bot.characterID), systemID: goal };
+  const existingCyno = cynos.get(corporationID);
+  const wantCovert = Boolean(operation.covertCyno === true || (existingCyno && existingCyno.covert === true && positive(existingCyno.pilotID) === positive(bot.characterID)));
+  const cynoPattern = wantCovert ? /^Covert Cynosural Field Generator/i : /^Cynosural Field Generator/i;
+  if (activateByName(bot, attached, cynoPattern)) {
+    const cyno = existingCyno || { pilotID: positive(bot.characterID), systemID: goal, covert: wantCovert };
     if (!cyno.litAt) {
       cyno.litAt = Date.now();
       cynos.set(corporationID, cyno);
@@ -813,6 +1605,14 @@ module.exports = {
   advanceCapital,
   advanceCyno,
   allowed,
+  homeSystem,
+  homeSecurity,
+  holdsNullSov,
+  members,
+  findCapitalStagingLocation,
+  canStructureDockCapital,
+  toCapitalT1Type,
+  capitalPartCounts,
   bridgeGang,
   buyCapitals,
   capitalRung,
@@ -829,5 +1629,39 @@ module.exports = {
   status,
   summary,
   NEEDS,
-  _testing: { deps, commits, cynos, fight, kindOfHull, members, holdsNullSov, homeSecurity, flown, reset() { registry = { corps: {}, lastBuyAt: 0 }; commits.clear(); cynos.clear(); fitCache.clear(); rosterCache = { at: 0, bots: [] }; lastRatAt = 0; flownCache.clear(); } },
+  _testing: {
+    deps,
+    commits,
+    cynos,
+    cynoNegativeCooldown,
+    fight,
+    kindOfHull,
+    members,
+    holdsNullSov,
+    homeSystem,
+    homeSecurity,
+    flown,
+    flownRorquals,
+    findCapitalStagingLocation,
+    canStructureDockCapital,
+    toCapitalT1Type,
+    capitalPartCounts,
+    buildCapitalWeaponAmmo,
+    buildCapitalBoosterCharges,
+    hasCynoFit,
+    EMPIRE_BASE_CAPITALS,
+    reset() {
+      registry = { corps: {}, lastBuyAt: 0 };
+      commits.clear();
+      cynos.clear();
+      cynoNegativeCooldown.clear();
+      fitCache.clear();
+      cynoFit = null;
+      covertCynoFit = null;
+      rosterCache = { at: 0, bots: [] };
+      lastRatAt = 0;
+      flownCache.clear();
+      t1GroupIndexCache = { registry: null, byGroup: null };
+    },
+  },
 };

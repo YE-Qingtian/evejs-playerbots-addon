@@ -44,11 +44,13 @@ test("a miner with its guard out on grid does not call for help; one on its own 
   } finally { d.fleet = saved; }
 });
 
-test("achievements are off by default: recorders become no-ops, helpers stay", () => {
+test("achievements are off for bots by default (preserving humans) and all-off when configured", () => {
   const off = require(`${root}playerBotAchievementsOff`);
   off._testing.reset();
   const previous = process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS;
+  const prevHumans = process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS_DISABLE_HUMANS;
   delete process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS;
+  delete process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS_DISABLE_HUMANS;
   let calls = 0;
   const runtime = {
     recordMining: () => { calls += 1; return { success: true, data: { changed: true } }; },
@@ -57,17 +59,36 @@ test("achievements are off by default: recorders become no-ops, helpers stay", (
     snapshotFactionWarfareWinner: (record) => record,
     METHOD_IDS: {},
   };
-  const result = off.install({ runtime, force: true });
+  const botRuntime = { isBotCharacterID: (id) => Number(id) === 100 };
+  const result = off.install({ runtime, botRuntime, force: true });
   assert.deepEqual([...result.replaced].sort(), ["reconcileFactionWarfareKills", "recordMining"]);
-  assert.equal(runtime.recordMining(1, 2, 3, 4).data.changed, false);
-  runtime.reconcileFactionWarfareKills();
+  assert.equal(runtime.recordMining(100, 2, 3, 4).data.changed, false);
   assert.equal(calls, 0);
+  assert.equal(runtime.recordMining(1, 2, 3, 4).data.changed, true);
+  assert.equal(calls, 1);
   assert.equal(runtime.areFactionWarfareEnemies(1, 2), true);
+  // Explicit all-off mode disables human achievements too.
+  process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS_DISABLE_HUMANS = "1";
+  off._testing.reset();
+  calls = 0;
+  const allOffRuntime = {
+    recordMining: () => { calls += 1; return { success: true, data: { changed: true } }; },
+    reconcileFactionWarfareKills: () => { calls += 1; },
+    areFactionWarfareEnemies: () => true,
+    snapshotFactionWarfareWinner: (record) => record,
+    METHOD_IDS: {},
+  };
+  off.install({ runtime: allOffRuntime, botRuntime, force: true });
+  assert.equal(allOffRuntime.recordMining(1, 2, 3, 4).data.changed, false);
+  allOffRuntime.reconcileFactionWarfareKills();
+  assert.equal(calls, 0);
   assert.equal(process.env.ELYSIAN_EVE_NATIVE_ACHIEVEMENTS_ENABLED, "false");
+  delete process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS_DISABLE_HUMANS;
   process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS = "1";
   off._testing.reset();
   assert.equal(off.install({ runtime: {}, force: true }).installed, false);
   if (previous === undefined) delete process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS; else process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS = previous;
+  if (prevHumans === undefined) delete process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS_DISABLE_HUMANS; else process.env.EVEJS_PLAYER_BOTS_ACHIEVEMENTS_DISABLE_HUMANS = prevHumans;
   delete process.env.ELYSIAN_EVE_NATIVE_ACHIEVEMENTS_ENABLED;
 });
 

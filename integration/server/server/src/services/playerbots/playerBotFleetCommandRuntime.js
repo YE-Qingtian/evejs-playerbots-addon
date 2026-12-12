@@ -517,10 +517,10 @@ function liveGuardFor(characterID) {
     const commanderID = enrolled.get(id) || (botFleetForCommander(id) ? id : 0);
     const entry = commanderID ? botFleetForCommander(commanderID) : null;
     if (!entry) return 0;
-    const here = deps.characters().getCharacterRecord(id) || {};
+    const here = readCharacter(id);
     for (const guardID of entry.guardIDs || []) {
       if (guardID === id) continue;
-      const guard = deps.characters().getCharacterRecord(guardID) || {};
+      const guard = readCharacter(guardID);
       if (positive(guard.solarSystemID) !== positive(here.solarSystemID)) continue;
       if (positive(guard.stationID || guard.structureID) || positive(guard.shipTypeID) === 670) continue;
       if (!onSameGrid(id, guardID)) continue;
@@ -760,7 +760,7 @@ function guardRecruit(corporationID, systemID, taken) {
     const id = positive(bot.characterID);
     if (taken.has(id)) continue;
     // Cheap checks first (where it is, what it is doing), the ship last.
-    const character = deps.characters().getCharacterRecord(id) || {};
+    const character = readCharacter(id);
     const hops = jumpsBetween(character.solarSystemID, systemID);
     if (!Number.isFinite(hops) || hops > GUARD_RECRUIT_JUMPS) continue;
     if (!availableForFleet(bot)) continue;
@@ -797,7 +797,7 @@ function ensureFleetGuard(entry, fleet, budget = null) {
   // takes its place at once while it fetches a new ship.
   const before = (entry.guardIDs || []).length;
   entry.guardIDs = (entry.guardIDs || []).filter((id) => fleet.members.has(id) &&
-    positive((deps.characters().getCharacterRecord(id) || {}).shipTypeID) !== 670);
+    positive(readCharacter(id).shipTypeID) !== 670);
   if (entry.guardIDs.length < before) {
     const lost = new Set(entry.lostGuardIDs || []);
     for (const id of entry._lastGuardIDs || []) if (!entry.guardIDs.includes(id) && fleet.members.has(id)) lost.add(id);
@@ -809,7 +809,7 @@ function ensureFleetGuard(entry, fleet, budget = null) {
   if (entry.guardIDs.length || Date.now() - (Number(entry.guardTriedAtMs) || 0) < wait) return false;
   if (budget) { if (budget.left <= 0) return false; budget.left -= 1; }
   entry.guardTriedAtMs = Date.now();
-  const commander = deps.characters().getCharacterRecord(entry.commanderID) || {};
+  const commander = readCharacter(entry.commanderID);
   const systemID = positive(commander.solarSystemID);
   if (!systemID) return false;
   const taken = new Set(memberIDs(fleet));
