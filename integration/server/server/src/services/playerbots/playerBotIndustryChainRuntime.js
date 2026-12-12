@@ -56,6 +56,7 @@ const CORP_BUDGET_SHARE = 0.3;
 const JOBS_PER_OPERATION = 6;
 const STEP_MS = 5_000;
 const WAIT_MS = 60_000;
+const MATERIAL_RETRY_MS = 10 * 60_000; // as delivery retries
 const PRICE_CACHE_MS = 15 * 60_000;
 const TARGET_ME = 10;
 const RESEARCH_LEVELS_PER_JOB = 5;
@@ -1019,6 +1020,22 @@ function claimJob(plan, characterID) {
   const pending = new Set(plan.jobs.filter((job) => !closed(job))
     .map((job) => job.productTypeID));
   const blueprintIndex = blueprintClaimIndex(plan);
+  // One aggregate of the industry division for this claim pass, built only
+  // if a deferred job actually needs it: every material of every deferred
+  // job reads the same counts instead of rescanning the hangar per material.
+  // Local to the pass, so the next pass rescans; normal claims never build it.
+  let industryCounts = null;
+  const deferredIndustryUnits = (typeID) => {
+    if (!industryCounts) {
+      industryCounts = new Map();
+      for (const item of corpItems(plan.corporationID, plan.officeID, FLAG_CORP_HANGAR_1 + INDUSTRY_DIVISION - 1)) {
+        if (item.singleton && isBlueprintItem(item)) continue;
+        const id = positive(item.typeID);
+        industryCounts.set(id, (industryCounts.get(id) || 0) + units(item));
+      }
+    }
+    return industryCounts.get(positive(typeID)) || 0;
+  };
   for (const job of plan.jobs) {
     if (job.status !== "queued" || job.industryJobID) continue;
     // Inputs another open job makes must be finished first.
@@ -1028,12 +1045,21 @@ function claimJob(plan, characterID) {
     if (job.activity === "manufacturing" && plan.jobs.some((other) => !closed(other) &&
         other.activity === "invention" && other.productTypeID === job.blueprintTypeID)) continue;
     if (blueprintClaimBlocked(plan, job, blueprintIndex)) continue;
+    // A build deferred after its missing materials had no seller waits
+    // until the retry time, unless the materials have since been delivered
+    // to the industry hangar. Science and buy-instead jobs are untouched.
+    if (!job.science && !job.buyInstead && Number(job.materialRetryAt || 0) > Date.now() &&
+        !(job.materials || []).every((material) => deferredIndustryUnits(material.typeID) >= material.quantity)) continue;
     const check = characterMeetsJobSkills(characterID, job);
     if (!check.ok) {
       job.missingSkills = check.missing;
       continue;
     }
     delete job.missingSkills;
+    // An actual reclaim (retry expired, or materials delivered early) ends
+    // the deferral: drop its stale "no seller" error with the retry time.
+    if (Number(job.materialRetryAt || 0) > 0) delete job.error;
+    delete job.materialRetryAt;
     job.status = "claimed";
     job.claimedBy = positive(characterID);
     job.claimedAt = Date.now();
@@ -1763,7 +1789,11 @@ async function procure(operation, bot, kit, plan) {
         } else if (unbought.some((item) => item.blueprint)) {
           markUnbuildable(plan, job, `no seller for blueprint ${unbought.find((item) => item.blueprint).typeID}`);
         } else {
-          releaseJob(plan, job, "queued", `no seller for ${unbought.map((item) => item.typeID).join(", ")}`);
+          // No seller for a material: defer this job so the builder works
+          // on other ready jobs instead of re-claiming and re-buying it in a
+          // loop. Science jobs have no materials and never reach here.
+          if (!job.science) job.materialRetryAt = Date.now() + MATERIAL_RETRY_MS;
+          releaseJob(plan, job, "queued", `no seller for ${unbought.map((item) => item.typeID).join(", ")}${job.science ? "" : "; waiting for materials before retrying"}`);
         }
       }
       operation.procure = [];
@@ -1930,7 +1960,8 @@ function overview(corporationID) {
     id: job.id, status: job.status, activity: job.activity || "manufacturing", typeID: positive(job.productTypeID || job.typeID),
     name: label(job.productTypeID || job.typeID), runs: Number(job.runs) || 0, units: Number(job.units || job.quantity) || 0,
     target: positive(job.target), targetName: job.target ? label(job.target) : "", reason: job.reason || "",
-    builderID: positive(job.claimedBy || job.characterID), message: String(job.message || "").slice(0, 160),
+    builderID: positive(job.claimedBy || job.characterID), message: String(job.error || job.message || "").slice(0, 160),
+    materialRetryAt: positive(job.materialRetryAt),
   }));
   const counts = {};
   for (const job of jobs) counts[job.status] = (counts[job.status] || 0) + 1;

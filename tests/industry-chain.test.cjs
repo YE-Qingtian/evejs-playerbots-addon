@@ -3,6 +3,7 @@
 // Corporation industry chains: job ordering, doctrine demand, gathering hauls.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const path = require("node:path");
 const chain = require("../integration/server/server/src/services/playerbots/playerBotIndustryChainRuntime");
 const gathering = require("../integration/server/server/src/services/playerbots/playerBotGatheringRuntime");
 
@@ -395,4 +396,306 @@ test("with original and copy free, a job behind a claimed or running blueprint j
     assert.equal(runningPlan.jobs.length, 2);
     assert.equal(running.status, "running", "the running job is untouched");
   } finally { restore(); }
+});
+
+// ---------------------------------------------------------------------------
+// Material starvation: a claimed build whose one missing mineral has no
+// seller must not be re-claimed in a tight loop ahead of unrelated ready
+// work. The single builder drives the real advance() through claim,
+// prepare, procurement, install and delivery; the missing mineral is then
+// delivered to the corp hangar in two hauls (partial, then the rest) and
+// the starved job recovers from stock, without buying the mineral again.
+
+function jobFiletime(date) {
+  return ((BigInt(date.getTime()) + 11_644_473_600_000n) * 10_000n).toString();
+}
+
+function materialStarvationHarness() {
+  const deps = chain._testing.deps;
+  const savedDeps = { ...deps };
+  const CORP = 98000003;
+  const HUB = 60000001;
+  const OFFICE = 888001;
+  const DRAKE = 24698;
+  const DRAKE_BP = 2836;
+  const AMMO = 266; // Scourge Rocket
+  const AMMO_BP = 2513;
+  const TRITANIUM = 34;
+  const PYERITE = 35;
+  const DRAKE_PYERITE = 4200;
+  const bot = { characterID: 7, characterName: "IndustryPilot", corporationID: CORP };
+  const names = {
+    [DRAKE]: "Drake", [DRAKE_BP]: "Drake Blueprint", [AMMO]: "Scourge Rocket",
+    [AMMO_BP]: "Scourge Rocket Blueprint", [TRITANIUM]: "Tritanium", [PYERITE]: "Pyerite",
+  };
+  const categories = { [DRAKE]: 6, [DRAKE_BP]: 9, [AMMO]: 8, [AMMO_BP]: 9, [TRITANIUM]: 4, [PYERITE]: 4 };
+  const items = [
+    { itemID: 28361, typeID: DRAKE_BP, ownerID: CORP, locationID: OFFICE, flagID: 117, singleton: true, stacksize: 1 },
+    { itemID: 25131, typeID: AMMO_BP, ownerID: CORP, locationID: OFFICE, flagID: 117, singleton: true, stacksize: 1 },
+    { itemID: 34001, typeID: TRITANIUM, ownerID: CORP, locationID: OFFICE, flagID: 117, singleton: false, stacksize: 90_000 },
+    // No Pyerite in the corp hangar: the Drake cannot be built yet.
+  ];
+  const blueprintStates = new Map([
+    [28361, { original: true, materialEfficiency: 10 }],
+    [25131, { original: true, materialEfficiency: 10 }],
+  ]);
+  const nativeJobs = new Map();
+  const delivered = [];
+  const buyCalls = [];
+  // Whole industry-division (flag 117) listings: the deferred-material check
+  // must scan once per claim pass, and normal claims must not scan at all.
+  const hangarScans = { industry: 0 };
+  let nextNativeJobID = 7000;
+  const state = { finished: null };
+  const records = [];
+  const kit = {
+    record: (_operation, message) => records.push(String(message)),
+    save() {},
+    finish: (_operation, message) => { state.finished = String(message); return { finished: true }; },
+    travelToStation: async () => null,
+  };
+  const drake = {
+    id: 1, activity: "manufacturing", activityID: 1, blueprintTypeID: DRAKE_BP, productTypeID: DRAKE,
+    runs: 1, outputPerRun: 1, target: DRAKE, reason: "queue",
+    materials: [{ typeID: TRITANIUM, quantity: 85_000 }, { typeID: PYERITE, quantity: DRAKE_PYERITE }],
+    status: "queued",
+  };
+  const ammo = {
+    id: 2, activity: "manufacturing", activityID: 1, blueprintTypeID: AMMO_BP, productTypeID: AMMO,
+    runs: 1, outputPerRun: 1, target: AMMO, reason: "queue",
+    materials: [{ typeID: TRITANIUM, quantity: 25 }],
+    status: "queued",
+  };
+  const plan = {
+    corporationID: CORP, hubStationID: HUB, officeID: OFFICE,
+    plannedAt: new Date().toISOString(), targets: [
+      { typeID: DRAKE, units: 1, reason: "queue" },
+      { typeID: AMMO, units: 1, reason: "queue" },
+    ],
+    jobs: [drake, ammo], nextJobID: 100, history: [], unbuildable: {}, raw: {}, buy: {},
+  };
+  // Modules procure() requires directly (not through deps): stub them in the
+  // require cache so the test stays isolated and deterministic.
+  const botsDir = path.join(__dirname, "../integration/server/server/src/services/playerbots");
+  const stubs = [];
+  const stubModule = (file, exports) => {
+    const previous = require.cache[file];
+    require.cache[file] = { id: file, filename: file, loaded: true, exports };
+    stubs.push(() => { if (previous) require.cache[file] = previous; else delete require.cache[file]; });
+  };
+  stubModule(path.join(botsDir, "playerBotInventoryRuntime.js"), {
+    listHangar: () => [], loadToCargo: () => ({ success: true }), unloadCargo: () => {},
+  });
+  stubModule(path.join(botsDir, "playerBotCorpMarketRuntime.js"), { stocks: () => 0 });
+  stubModule(path.join(__dirname, "../integration/server/server/src/services/account/walletState.js"), {
+    getCharacterWallet: () => ({ balance: 10_000_000_000 }),
+  });
+
+  deps.graph = () => ({
+    blueprintSource: () => ({ kind: "market" }),
+    getServerGraph: () => ({ blueprints: new Map([[DRAKE_BP, { maxProductionLimit: 10 }], [AMMO_BP, { maxProductionLimit: 10 }]]) }),
+  });
+  deps.industry = () => ({
+    getBlueprintState: (itemID) => blueprintStates.get(itemID) || {},
+    getBlueprintByItemID: (itemID) => items.find((item) => item.itemID === itemID) || null,
+    resolveFacilityLocations: () => [{ flagID: 117, ownerID: CORP, canTake: true }],
+    quoteIndustryJob: () => ({ success: true, quote: {} }),
+    installIndustryJob: () => {
+      const jobID = ++nextNativeJobID;
+      const at = new Date();
+      nativeJobs.set(jobID, { status: 1, startDate: jobFiletime(at), endDate: jobFiletime(at) });
+      return { data: { jobID } };
+    },
+    getJobByID: (jobID) => nativeJobs.get(jobID) || null,
+    markIndustryJobReady: (jobID) => { const job = nativeJobs.get(jobID); if (job) job.status = 2; },
+    deliverIndustryJob: (_session, jobID) => {
+      const job = nativeJobs.get(jobID);
+      if (!job) return { success: false };
+      job.status = 101;
+      delivered.push(jobID);
+      return { success: true };
+    },
+  });
+  deps.industryStaticData = () => ({ getBlueprintByTypeID: () => null, getBlueprintDefinitionByTypeID: () => null });
+  deps.skillState = () => ({ getCharacterSkillMap: () => new Map() });
+  deps.itemStore = () => ({
+    ITEM_FLAGS: { HANGAR: 4 },
+    listContainerItems: (_owner, locationID, flagID) => {
+      if (Number(flagID) === 117) hangarScans.industry += 1;
+      return items.filter((item) => item.locationID === locationID && (!flagID || item.flagID === flagID));
+    },
+    listCharacterItems: () => [],
+    transferItemToOwnerLocationIdempotent: () => ({ success: true }),
+  });
+  deps.registry = () => ({
+    resolveItemByTypeID: (id) => ({
+      typeID: id, name: names[id] || `Type ${id}`, categoryID: categories[id] || 7, basePrice: 10,
+    }),
+  });
+  deps.economy = () => ({
+    getJitaReferencePrice: () => 10,
+    findBestJitaSeedStation: () => HUB,
+    JITA_BUY_STATION_ID: 60003760,
+    listOpenOrdersForOwner: () => [],
+  });
+  deps.trade = () => ({
+    // Pyerite has no seller anywhere the builder looks; nothing is ever bought.
+    readQuote: async () => ({ success: false }),
+    readBestAskOutsideJita: async () => ({ success: false }),
+    buy: async (_name, typeID, quantity) => { buyCalls.push([typeID, quantity]); return { success: false, bought: 0, spent: 0 }; },
+  });
+  deps.corporations = () => ({ getCorporationRecord: () => ({ deleted: false, isNPC: false, ceoID: 7 }) });
+  deps.bots = () => ({
+    hasBotProfile: () => true,
+    getBotByCharacterID: (id) => (id === 7 ? bot : null),
+    getPlanningRoster: () => [bot],
+    listBots: () => [bot],
+  });
+  deps.engineering = () => ({ complexFor: () => ({ structureID: HUB }) });
+  deps.corpRuntime = () => ({ getCorporationOffices: () => [{ stationID: HUB, officeID: OFFICE }] });
+  deps.deposit = () => ({ resolveDepot: () => ({ stationID: HUB }) });
+  deps.character = () => ({ peekCharacterRecord: () => ({ stationID: HUB, shipTypeID: DRAKE }) });
+  deps.space = () => ({ getActorSession: () => ({ characterID: 7, solarsystemid2: 30000142 }), describeError: (error) => String(error && error.message || error) });
+  deps.operations = () => ({ roleLadder: () => [], _testing: { combatShipLadder: {} } });
+
+  chain._testing.memory.plans = { [CORP]: plan };
+  chain._testing.memory.prices.clear();
+  const makeOperation = () => ({
+    corporationID: CORP, stage: "claim", runningJobs: [], chainJobID: null, jobsDone: 0, procure: [], procureFailures: 0,
+  });
+  const addPyerite = (quantity) => {
+    const stack = items.find((item) => item.typeID === PYERITE);
+    if (stack) stack.stacksize += quantity;
+    else items.push({ itemID: 35001, typeID: PYERITE, ownerID: CORP, locationID: OFFICE, flagID: 117, singleton: false, stacksize: quantity });
+  };
+  return {
+    bot, kit, plan, drake, ammo, records, state, delivered, buyCalls, hangarScans, items, makeOperation, addPyerite,
+    restore: () => {
+      Object.assign(deps, savedDeps);
+      for (const restoreStub of stubs) restoreStub();
+      chain._testing.memory.plans = {};
+      chain._testing.memory.prices.clear();
+    },
+  };
+}
+
+test("a Drake missing one mineral does not starve an independent ammo build, and recovers when the mineral arrives", async () => {
+  const h = materialStarvationHarness();
+  const { bot, kit, plan, drake, ammo, records, state, delivered, buyCalls, hangarScans } = h;
+  const drive = async (operation, until, maxPasses = 60) => {
+    for (let pass = 0; pass < maxPasses && !state.finished; pass += 1) {
+      await chain.advance(operation, bot, kit);
+      if (until()) break;
+    }
+  };
+  try {
+    // The builder claims the Drake first, tries to buy the missing Pyerite,
+    // and fails: no seller at any source it checks.
+    const firstShift = h.makeOperation();
+    await drive(firstShift, () => /no seller/i.test(drake.error || ""));
+    assert.equal(drake.status, "queued", "the Drake stays queued after the failed purchase");
+    assert.equal(drake.claimedBy, null);
+    assert.match(drake.error, /no seller for 35/, "the visible reason names the missing mineral");
+    assert.ok(Number(drake.materialRetryAt) > Date.now(), "the Drake is deferred instead of instantly re-claimable");
+    assert.equal(chain.overview(plan.corporationID).jobs.find((job) => job.id === drake.id).materialRetryAt, drake.materialRetryAt,
+      "the overview exposes the retry time for the waiting job");
+    assert.equal(buyCalls.filter(([typeID]) => typeID === 35).length, 0, "no Pyerite was bought");
+    const buyingPasses = records.filter((m) => /^Buying .*x35\b/.test(m)).length;
+    assert.ok(buyingPasses >= 1, "the builder tried to buy the missing mineral before giving up");
+
+    // The same builder now skips the deferred Drake: the ammo build behind
+    // it claims, installs and is delivered within the same shift.
+    await drive(firstShift, () => ammo.status === "done");
+    assert.equal(ammo.status, "done", "the independent ammo build reached delivery while the Drake waited");
+    assert.equal(firstShift.jobsDone, 1);
+    assert.ok(delivered.includes(ammo.industryJobID), "the ammo industry job was delivered");
+    assert.equal(drake.status, "queued", "the Drake is still waiting for its mineral");
+    assert.match(chain.overview(plan.corporationID).jobs.find((job) => job.id === drake.id).message, /no seller for 35.*waiting/i,
+      "the deferral reason is visible on the plan overview");
+    assert.equal(records.filter((m) => /^Buying .*x35\b/.test(m)).length, buyingPasses, "no repeat procurement of Pyerite while deferred");
+
+    // Once the retry time passes the Drake is claimable again (and would
+    // re-try procurement): the reclaim clears the stale "no seller" error
+    // and the retry time, and needs no industry hangar scan at all.
+    const deferredError = drake.error;
+    const scansBeforeExpiry = hangarScans.industry;
+    drake.materialRetryAt = Date.now() - 1;
+    assert.equal(chain._testing.claimJob(plan, bot.characterID), drake, "the Drake is claimable again after the retry time");
+    assert.equal(drake.materialRetryAt, undefined, "the retry time is cleared on the reclaim");
+    assert.equal(drake.error || "", "", "the stale no-seller error is cleared on the reclaim, not kept through recovery");
+    assert.equal(chain.overview(plan.corporationID).jobs.find((job) => job.id === drake.id).materialRetryAt, 0,
+      "the overview no longer exposes a retry time once reclaimed");
+    assert.equal(hangarScans.industry, scansBeforeExpiry, "an expired-retry claim adds no industry hangar scan");
+    // Put the deferral back for the delivery checks below.
+    drake.status = "queued";
+    drake.claimedBy = null;
+    drake.error = deferredError;
+    drake.materialRetryAt = Date.now() + 60_000;
+
+    // A partial delivery (a miner's first haul) is not enough to build: the
+    // deferred check reads both materials from one aggregate scan, and a
+    // full builder pass at partial stock buys nothing new.
+    h.addPyerite(2000);
+    const scansBeforePartial = hangarScans.industry;
+    assert.equal(chain._testing.claimJob(plan, bot.characterID), null, "partial Pyerite still leaves the Drake deferred");
+    assert.equal(hangarScans.industry - scansBeforePartial, 1, "one industry scan serves every material of the deferred check");
+    const scansBeforePartialPass = hangarScans.industry;
+    await chain.advance(h.makeOperation(), bot, kit);
+    assert.equal(drake.status, "queued", "the Drake is still waiting after a pass at partial stock");
+    assert.ok(Number(drake.materialRetryAt) > Date.now(), "the Drake is still deferred at partial stock");
+    assert.match(drake.error, /no seller for 35.*waiting/i, "the deferral error is kept while the job still waits");
+    assert.equal(chain.overview(plan.corporationID).jobs.find((job) => job.id === drake.id).materialRetryAt, drake.materialRetryAt,
+      "the overview still exposes the retry time at partial stock");
+    assert.equal(buyCalls.filter(([typeID]) => typeID === 35).length, 0, "no new Pyerite purchase on the partial delivery");
+    assert.equal(records.filter((m) => /^Buying .*x35\b/.test(m)).length, buyingPasses,
+      "no new purchase attempt on the partial delivery during deferral");
+    assert.equal(hangarScans.industry - scansBeforePartialPass, 1, "the partial-delivery pass scans the industry hangar once");
+
+    // The rest of the mineral arrives in the corp hangar: the next shift
+    // recovers the Drake from stock, without buying Pyerite again.
+    h.addPyerite(2200);
+    state.finished = null;
+    const recoveryShift = h.makeOperation();
+    await drive(recoveryShift, () => drake.status === "done");
+    assert.equal(drake.status, "done", "the Drake builds once the missing mineral is in the hangar");
+    assert.equal(drake.materialRetryAt, undefined, "the deferral is cleared on recovery");
+    assert.equal(drake.error || "", "", "no stale no-seller error survives recovery");
+    assert.ok(delivered.includes(drake.industryJobID), "the Drake industry job was delivered");
+    assert.equal(buyCalls.filter(([typeID]) => typeID === 35).length, 0, "recovery used delivered stock, not a duplicate purchase");
+    assert.equal(records.filter((m) => /^Buying .*x35\b/.test(m)).length, buyingPasses, "Pyerite was not bought again on recovery");
+    assert.equal(plan.jobs.length, 2, "no extra jobs were inserted");
+  } finally { h.restore(); }
+});
+
+test("deferred jobs share one industry scan per claim pass, and normal claims add none", () => {
+  const h = materialStarvationHarness();
+  const { bot, plan, drake, ammo, hangarScans, items } = h;
+  try {
+    // Both jobs deferred and short of materials (the Drake has no Pyerite;
+    // the ammo job's Tritanium ask is raised past what the hangar holds).
+    for (const job of [drake, ammo]) {
+      job.materialRetryAt = Date.now() + 60_000;
+      job.error = "no seller for 35; waiting for materials before retrying";
+    }
+    ammo.materials[0].quantity = 999_999;
+    let before = hangarScans.industry;
+    assert.equal(chain._testing.claimJob(plan, bot.characterID), null, "both deferred jobs still wait");
+    assert.equal(hangarScans.industry - before, 1, "one aggregate scan serves every deferred job in the pass");
+
+    // The next pass rescans (no cross-pass cache), and a singleton blueprint
+    // in the industry division never counts as material stock: pointing the
+    // ammo job at the Drake blueprint type still leaves it short.
+    const blueprintTypeID = items.find((item) => item.singleton).typeID;
+    ammo.materials = [{ typeID: blueprintTypeID, quantity: 1 }];
+    before = hangarScans.industry;
+    assert.equal(chain._testing.claimJob(plan, bot.characterID), null, "singleton blueprint stock does not satisfy a deferred job");
+    assert.equal(hangarScans.industry - before, 1, "each pass rescans the industry hangar once");
+
+    // Without a deferral the stock check never runs and no scan is added.
+    delete drake.materialRetryAt;
+    delete ammo.materialRetryAt;
+    before = hangarScans.industry;
+    assert.equal(chain._testing.claimJob(plan, bot.characterID), drake, "a normal claim proceeds with no deferred check");
+    assert.equal(hangarScans.industry, before, "a normal claim adds no industry hangar scan");
+  } finally { h.restore(); }
 });
