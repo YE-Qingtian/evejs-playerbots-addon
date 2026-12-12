@@ -51,6 +51,11 @@ const LIST_UNDERCUT = 0.98;
 const BELT_DANGER_MS = 30 * 60 * 1000;
 const MINING_ESCORT_DISPATCH_RANGE_METERS = 250_000;
 const MINING_ESCORT_MAX_RESPONSE_WAIT_MS = 45_000;
+// How long a mining scene may stay unreadable under a hostile alert before
+// the miner stops waiting on an unknown grid and withdraws. Matches the
+// escort response window below: a scene that cannot be read for this long is
+// a persistent failure, not a transient one.
+const MINING_SCENE_READ_FAILURE_ESCALATE_MS = 20_000;
 const SELL_TO_BID_RATIO = 0.9;
 const ACTIVE_STATUSES = new Set(["active", "holding"]);
 const repo = createTableRepository("service:playerbots", { strict: true });
@@ -1645,6 +1650,117 @@ function clearMiningEscortWait(operation) {
   operation.miningEscortWaitLoggedAtMs = 0;
 }
 
+function clearMiningSceneReadFailure(operation) {
+  const hadFailure = Number(operation.miningSceneReadFailureSinceMs) > 0 ||
+    Boolean(operation.miningSceneReadFailureThreatKey);
+  operation.miningSceneReadFailureSinceMs = 0;
+  operation.miningSceneReadFailureThreatKey = "";
+  return hadFailure;
+}
+
+// One scene read for both hostile-alert branches of advanceMining. A throw
+// anywhere in the lookup (actor space or entity lookup) is a failed read:
+// attached/attacker are discarded so no partial result can be mistaken for
+// a clean one, and sceneRead stays false.
+function readMiningThreatScene(space, bot, threatID) {
+  let attached = null;
+  let attacker = null;
+  let sceneRead = false;
+  try {
+    attached = space.getActorSpace(bot);
+    attacker = attached && attached.scene && attached.scene.getEntityByID(threatID);
+    sceneRead = Boolean(attached && attached.scene);
+  } catch (_) {
+    attached = null;
+    attacker = null;
+  }
+  return { attached, attacker, sceneRead };
+}
+
+// A failed scene lookup is not proof the attacker left: keep the threat and
+// stay quiet (lasers stopped) until a clean read confirms the grid. The
+// first failure for a threat is a short safe pause; if the scene stays
+// unreadable past MINING_SCENE_READ_FAILURE_ESCALATE_MS the miner converts
+// the alert to the existing emergency retreat (stage "return") instead of
+// holding forever on a missing scene -- which would otherwise bypass the
+// escort response timeout entirely. A successful read, or a new threat
+// (different attacker/received stamp), resets the streak. A docked ship is
+// safe either way and keeps the old clearance path. This never touches the
+// interruption mailbox, and every return is a short step, so player
+// instructions queued between polls are still drained by advanceOperation.
+async function handleMiningSceneReadFailure(operation, bot, space, threat, sceneRead) {
+  const now = Date.now();
+  const dockedRecord = getCharacterRecord(bot.characterID) || {};
+  const docked = Number(dockedRecord.stationID || dockedRecord.structureID) > 0;
+  if (sceneRead || docked) {
+    if (clearMiningSceneReadFailure(operation)) {
+      await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+    }
+    return null;
+  }
+  space.stopMining(bot);
+  const threatKey = `${Number(threat.attackerEntityID) || 0}:${Number(threat.receivedAtMs) || 0}`;
+  let failureSinceMs = Number(operation.miningSceneReadFailureSinceMs) || 0;
+  if (operation.miningSceneReadFailureThreatKey !== threatKey || !(failureSinceMs > 0) || failureSinceMs > now) {
+    failureSinceMs = now;
+    operation.miningSceneReadFailureThreatKey = threatKey;
+    operation.miningSceneReadFailureSinceMs = failureSinceMs;
+    record(operation, "The mining scene could not be read; lasers stopped and the hostile alert is kept until a clean read confirms the grid. Retrying shortly.");
+    await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+    return { delayMs: 2_000 };
+  }
+  if (now - failureSinceMs < MINING_SCENE_READ_FAILURE_ESCALATE_MS) {
+    return { delayMs: 2_000 };
+  }
+  clearMiningSceneReadFailure(operation);
+  operation.incomingThreat.action = "retreat";
+  operation.threatReturnStationID = minerEvacuationStation(operation, bot);
+  operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: now };
+  clearMiningEscortWait(operation);
+  operation.stage = "return";
+  record(operation, `The mining scene has been unreadable for ${Math.round((now - failureSinceMs) / 1_000)}s; lasers stopped and the miner is withdrawing instead of holding on an unknown grid.`);
+  await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+  return { delayMs: STEP_DELAY_MS };
+}
+
+function clearMiningRetreatFailure(operation) {
+  operation.retreatRetryAtMs = 0;
+  operation.retreatTravelAttempts = 0;
+  operation.retreatFailureReason = "";
+}
+
+// An emergency mining retreat whose travel step failed (warp blocked by
+// tackle, or a terminal travel block) must not end the operation on a
+// hostile grid. Keep the threat/help latch and the belt danger marker,
+// retain why travel failed, and retry on a bounded backoff (1s doubling to
+// a 30s cap, like the generic threat-retreat retry) until the ship gets
+// away. Returns the bounded retry delay.
+function noteMiningRetreatTravelFailure(operation, bot, step, space) {
+  const reason = String((step && step.escapeBlocked === true
+    ? "Evacuation warp is blocked by warp disruption; retrying the existing evacuation route."
+    : operation.lastError || (step && (step.message || step.capacityReason)) ||
+      "Emergency retreat travel failed.")).slice(0, 300);
+  if (operation.status === "blocked" || operation.status === "review") operation.status = "active";
+  operation.retreatFailureReason = reason;
+  const attempts = (Number(operation.retreatTravelAttempts) || 0) + 1;
+  operation.retreatTravelAttempts = attempts;
+  const delayMs = Math.min(30_000, 1_000 * 2 ** Math.min(attempts - 1, 5));
+  operation.retreatRetryAtMs = Date.now() + delayMs;
+  operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: Date.now() };
+  clearMiningEscortWait(operation);
+  record(operation, `Emergency retreat travel failed (${reason}); keeping the hostile alert and help request, lasers stopped, retrying the evacuation in ${Math.round(delayMs / 1_000)}s (attempt ${attempts}).`);
+  try {
+    const defense = require("./playerBotMinerDefenseRuntime");
+    const threat = operation.incomingThreat || {};
+    if (typeof defense.callForHelp === "function" && Number(threat.attackerEntityID) > 0) {
+      const attached = space.getActorSpace(bot);
+      const attacker = attached && attached.scene && attached.scene.getEntityByID(threat.attackerEntityID);
+      if (attacker) defense.callForHelp(bot, attacker, attached.scene, operation);
+    }
+  } catch (_) { /* retaining the threat record keeps the rescue request alive */ }
+  return delayMs;
+}
+
 async function advanceMining(operation, bot) {
   if (operation.stage === "corp-deposit") return require("./playerBotCorpDepositRuntime").advance(operation, bot, corpDepositKit());
   if (Number(operation.miningThreatPolicyVersion) !== 2) {
@@ -1685,12 +1801,11 @@ async function advanceMining(operation, bot) {
       }
     } else if (threat.action === "defend") {
       const defense = require("./playerBotMinerDefenseRuntime");
-      let attached = null;
-      let attacker = null;
-      try {
-        attached = space.getActorSpace(bot);
-        attacker = attached && attached.scene && attached.scene.getEntityByID(threatID);
-      } catch (_) { attached = null; }
+      const read = readMiningThreatScene(space, bot, threatID);
+      const failedReadStep = await handleMiningSceneReadFailure(operation, bot, space, threat, read.sceneRead);
+      if (failedReadStep) return failedReadStep;
+      const attached = read.attached;
+      const attacker = read.attacker;
       if (!attached || !attacker || attacker.destructionState === "destroying" || attacker.destroying === true) {
         const prevRecallWait = operation.droneRecallWaitStartedAtMs;
         if (!(await recallCombatDronesAndWait(operation, bot, defense))) {
@@ -1722,17 +1837,11 @@ async function advanceMining(operation, bot) {
       defense.engage(bot, threatID);
       return { delayMs: 2_000 };
     } else {
-      let scene = null;
-      let attacker = null;
-      let minerEntity = null;
-      try {
-        const attached = space.getActorSpace(bot);
-        scene = attached.scene;
-        minerEntity = attached && attached.entity;
-        attacker = scene && scene.getEntityByID(threatID);
-      } catch (_) {
-        // The normal mining state machine handles a ship that is already docked or recovering.
-      }
+      const read = readMiningThreatScene(space, bot, threatID);
+      const failedReadStep = await handleMiningSceneReadFailure(operation, bot, space, threat, read.sceneRead);
+      if (failedReadStep) return failedReadStep;
+      const attacker = read.attacker;
+      const minerEntity = read.attached && read.attached.entity;
       if (!attacker || attacker.destructionState === "destroying" || attacker.destroying === true) {
         const prevRecallWait = operation.droneRecallWaitStartedAtMs;
         if (!(await recallCombatDronesAndWait(operation, bot, require("./playerBotMinerDefenseRuntime")))) {
@@ -2188,8 +2297,24 @@ async function advanceMining(operation, bot) {
   }
   if (operation.stage === "return") {
     const threatReturnStationID = normalizePositiveInteger(operation.threatReturnStationID);
+    const emergencyRetreat = Boolean(operation.incomingThreat && operation.incomingThreat.action === "retreat");
+    if (emergencyRetreat && Number(operation.retreatRetryAtMs) > Date.now()) {
+      return { delayMs: Math.min(30_000, Number(operation.retreatRetryAtMs) - Date.now()), retreatRetry: true };
+    }
     const step = await travelToStation(operation, bot, threatReturnStationID || operation.homeStationID);
-    if (step) return step;
+    if (step) {
+      if (emergencyRetreat && operation.status !== "completed" &&
+          (step.done === true || step.escapeBlocked === true)) {
+        const delayMs = noteMiningRetreatTravelFailure(operation, bot, step, space);
+        await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+        return { delayMs, retreatRetry: true, escapeBlocked: step.escapeBlocked === true };
+      }
+      if (emergencyRetreat && Number(operation.retreatTravelAttempts)) {
+        clearMiningRetreatFailure(operation);
+        await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+      }
+      return step;
+    }
     if (threatReturnStationID) {
       operation.homeStationID = threatReturnStationID;
       operation.marketStationID = threatReturnStationID;
@@ -2200,6 +2325,7 @@ async function advanceMining(operation, bot) {
       record(operation, "The ship reached its mining base after the threat response; clearing the alert before the next safe work cycle.");
     }
     clearMiningEscortWait(operation);
+    clearMiningRetreatFailure(operation);
     operation.stage = "unload";
     await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
   }
