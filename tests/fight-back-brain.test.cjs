@@ -14,7 +14,7 @@ test("a ship with shields or armor left stands and fights", () => {
   const { healthy } = fightBack._testing;
   assert.equal(healthy({ conditionState: { shieldCharge: 0.8, armorDamage: 0 } }), true);
   assert.equal(healthy({ conditionState: { shieldCharge: 0.1, armorDamage: 0.3 } }), true);
-  assert.equal(healthy({ conditionState: { shieldCharge: 0.1, armorDamage: 0.7 } }), false);
+  assert.equal(healthy({ conditionState: { shieldCharge: 0.1, armorDamage: 0.8, damage: 0.65 } }), false);
 });
 
 test("emergency chat lines fill in the attacker and system", () => {

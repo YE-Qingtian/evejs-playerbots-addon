@@ -34,7 +34,8 @@ for (const [name, mods, previous, action] of [
   ["no mid-fight strength veto", { targetEhp: 900, engaged: true }, {}, "continue"],
   ["empty bay and space", { fit: { totalDrones: 0 } }, {}, "withdraw"],
   ["last deployed drone", { fit: { totalDrones: 0 }, deployed: 1 }, {}, "continue"],
-  ["active capacitor low", { fit: { capacitorUsePerSecond: 1 }, state: { capacitorRatio: 0.149 } }, {}, "withdraw"],
+  ["active capacitor low", { fit: { capacitorUsePerSecond: 1 }, state: { capacitorRatio: 0.049 } }, {}, "withdraw"],
+  ["active capacitor stays in fight above 5%", { fit: { capacitorUsePerSecond: 1 }, state: { capacitorRatio: 0.149 } }, {}, "continue"],
   ["passive capacitor low", { state: { capacitorRatio: 0 } }, {}, "continue"],
 ]) test(name, () => assert.equal(choose(mods, previous).action, action));
 
