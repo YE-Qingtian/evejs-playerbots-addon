@@ -155,7 +155,7 @@ function readTradeScheduleMarker() {
 }
 
 async function flushTradeTableDurable(failCode = "PLAYERBOT_TRADE_SCHEDULE_FLUSH_FAILED") {
-  if (process.env.EVEJS_PLAYER_BOTS_DURABLE_ASYNC_FLUSH !== "0" && process.env.EVEJS_MOD_EVEJS_PLAYERBOTS_DURABLE_ASYNC_FLUSH !== "0") {
+  if (process.env.EVEJS_PLAYER_BOTS_DURABLE_ASYNC_FLUSH !== "0") {
     try {
       const persistenceWorker = require("../../gameStore/persistenceWorker");
       const gameStore = require("../../gameStore");
@@ -290,7 +290,15 @@ function rowsFromMarketRowset(rowset) {
 }
 
 async function readRegionalOrders(context, typeID) {
-  const response = await getMarketProxy().Handle_GetOrders([typeID], context.session);
+  const proxy = getMarketProxy();
+  if (typeof proxy.readRegionalOrderQuotes === "function") {
+    const orders = await proxy.readRegionalOrderQuotes(typeID, context.session);
+    return {
+      sells: (Array.isArray(orders && orders.sells) ? orders.sells : []).slice().sort((left, right) => left.price - right.price),
+      buys: (Array.isArray(orders && orders.buys) ? orders.buys : []).slice().sort((left, right) => right.price - left.price),
+    };
+  }
+  const response = await proxy.Handle_GetOrders([typeID], context.session);
   const rowsets = response && response.args && response.args[1] && response.args[1].value;
   if (!Array.isArray(rowsets) || rowsets.length < 2) {
     throw new Error("MARKET_QUOTE_RESPONSE_SHAPE_INVALID");
@@ -1071,7 +1079,31 @@ async function executeAutoBuyTask(task, provider) {
   return result;
 }
 
+function isHighValueStructureItem(typeID, itemType) {
+  return Number(typeID) === 32458 ||
+    Number(itemType && itemType.categoryID) === 65 ||
+    Number(itemType && itemType.groupID) === 4086;
+}
+
 async function buy(botQuery, typeID, quantity, maxUnitPrice) {
+  const first = await buyCore(botQuery, typeID, quantity, maxUnitPrice);
+  if (first && !first.success && isOrderHygieneEnabled() &&
+      isMarketOrderCapError(first.message) &&
+      !(Number(first.observedBought) > 0) && !(Number(first.observedSpent) > 0)) {
+    const freed = await pruneStaleMarketOrders(botQuery, {
+      mode: "reactive",
+      batchSize: ORDER_PRUNE_REACTIVE_BATCH,
+      excludeTypeID: Number(typeID) || 0,
+      excludeBid: 1,
+    });
+    if (freed && freed.pruned > 0) {
+      return await buyCore(botQuery, typeID, quantity, maxUnitPrice);
+    }
+  }
+  return first;
+}
+
+async function buyCore(botQuery, typeID, quantity, maxUnitPrice) {
   const context = getDockedTradeContext(botQuery);
   if (!context.success) return context;
   const type = validateTradeType(typeID);
@@ -1095,11 +1127,13 @@ async function buy(botQuery, typeID, quantity, maxUnitPrice) {
 
   const normalizedQuantity = Math.trunc(Number(quantity));
   const normalizedPrice = normalizeIsk(maxUnitPrice);
-  // A Freighter or Jump Freighter hull costs more than the usual limits; one
-  // hull at a time may cost up to the capital hauler limit.
+  // A Freighter/Jump Freighter hull, Sovereignty Hub, Upwell Structure, or
+  // Quantum Core costs more than the usual limits; capital haulers remain
+  // restricted to one hull at a time.
   const capitalHauler = require("./playerBotTransportHulls").isSuperHauler(type.typeID);
-  const unitPriceLimit = capitalHauler ? MAX_CAPITAL_HAULER_PRICE_ISK : MAX_TRADE_UNIT_PRICE_ISK;
-  const budgetLimit = capitalHauler ? MAX_CAPITAL_HAULER_PRICE_ISK : MAX_TRADE_BUDGET_ISK;
+  const highValueLimit = capitalHauler || isHighValueStructureItem(type.typeID, type.itemType);
+  const unitPriceLimit = highValueLimit ? MAX_CAPITAL_HAULER_PRICE_ISK : MAX_TRADE_UNIT_PRICE_ISK;
+  const budgetLimit = highValueLimit ? MAX_CAPITAL_HAULER_PRICE_ISK : MAX_TRADE_BUDGET_ISK;
   if (!Number.isSafeInteger(normalizedQuantity) || normalizedQuantity <= 0 || normalizedQuantity > MAX_TRADE_QUANTITY ||
       (capitalHauler && normalizedQuantity > 1)) {
     return { success: false, message: capitalHauler
@@ -1276,6 +1310,41 @@ async function sell(botQuery, itemID, quantity, minimumUnitPrice, options = {}) 
 // Post a standing sell order through the regular market service. Playerbot
 // listing fees are waived; transaction tax still applies to filled units.
 async function listSellOrder(botQuery, itemID, quantity, unitPrice, _durationDays = MAX_PLAYERBOT_SELL_ORDER_DAYS, options = {}) {
+  const isCorpListing = Boolean(options && (options.isCorp || options.corp || options.corporation || Number(options.corporationID) > 0));
+  if (isOrderHygieneEnabled() && !isCorpListing) {
+    const preContext = getDockedTradeContext(botQuery);
+    if (preContext && preContext.success && preContext.bot && !activeTradeBots.has(Number(preContext.bot.characterID))) {
+      const botID = Number(preContext.bot.characterID);
+      const openOrders = readOpenOrdersForHygiene(botID);
+      if (openOrders.length >= ORDER_PRUNE_SOFT_LIMIT) {
+        await pruneStaleMarketOrders(preContext.bot.characterName, {
+          mode: "proactive",
+          targetWatermark: ORDER_PRUNE_WATERMARK,
+          batchSize: ORDER_PRUNE_PROACTIVE_BATCH,
+        });
+      } else if (openOrders.length >= ORDER_PRUNE_FRAGMENT_THRESHOLD) {
+        const preItem = itemStore.findItemById(Math.trunc(Number(itemID)));
+        if (preItem && Number(preItem.typeID) > 0) {
+          await pruneDuplicateSellFragments(preContext.bot, preContext.stationID, Number(preItem.typeID), openOrders);
+        }
+      }
+    }
+  }
+  const first = await listSellOrderCore(botQuery, itemID, quantity, unitPrice, _durationDays, options);
+  if (first && !first.success && !first.outcomeUnknown && !isCorpListing &&
+      isOrderHygieneEnabled() && isMarketOrderCapError(first.message)) {
+    const freed = await pruneStaleMarketOrders(botQuery, {
+      mode: "reactive",
+      batchSize: ORDER_PRUNE_REACTIVE_BATCH,
+    });
+    if (freed && freed.pruned > 0) {
+      return await listSellOrderCore(botQuery, itemID, quantity, unitPrice, _durationDays, options);
+    }
+  }
+  return first;
+}
+
+async function listSellOrderCore(botQuery, itemID, quantity, unitPrice, _durationDays = MAX_PLAYERBOT_SELL_ORDER_DAYS, options = {}) {
   const context = getDockedTradeContext(botQuery);
   if (!context.success) return context;
   if (isJitaTradeContext(context)) {
@@ -1371,6 +1440,22 @@ async function listSellOrder(botQuery, itemID, quantity, unitPrice, _durationDay
 // into market escrow. Never in Jita. Used by trade pilots to keep visible
 // bids in the regions they work in.
 async function placeBuyOrder(botQuery, typeID, quantity, unitPrice, durationDays = 14) {
+  const first = await placeBuyOrderCore(botQuery, typeID, quantity, unitPrice, durationDays);
+  if (first && !first.success && isOrderHygieneEnabled() && isMarketOrderCapError(first.message)) {
+    const freed = await pruneStaleMarketOrders(botQuery, {
+      mode: "reactive",
+      batchSize: ORDER_PRUNE_REACTIVE_BATCH,
+      excludeTypeID: Number(typeID) || 0,
+      excludeBid: 1,
+    });
+    if (freed && freed.pruned > 0) {
+      return await placeBuyOrderCore(botQuery, typeID, quantity, unitPrice, durationDays);
+    }
+  }
+  return first;
+}
+
+async function placeBuyOrderCore(botQuery, typeID, quantity, unitPrice, durationDays = 14) {
   const context = getDockedTradeContext(botQuery);
   if (!context.success) return context;
   if (isJitaTradeContext(context)) return { success: false, message: "Playerbots do not place buy orders in Jita." };
@@ -1378,7 +1463,17 @@ async function placeBuyOrder(botQuery, typeID, quantity, unitPrice, durationDays
   if (!typeCheck.success) return typeCheck;
   const price = normalizeIsk(unitPrice);
   const units = Math.max(1, Math.trunc(Number(quantity) || 0));
-  if (!price || price > MAX_TRADE_UNIT_PRICE_ISK) return { success: false, message: "Invalid order price." };
+  const capitalHauler = require("./playerBotTransportHulls").isSuperHauler(typeCheck.typeID);
+  const highValueLimit = capitalHauler || isHighValueStructureItem(typeCheck.typeID, typeCheck.itemType);
+  const unitPriceLimit = highValueLimit ? MAX_CAPITAL_HAULER_PRICE_ISK : MAX_TRADE_UNIT_PRICE_ISK;
+  if (!price || price > unitPriceLimit || (capitalHauler && units > 1)) {
+    return {
+      success: false,
+      message: capitalHauler && units > 1
+        ? "Capital haulers are bought one hull at a time."
+        : "Invalid order price.",
+    };
+  }
   const botID = Number(context.bot.characterID);
   if (getCurrentBalance(botID) < price * units) return { success: false, message: "The wallet does not cover the order escrow." };
   if (activeTradeBots.has(botID)) return { success: false, message: `${context.bot.characterName} already has another market operation in progress.` };
@@ -1417,11 +1512,167 @@ async function cancelOrder(botQuery, orderID) {
   }
 }
 
+const ORDER_CAP_ERROR_RE = /already has (\d+) active market orders, which meets the current market-order skill limit(?: of (\d+))?/i;
+const ORDER_PRUNE_SOFT_LIMIT = 250;
+const ORDER_PRUNE_WATERMARK = 235;
+const ORDER_PRUNE_FRAGMENT_THRESHOLD = 180;
+const ORDER_PRUNE_MAX_SAME_ITEM_ORDERS = 3;
+const ORDER_PRUNE_STALE_MS = 24 * 60 * 60 * 1000;
+const ORDER_PRUNE_TINY_VALUE_ISK = 50_000;
+const ORDER_PRUNE_REACTIVE_BATCH = 10;
+const ORDER_PRUNE_PROACTIVE_BATCH = 15;
+const orderPruneStats = {
+  prunedTotal: 0,
+  capRecoveries: 0,
+  proactivePrunes: 0,
+  duplicatePrunes: 0,
+  lastPrunedAt: 0,
+};
+
+function isOrderHygieneEnabled(env = process.env) {
+  return String(env.EVEJS_PLAYER_BOTS_ORDER_HYGIENE ?? "1").trim() !== "0";
+}
+
+function isMarketOrderCapError(message) {
+  return ORDER_CAP_ERROR_RE.test(String(message || ""));
+}
+
+function parseOrderTimestampMs(order) {
+  const raw = order && (order.issued_at ?? order.updated_at);
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  const parsed = Date.parse(String(raw || ""));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function remainingOrderValueIsk(order) {
+  const price = Number(order && order.price) || 0;
+  const remaining = Number(order && order.vol_remaining) || 0;
+  return price > 0 && remaining > 0 ? price * remaining : 0;
+}
+
+function rankOrdersForPruning(orders, options = {}) {
+  const nowMs = Number(options.nowMs) || Date.now();
+  const mode = options.mode === "proactive" ? "proactive" : "reactive";
+  const excludeIDs = new Set((options.excludeOrderIDs || []).map((id) => Number(id)));
+  const excludeStationID = Number(options.excludeStationID) || 0;
+  const excludeTypeID = Number(options.excludeTypeID) || 0;
+  const excludeBid = options.excludeBid === undefined || options.excludeBid === null ? null : Number(options.excludeBid);
+  const candidates = (Array.isArray(orders) ? orders : []).filter((order) => {
+    const id = Number(order && order.order_id) || 0;
+    if (!id || excludeIDs.has(id)) return false;
+    const isBuy = Number(order.bid) === 1;
+    if (mode === "proactive" && isBuy) return false;
+    if (excludeTypeID && Number(order.type_id) === excludeTypeID) {
+      const stationMatches = !excludeStationID || Number(order.station_id) === excludeStationID;
+      const bidMatches = excludeBid === null || Number(order.bid) === excludeBid;
+      if (stationMatches && bidMatches) return false;
+    }
+    return true;
+  });
+  const scored = candidates.map((order) => {
+    const isBuy = Number(order.bid) === 1 ? 1 : 0;
+    const valueIsk = remainingOrderValueIsk(order);
+    const issuedMs = parseOrderTimestampMs(order);
+    const ageMs = issuedMs > 0 ? Math.max(0, nowMs - issuedMs) : ORDER_PRUNE_STALE_MS;
+    const isTiny = valueIsk > 0 && valueIsk < ORDER_PRUNE_TINY_VALUE_ISK ? 0 : 1;
+    const isStale = ageMs >= ORDER_PRUNE_STALE_MS ? 0 : 1;
+    return { order, isBuy, isTiny, isStale, issuedMs, valueIsk, id: Number(order.order_id) || 0 };
+  });
+  scored.sort((left, right) =>
+    left.isBuy - right.isBuy ||
+    left.isTiny - right.isTiny ||
+    left.isStale - right.isStale ||
+    left.issuedMs - right.issuedMs ||
+    left.valueIsk - right.valueIsk ||
+    left.id - right.id);
+  const limit = Math.max(1, Math.trunc(Number(options.batchSize) || ORDER_PRUNE_REACTIVE_BATCH));
+  return scored.slice(0, limit).map((entry) => entry.order);
+}
+
+function readOpenOrdersForHygiene(ownerID) {
+  const economy = require("./playerBotEconomyRuntime");
+  if (typeof economy.listOpenOrdersForOwnerDetailed === "function") {
+    return economy.listOpenOrdersForOwnerDetailed(ownerID) || [];
+  }
+  if (typeof economy.listOpenOrdersForOwner === "function") {
+    return economy.listOpenOrdersForOwner(ownerID) || [];
+  }
+  return [];
+}
+
+async function pruneStaleMarketOrders(botQuery, options = {}) {
+  if (!isOrderHygieneEnabled()) {
+    return { success: true, pruned: 0, attempted: 0, remainingEstimate: 0 };
+  }
+  const bot = playerBots.resolveBot(botQuery);
+  if (!bot) return { success: false, pruned: 0, attempted: 0, message: `No unique playerbot found with that name: ${botQuery}.` };
+  const botID = Number(bot.characterID);
+  const orders = readOpenOrdersForHygiene(botID);
+  if (!orders.length) return { success: true, pruned: 0, attempted: 0, remainingEstimate: 0 };
+  const mode = options.mode === "proactive" ? "proactive" : "reactive";
+  let batchSize = Math.max(1, Math.trunc(Number(options.batchSize) || ORDER_PRUNE_REACTIVE_BATCH));
+  if (mode === "proactive") {
+    const watermark = Math.max(1, Math.trunc(Number(options.targetWatermark) || ORDER_PRUNE_WATERMARK));
+    const excess = orders.length - watermark;
+    if (excess <= 0) return { success: true, pruned: 0, attempted: 0, remainingEstimate: orders.length };
+    batchSize = Math.min(batchSize, excess);
+  }
+  const toCancel = rankOrdersForPruning(orders, { ...options, mode, batchSize });
+  let pruned = 0;
+  for (const order of toCancel) {
+    const result = await cancelOrder(bot.characterName, order.order_id);
+    if (result && result.success) pruned += 1;
+  }
+  if (pruned > 0) {
+    orderPruneStats.prunedTotal += pruned;
+    if (mode === "reactive") orderPruneStats.capRecoveries += 1;
+    else orderPruneStats.proactivePrunes += 1;
+    orderPruneStats.lastPrunedAt = Date.now();
+  }
+  return {
+    success: true,
+    pruned,
+    attempted: toCancel.length,
+    remainingEstimate: Math.max(0, orders.length - pruned),
+  };
+}
+
+async function pruneDuplicateSellFragments(bot, stationID, typeID, openOrders) {
+  if (!isOrderHygieneEnabled() || !bot || !stationID || !typeID) return 0;
+  if (!Array.isArray(openOrders) || openOrders.length < ORDER_PRUNE_FRAGMENT_THRESHOLD) return 0;
+  const duplicates = openOrders
+    .filter((order) => Number(order.bid) === 0 && Number(order.station_id) === Number(stationID) && Number(order.type_id) === Number(typeID))
+    .sort((left, right) => parseOrderTimestampMs(left) - parseOrderTimestampMs(right) || Number(left.order_id) - Number(right.order_id));
+  const excess = duplicates.length - (ORDER_PRUNE_MAX_SAME_ITEM_ORDERS - 1);
+  if (excess <= 0) return 0;
+  let pruned = 0;
+  for (const order of duplicates.slice(0, excess)) {
+    const result = await cancelOrder(bot.characterName, order.order_id);
+    if (result && result.success) pruned += 1;
+  }
+  if (pruned > 0) {
+    orderPruneStats.prunedTotal += pruned;
+    orderPruneStats.duplicatePrunes += pruned;
+    orderPruneStats.lastPrunedAt = Date.now();
+  }
+  return pruned;
+}
+
+function getOrderPruneStats() {
+  return { ...orderPruneStats };
+}
+
 module.exports = {
   placeBuyOrder,
   MAX_TRADE_BUDGET_ISK,
   MAX_PLAYERBOT_SELL_ORDER_DAYS,
   cancelOrder,
+  pruneStaleMarketOrders,
+  getOrderPruneStats,
+  rankOrdersForPruning,
+  isMarketOrderCapError,
   MAX_TRADE_QUANTITY,
   buy,
   disableAutoBuyPolicy,

@@ -446,7 +446,9 @@ function offlineFittedStructureServiceModulesForHullReinforce(structureID) {
     };
   }
 
-  const modules = listContainerItems(null, numericStructureID, null)
+  const modules = listContainerItems(null, numericStructureID, null, null, {
+    where: isOnlineStructureServiceModuleItem,
+  })
     .filter(isOnlineStructureServiceModuleItem);
   const offlinedModuleIDs = [];
   const changes = [];
@@ -1903,7 +1905,9 @@ function resolveOfflineServiceModuleTypeIDs(structure, offlineServiceIDs) {
   const structureID = toPositiveInt(structure && structure.structureID, 0);
   const fittedTypeIDs = new Set();
   if (structureID > 0) {
-    for (const item of listContainerItems(null, structureID, null)) {
+    for (const item of listContainerItems(null, structureID, null, null, {
+      where: (entry) => entry && isStructureServiceSlotFlag(entry.flagID),
+    })) {
       const typeID = toPositiveInt(item && item.typeID, 0);
       const serviceIDs = SERVICE_IDS_BY_MODULE_TYPE_ID[typeID] || [];
       if (
@@ -3442,11 +3446,15 @@ function tickMoonExtractions(nowMs = Date.now()) {
         "[StructureState] Moon extraction subsystem recovered; extraction ticks resumed.",
       );
     }
-    MoonExtractionsService.tickExtractions(nowMs);
+    MoonExtractionsService.tickExtractions(nowMs, { includeState: false });
   } catch (error) {
     log.warn(`[StructureState] Moon extraction timer tick failed: ${error.message}`);
   }
 }
+
+const FLEX_STRUCTURE_TYPE_IDS = new Set([35840, 35841, 37534]);
+const nextServiceFuelCycleByStructureID = new Map();
+let lastTickStructureCacheRef = null;
 
 function tickStructures(nowMs = Date.now()) {
   tickMoonExtractions(nowMs);
@@ -3455,6 +3463,13 @@ function tickStructures(nowMs = Date.now()) {
   // this module; a top-level import would preserve that circular dependency.
   const structureServiceModules = lazyRequire("./structureServiceModules");
   const cache = ensureStructureCache();
+  if (cache !== lastTickStructureCacheRef) {
+    lastTickStructureCacheRef = cache;
+    nextServiceFuelCycleByStructureID.clear();
+  }
+  const itemsWriteGen = typeof database.getTableWriteGeneration === "function"
+    ? database.getTableWriteGeneration("items")
+    : null;
   const nextRows = [];
   const pendingFuelAlerts = [];
   const pendingReagentAlerts = [];
@@ -3463,19 +3478,57 @@ function tickStructures(nowMs = Date.now()) {
   const pendingRemovedFromSpaceIDs = [];
   let changed = false;
   for (const structure of cache.rows) {
-    let current = cloneValue(structure);
+    let current = structure;
+    let cloned = false;
+    const ensureMutableCurrent = () => {
+      if (!cloned) {
+        current = cloneValue(current);
+        cloned = true;
+      }
+      return current;
+    };
     const timerInventoryChanges = [];
     const timerOfflinedModuleIDs = [];
-    const onlineServiceModules = typeof structureServiceModules.listOnlineStructureServiceModules === "function"
-      ? structureServiceModules.listOnlineStructureServiceModules(current.structureID)
-      : [];
-    const hasDueServiceFuelCycle = onlineServiceModules.some((moduleItem) => {
-      const nextCycleAt = toPositiveInt(
-        moduleItem && moduleItem.moduleState && moduleItem.moduleState.serviceFuelNextCycleAt,
-        0,
-      );
-      return nextCycleAt <= 0 || nowMs >= nextCycleAt;
-    });
+    let hasDueServiceFuelCycle = false;
+    const cachedFuel = itemsWriteGen !== null
+      ? nextServiceFuelCycleByStructureID.get(current.structureID)
+      : null;
+    if (
+      cachedFuel &&
+      cachedFuel.itemsGen === itemsWriteGen &&
+      nowMs < cachedFuel.nextCycleAt
+    ) {
+      hasDueServiceFuelCycle = false;
+    } else {
+      const onlineServiceModules = typeof structureServiceModules.listOnlineStructureServiceModules === "function"
+        ? structureServiceModules.listOnlineStructureServiceModules(current.structureID)
+        : [];
+      let minNextCycleAt = Infinity;
+      for (const moduleItem of onlineServiceModules) {
+        const nextCycleAt = toPositiveInt(
+          moduleItem && moduleItem.moduleState && moduleItem.moduleState.serviceFuelNextCycleAt,
+          0,
+        );
+        if (nextCycleAt <= 0) {
+          minNextCycleAt = 0;
+          break;
+        }
+        if (nextCycleAt < minNextCycleAt) {
+          minNextCycleAt = nextCycleAt;
+        }
+      }
+      hasDueServiceFuelCycle = minNextCycleAt <= 0 || nowMs >= minNextCycleAt;
+      if (itemsWriteGen !== null) {
+        if (!hasDueServiceFuelCycle) {
+          nextServiceFuelCycleByStructureID.set(current.structureID, {
+            itemsGen: itemsWriteGen,
+            nextCycleAt: minNextCycleAt,
+          });
+        } else {
+          nextServiceFuelCycleByStructureID.delete(current.structureID);
+        }
+      }
+    }
     if (hasDueServiceFuelCycle && typeof structureServiceModules.syncStructureServiceModuleState === "function") {
       const serviceSync = structureServiceModules.syncStructureServiceModuleState(
         current.structureID,
@@ -3492,14 +3545,20 @@ function tickStructures(nowMs = Date.now()) {
         // transition. Continue this timer pass from that fresh row so a later
         // lifecycle write cannot put the old service state back.
         current = cloneValue(serviceSync.data);
+        cloned = true;
       }
     }
-    const flexFuelTick = structureFlexFuelRuntime.applyFlexServiceFuelCycle(
-      current,
-      nowMs,
-      { structureProximityCandidates: cache.rows },
-    );
-    current = flexFuelTick.structure;
+    const flexFuelTick = FLEX_STRUCTURE_TYPE_IDS.has(toPositiveInt(current.typeID, 0))
+      ? structureFlexFuelRuntime.applyFlexServiceFuelCycle(
+          current,
+          nowMs,
+          { structureProximityCandidates: cache.rows },
+        )
+      : { structure: current, changed: false, changes: [] };
+    if (flexFuelTick.structure !== current) {
+      current = flexFuelTick.structure;
+      cloned = true;
+    }
     timerInventoryChanges.push(...((flexFuelTick && flexFuelTick.changes) || []));
     if (
       flexFuelTick &&
@@ -3517,7 +3576,10 @@ function tickStructures(nowMs = Date.now()) {
       current,
       nowMs,
     );
-    current = autoMoonFuelTick.structure;
+    if (autoMoonFuelTick.structure !== current) {
+      current = autoMoonFuelTick.structure;
+      cloned = true;
+    }
     timerInventoryChanges.push(...((autoMoonFuelTick && autoMoonFuelTick.changes) || []));
     if (timerInventoryChanges.length > 0 || timerOfflinedModuleIDs.length > 0) {
       pendingTimerInventoryChanges.push({
@@ -3553,10 +3615,10 @@ function tickStructures(nowMs = Date.now()) {
     changed = changed || autoMoonFuelTick.changed === true;
 
     if (current.destroyedAt && current.unanchoring) {
-      current.unanchoring = null;
+      ensureMutableCurrent().unanchoring = null;
       changed = true;
     } else if (shouldCancelUnanchoringForState(current, nowMs)) {
-      current.unanchoring = null;
+      ensureMutableCurrent().unanchoring = null;
       changed = true;
     }
     const abandonAt = Number(current.abandonAt);
@@ -3567,26 +3629,29 @@ function tickStructures(nowMs = Date.now()) {
         currentUpkeepState !== STRUCTURE_UPKEEP_STATE.LOW_POWER ||
         !structureAllowsAbandonment(current)
       ) {
-        current.abandonAt = null;
-        current.abandonmentWarningAbandonAt = null;
-        current.abandonmentWarningRecipients = [];
+        const mutable = ensureMutableCurrent();
+        mutable.abandonAt = null;
+        mutable.abandonmentWarningAbandonAt = null;
+        mutable.abandonmentWarningRecipients = [];
         changed = true;
       } else if (nowMs >= abandonAt) {
-        current.upkeepState = STRUCTURE_UPKEEP_STATE.ABANDONED;
-        current.abandonAt = null;
-        current.abandonmentWarningAbandonAt = null;
-        current.abandonmentWarningRecipients = [];
+        const mutable = ensureMutableCurrent();
+        mutable.upkeepState = STRUCTURE_UPKEEP_STATE.ABANDONED;
+        mutable.abandonAt = null;
+        mutable.abandonmentWarningAbandonAt = null;
+        mutable.abandonmentWarningRecipients = [];
         changed = true;
-      } else if (maybeCreateImpendingAbandonNotifications(current, nowMs)) {
+      } else if (maybeCreateImpendingAbandonNotifications(ensureMutableCurrent(), nowMs)) {
         changed = true;
       }
     } else if (
       currentUpkeepState === STRUCTURE_UPKEEP_STATE.LOW_POWER &&
       structureAllowsAbandonment(current)
     ) {
-      current.abandonAt = resolveStructureAbandonAtFromFuelAnchor(nowMs);
-      current.abandonmentWarningAbandonAt = null;
-      current.abandonmentWarningRecipients = [];
+      const mutable = ensureMutableCurrent();
+      mutable.abandonAt = resolveStructureAbandonAtFromFuelAnchor(nowMs);
+      mutable.abandonmentWarningAbandonAt = null;
+      mutable.abandonmentWarningRecipients = [];
       changed = true;
     }
     if (
@@ -3596,6 +3661,7 @@ function tickStructures(nowMs = Date.now()) {
       Number(current.unanchoring) > 0 &&
       nowMs >= Number(current.unanchoring)
     ) {
+      ensureMutableCurrent();
       const recoveryResult = structureDockedRecoveryState.evacuateDockedCharactersFromStructure(
         current,
         { nowMs: toInt(nowMs, Date.now()) },
@@ -3638,7 +3704,10 @@ function tickStructures(nowMs = Date.now()) {
     }
 
     const reinforcementTiming = maybeApplyQueuedReinforcementTiming(current, nowMs);
-    current = reinforcementTiming.structure;
+    if (reinforcementTiming.structure !== current) {
+      current = reinforcementTiming.structure;
+      cloned = true;
+    }
     changed = changed || reinforcementTiming.changed;
     const repairPausedAt = toPositiveInt(current.timerPausedAt, 0);
     if (
@@ -3654,6 +3723,7 @@ function tickStructures(nowMs = Date.now()) {
           resolveStructureRepairHoldMs(repairPausedAt, nowMs),
         timerPausedAt: null,
       };
+      cloned = true;
       changed = true;
     }
 
@@ -3694,17 +3764,18 @@ function tickStructures(nowMs = Date.now()) {
       });
     }
   }
-  const updatedStructures = listStructures({
-    includeDestroyed: true,
-    refresh: false,
-  });
-  for (const structure of updatedStructures) {
-    const result = lazyRequire("./structureFlexBuiltIns").syncFlexServiceModule(structure);
+  const updatedRows = ensureStructureCache().rows;
+  const flexBuiltIns = lazyRequire("./structureFlexBuiltIns");
+  for (const structure of updatedRows) {
+    if (!structure || !FLEX_STRUCTURE_TYPE_IDS.has(toPositiveInt(structure.typeID, 0))) {
+      continue;
+    }
+    const result = flexBuiltIns.syncFlexServiceModule(structure);
     if (!result.success) {
       log.warn(`[StructureState] FLEX built-in sync failed for ${structure.structureID}: ${result.errorMsg}`);
     }
   }
-  return updatedStructures;
+  return updatedRows.slice();
 }
 
 function seedStructureForSession(session, typeToken, options = {}) {

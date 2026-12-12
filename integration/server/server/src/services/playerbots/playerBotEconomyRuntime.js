@@ -174,117 +174,183 @@ function isJitaStation(stationID) {
   }
 }
 
-// Open buy orders placed by players (not bots) outside Jita. Planning asks
-// the same question for many pilots in a row, so answers are kept for a few
-// seconds; a sale still checks the live order before it fills.
-const PLAYER_BUY_ORDERS_TTL_MS = 5_000;
-const playerBuyOrdersCache = new Map();
-let buyOrdersPartitionSnapshot = null;
+const preparedStmtCache = new WeakMap();
+const buyOrderSnapshotCache = new WeakMap();
+const botOwnerSigCache = new WeakMap();
+const jitaSellSnapshotCache = new WeakMap();
+const EMPTY_BUY_ROWS = Object.freeze([]);
+let marketMirrorClient = undefined;
 
-function readMarketDataVersion(db) {
-  if (!db || db.isRealSqlite !== true) return null;
-  try {
-    const row = db.prepare("PRAGMA data_version").get();
-    const dv = Number(row && row.data_version);
-    return Number.isSafeInteger(dv) ? dv : null;
-  } catch (_) {
+function getMarketMirror(db) {
+  if (typeof process !== "undefined" && process.env && process.env.EVEJS_PLAYER_BOTS_MARKET_MIRROR === "0") {
     return null;
   }
+  if (!db || db.isRealSqlite !== true || typeof db.filePath !== "string" || !db.filePath || db.filePath === ":memory:") {
+    return null;
+  }
+  if (marketMirrorClient === undefined) {
+    try {
+      marketMirrorClient = require("./playerBotMarketMirrorClient");
+    } catch (_) {
+      marketMirrorClient = null;
+    }
+  }
+  return marketMirrorClient ? marketMirrorClient.getMirrorForDb(db) : null;
 }
 
-function buildBuyOrdersPartition(db, dataVersion, botOwners) {
-  const rows = db.prepare(
-    "SELECT order_id, owner_id, is_corp, station_id, solar_system_id, region_id, type_id, price, vol_remaining, min_volume " +
-    "FROM market_orders WHERE bid = 1 AND state = 'open' AND vol_remaining > 0 AND solar_system_id != ? " +
-    "ORDER BY price DESC, issued_at",
-  ).all(JITA_SYSTEM_ID);
+function getPreparedStatement(db, sql) {
+  let map = preparedStmtCache.get(db);
+  if (!map) {
+    map = new Map();
+    preparedStmtCache.set(db, map);
+  }
+  let stmt = map.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    map.set(sql, stmt);
+  }
+  return stmt;
+}
+
+function getSqliteDataVersion(db) {
+  const isRealSqlite = Boolean(
+    db && (db.isRealSqlite === true || (db.constructor && db.constructor.name === "DatabaseSync")),
+  );
+  let dataVersion = null;
+  if (isRealSqlite) {
+    try {
+      const dvRow = getPreparedStatement(db, "PRAGMA data_version").get();
+      if (dvRow && Number.isSafeInteger(Number(dvRow.data_version))) {
+        dataVersion = Number(dvRow.data_version);
+      }
+    } catch (_) {
+      dataVersion = null;
+    }
+  }
+  return { isRealSqlite, dataVersion };
+}
+
+function isValidCorpFlag(value) {
+  return value !== null && value !== undefined && (Number(value) === 0 || Number(value) === 1);
+}
+
+function filterBotOwnedRows(rows) {
+  // Cleanup may only cancel orders owned by bot characters. A bot can be a
+  // member of a human-led corporation; its corporation's orders belong to
+  // that corporation and must never be treated as bot-owned cleanup work.
+  const runtime = economyBotRuntimeRef || (economyBotRuntimeRef = require("./playerBotRuntime"));
+  if (typeof runtime.hasBotProfile === "function") {
+    return rows.filter((row) => runtime.hasBotProfile(Number(row.owner_id)));
+  }
+  const bots = new Set(runtime.listBots()
+    .map((bot) => Number(bot.characterID) || 0)
+    .filter((characterID) => characterID > 0));
+  return rows.filter((row) => bots.has(Number(row.owner_id)));
+}
+
+function getBotOwnerSignature(ownerSet) {
+  if (!(ownerSet instanceof Set)) return "";
+  const cached = botOwnerSigCache.get(ownerSet);
+  if (cached && cached.size === ownerSet.size) return cached.sig;
+  const sig = [...ownerSet].sort((left, right) => left - right).join(",");
+  botOwnerSigCache.set(ownerSet, { size: ownerSet.size, sig });
+  return sig;
+}
+
+function buildBuyOrderSnapshot(allOpen, botOwnersSet, dataVersion, ownerSig) {
   const all = [];
   const byType = new Map();
   const byRegion = new Map();
   const byTypeRegion = new Map();
-  const byOrderID = new Map();
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    if (botOwners.has(Number(row.owner_id))) continue;
+  for (let i = 0; i < allOpen.length; i += 1) {
+    const row = allOpen[i];
+    if (botOwnersSet.has(Number(row.owner_id))) continue;
     all.push(row);
-    byOrderID.set(Number(row.order_id), row);
-    const tID = Math.trunc(Number(row.type_id)) || 0;
-    const rID = Math.trunc(Number(row.region_id)) || 0;
-    let tBucket = byType.get(tID);
-    if (!tBucket) { tBucket = []; byType.set(tID, tBucket); }
-    tBucket.push(row);
-    let rBucket = byRegion.get(rID);
-    if (!rBucket) { rBucket = []; byRegion.set(rID, rBucket); }
-    rBucket.push(row);
-    const trKey = `${tID}:${rID}`;
-    let trBucket = byTypeRegion.get(trKey);
-    if (!trBucket) { trBucket = []; byTypeRegion.set(trKey, trBucket); }
-    trBucket.push(row);
+    const rowTypeID = Math.trunc(Number(row.type_id)) || 0;
+    const rowRegionID = Math.trunc(Number(row.region_id)) || 0;
+    let typeBucket = byType.get(rowTypeID);
+    if (!typeBucket) {
+      typeBucket = [];
+      byType.set(rowTypeID, typeBucket);
+    }
+    typeBucket.push(row);
+    let regionBucket = byRegion.get(rowRegionID);
+    if (!regionBucket) {
+      regionBucket = [];
+      byRegion.set(rowRegionID, regionBucket);
+    }
+    regionBucket.push(row);
+    const typeRegionKey = `${rowTypeID}:${rowRegionID}`;
+    let typeRegionBucket = byTypeRegion.get(typeRegionKey);
+    if (!typeRegionBucket) {
+      typeRegionBucket = [];
+      byTypeRegion.set(typeRegionKey, typeRegionBucket);
+    }
+    typeRegionBucket.push(row);
   }
-  return { db, dataVersion, ownerCount: botOwners.size, at: Date.now(), all, byType, byRegion, byTypeRegion, byOrderID };
+  return {
+    dataVersion,
+    ownerSig,
+    all,
+    byType,
+    byRegion,
+    byTypeRegion,
+  };
 }
 
+function selectBuyOrderRows(snapshot, normalizedLimit, normalizedTypeID, normalizedRegionID) {
+  const bucket = normalizedTypeID > 0 && normalizedRegionID > 0
+    ? snapshot.byTypeRegion.get(`${normalizedTypeID}:${normalizedRegionID}`) || EMPTY_BUY_ROWS
+    : normalizedTypeID > 0
+      ? snapshot.byType.get(normalizedTypeID) || EMPTY_BUY_ROWS
+      : normalizedRegionID > 0
+        ? snapshot.byRegion.get(normalizedRegionID) || EMPTY_BUY_ROWS
+        : snapshot.all;
+  return bucket.slice(0, normalizedLimit).map((row) => ({ ...row }));
+}
+
+// Open buy orders placed by players (not bots) outside Jita.
 function listPlayerBuyOrders(limit = 50, typeID = null, regionID = null) {
-  const normalizedLimit = Math.max(1, Math.trunc(Number(limit) || 50));
-  const normalizedTypeID = Math.trunc(Number(typeID)) || 0;
-  const normalizedRegionID = Math.trunc(Number(regionID)) || 0;
   try {
+    const normalizedLimit = Math.max(1, Math.trunc(Number(limit) || 50));
+    const normalizedTypeID = Math.trunc(Number(typeID)) || 0;
+    const normalizedRegionID = Math.trunc(Number(regionID)) || 0;
     const db = openMarketDatabase();
-    const dv = readMarketDataVersion(db);
-    if (dv !== null) {
-      const botOwners = getBotOwnerIDs();
-      const now = Date.now();
-      if (
-        !buyOrdersPartitionSnapshot ||
-        buyOrdersPartitionSnapshot.db !== db ||
-        buyOrdersPartitionSnapshot.dataVersion !== dv ||
-        buyOrdersPartitionSnapshot.ownerCount !== botOwners.size ||
-        now - buyOrdersPartitionSnapshot.at >= 30_000
-      ) {
-        buyOrdersPartitionSnapshot = buildBuyOrdersPartition(db, dv, botOwners);
-      }
-      const bucket = normalizedTypeID > 0 && normalizedRegionID > 0
-        ? (buyOrdersPartitionSnapshot.byTypeRegion.get(`${normalizedTypeID}:${normalizedRegionID}`) || [])
-        : normalizedTypeID > 0
-          ? (buyOrdersPartitionSnapshot.byType.get(normalizedTypeID) || [])
-          : normalizedRegionID > 0
-            ? (buyOrdersPartitionSnapshot.byRegion.get(normalizedRegionID) || [])
-            : buyOrdersPartitionSnapshot.all;
-      return bucket.slice(0, normalizedLimit).map((row) => ({ ...row }));
+    if (!db) return [];
+    const botOwnersSet = getBotOwnerIDs();
+    const ownerSig = getBotOwnerSignature(botOwnersSet);
+    const mirror = getMarketMirror(db);
+    if (mirror) {
+      const snapshot = mirror.getBuyBucket(ownerSig, botOwnersSet);
+      return selectBuyOrderRows(snapshot, normalizedLimit, normalizedTypeID, normalizedRegionID);
     }
-  } catch (_) {
-    // Fall back to standard query cache for stubbed test databases.
-  }
-  const key = `${normalizedLimit}:${normalizedTypeID}:${normalizedRegionID}`;
-  const now = Date.now();
-  let cached = playerBuyOrdersCache.get(key);
-  if (!cached || now - cached.at >= PLAYER_BUY_ORDERS_TTL_MS) {
-    if (playerBuyOrdersCache.size > 2_000) {
-      for (const [cachedKey, entry] of playerBuyOrdersCache) {
-        if (now - entry.at >= PLAYER_BUY_ORDERS_TTL_MS) playerBuyOrdersCache.delete(cachedKey);
+    const { isRealSqlite, dataVersion } = getSqliteDataVersion(db);
+    if (isRealSqlite && dataVersion !== null) {
+      let snapshot = buyOrderSnapshotCache.get(db);
+      if (!snapshot || snapshot.dataVersion !== dataVersion || snapshot.ownerSig !== ownerSig) {
+        const sql =
+          "SELECT order_id, owner_id, is_corp, station_id, solar_system_id, region_id, type_id, price, vol_remaining, min_volume " +
+          "FROM market_orders WHERE bid = 1 AND state = 'open' AND vol_remaining > 0 AND solar_system_id != ? " +
+          "ORDER BY price DESC, issued_at";
+        const allOpen = getPreparedStatement(db, sql).all(JITA_SYSTEM_ID);
+        snapshot = buildBuyOrderSnapshot(allOpen, botOwnersSet, dataVersion, ownerSig);
+        buyOrderSnapshotCache.set(db, snapshot);
       }
+      return selectBuyOrderRows(snapshot, normalizedLimit, normalizedTypeID, normalizedRegionID);
     }
-    cached = { at: now, rows: queryPlayerBuyOrders(normalizedLimit, normalizedTypeID, normalizedRegionID) };
-    playerBuyOrdersCache.set(key, cached);
-  }
-  return cached.rows.map((row) => ({ ...row }));
-}
-
-function queryPlayerBuyOrders(normalizedLimit, normalizedTypeID, normalizedRegionID) {
-  try {
+    const botOwners = [...botOwnersSet];
     const typeClause = normalizedTypeID > 0 ? " AND type_id = ?" : "";
     const regionClause = normalizedRegionID > 0 ? " AND region_id = ?" : "";
-    const botOwners = [...getBotOwnerIDs()];
     const ownerClause = botOwners.length ? ` AND owner_id NOT IN (${botOwners.map(() => "?").join(",")})` : "";
     const parameters = normalizedTypeID > 0
       ? [JITA_SYSTEM_ID, normalizedTypeID, ...(normalizedRegionID ? [normalizedRegionID] : []), ...botOwners, normalizedLimit]
       : [JITA_SYSTEM_ID, ...(normalizedRegionID ? [normalizedRegionID] : []), ...botOwners, normalizedLimit];
-    const rows = openMarketDatabase().prepare(
+    return getPreparedStatement(
+      db,
       "SELECT order_id, owner_id, is_corp, station_id, solar_system_id, region_id, type_id, price, vol_remaining, min_volume " +
       "FROM market_orders WHERE bid = 1 AND state = 'open' AND vol_remaining > 0 AND solar_system_id != ? " +
       typeClause + regionClause + ownerClause + " ORDER BY price DESC, issued_at LIMIT ?",
     ).all(...parameters);
-    return rows;
   } catch (error) {
     return [];
   }
@@ -457,17 +523,34 @@ function findBestJitaSeedStation(needs, excludedStationIDs = []) {
 // Open sell orders bots still have in Jita (left from before the rule).
 function listBotSellOrdersInJita() {
   try {
-    const rows = openMarketDatabase().prepare(
+    const db = openMarketDatabase();
+    if (!db) return [];
+    const mirror = getMarketMirror(db);
+    if (mirror) {
+      const filtered = filterBotOwnedRows(mirror.openSellOrdersJita);
+      return filtered.map((row) => ({ ...row }));
+    }
+    const { isRealSqlite, dataVersion } = getSqliteDataVersion(db);
+    if (isRealSqlite && dataVersion !== null) {
+      const cached = jitaSellSnapshotCache.get(db);
+      if (cached && cached.dataVersion === dataVersion) {
+        return cached.rows.map((row) => ({ ...row }));
+      }
+    }
+    const rows = getPreparedStatement(
+      db,
       "SELECT order_id, owner_id, station_id, type_id, vol_remaining FROM market_orders " +
       "WHERE bid = 0 AND state = 'open' AND solar_system_id = ?",
     ).all(JITA_SYSTEM_ID);
-    // Cleanup may only cancel orders owned by bot characters. A bot can be a
-    // member of a human-led corporation; its corporation's orders belong to
-    // that corporation and must never be treated as bot-owned cleanup work.
-    const bots = new Set(require("./playerBotRuntime").listBots()
-      .map((bot) => Number(bot.characterID) || 0)
-      .filter((characterID) => characterID > 0));
-    return rows.filter((row) => bots.has(Number(row.owner_id)));
+    const filtered = filterBotOwnedRows(rows);
+    if (isRealSqlite && dataVersion !== null) {
+      jitaSellSnapshotCache.set(db, {
+        dataVersion,
+        rows: filtered.map((row) => ({ ...row })),
+      });
+      return filtered.map((row) => ({ ...row }));
+    }
+    return filtered;
   } catch (error) {
     return [];
   }
@@ -476,9 +559,44 @@ function listBotSellOrdersInJita() {
 // Snapshot the owner's open orders for durable listing reconciliation.
 function listOpenSellOrders(ownerID, stationID, typeID) {
   try {
-    const orders = openMarketDatabase().prepare(
+    const db = openMarketDatabase();
+    const mirror = getMarketMirror(db);
+    if (mirror) {
+      const numOwnerID = Number(ownerID);
+      const numStationID = Number(stationID);
+      const numTypeID = Number(typeID);
+      const ownerRows = Number.isFinite(numOwnerID) ? mirror.openByOwner.get(numOwnerID) : null;
+      const orders = [];
+      if (ownerRows) {
+        for (let i = 0; i < ownerRows.length; i += 1) {
+          const row = ownerRows[i];
+          if (
+            row.owner_id !== null && Number(row.owner_id) === numOwnerID &&
+            isValidCorpFlag(row.is_corp) &&
+            row.state === "open" &&
+            row.station_id !== null && Number(row.station_id) === numStationID &&
+            row.type_id !== null && Number(row.type_id) === numTypeID &&
+            row.bid !== null && Number(row.bid) === 0
+          ) {
+            orders.push({
+              order_id: row.order_id,
+              owner_id: row.owner_id,
+              station_id: row.station_id,
+              type_id: row.type_id,
+              price: row.price,
+              vol_entered: row.vol_entered,
+              vol_remaining: row.vol_remaining,
+              updated_at: row.updated_at,
+            });
+          }
+        }
+      }
+      return { success: true, orders };
+    }
+    const orders = getPreparedStatement(
+      db,
       "SELECT order_id, owner_id, station_id, type_id, price, vol_entered, vol_remaining, updated_at " +
-      "FROM market_orders WHERE owner_id = ? AND station_id = ? AND type_id = ? AND bid = 0 AND state = 'open'",
+      "FROM market_orders WHERE owner_id = ? AND is_corp IN (0, 1) AND state = 'open' AND station_id = ? AND type_id = ? AND bid = 0",
     ).all(Number(ownerID), Number(stationID), Number(typeID));
     return { success: true, orders };
   } catch (error) {
@@ -489,11 +607,50 @@ function listOpenSellOrders(ownerID, stationID, typeID) {
 // A bot's open buy orders, optionally at one station and of one type.
 function listOpenBuyOrders(ownerID, stationID = 0, typeID = 0) {
   try {
-    const clauses = ["owner_id = ?", "bid = 1", "state = 'open'", "vol_remaining > 0"];
+    const db = openMarketDatabase();
+    const mirror = getMarketMirror(db);
+    if (mirror) {
+      const numOwnerID = Number(ownerID);
+      const numStationID = Number(stationID);
+      const numTypeID = Number(typeID);
+      const filterStation = numStationID > 0;
+      const filterType = numTypeID > 0;
+      const ownerRows = Number.isFinite(numOwnerID) ? mirror.openByOwner.get(numOwnerID) : null;
+      const orders = [];
+      if (ownerRows) {
+        for (let i = 0; i < ownerRows.length; i += 1) {
+          const row = ownerRows[i];
+          if (
+            row.owner_id !== null && Number(row.owner_id) === numOwnerID &&
+            isValidCorpFlag(row.is_corp) &&
+            row.state === "open" &&
+            row.bid !== null && Number(row.bid) === 1 &&
+            row.vol_remaining !== null && Number(row.vol_remaining) > 0 &&
+            (!filterStation || (row.station_id !== null && Number(row.station_id) === numStationID)) &&
+            (!filterType || (row.type_id !== null && Number(row.type_id) === numTypeID))
+          ) {
+            orders.push({
+              order_id: row.order_id,
+              owner_id: row.owner_id,
+              station_id: row.station_id,
+              region_id: row.region_id,
+              type_id: row.type_id,
+              price: row.price,
+              vol_entered: row.vol_entered,
+              vol_remaining: row.vol_remaining,
+              escrow: row.escrow,
+            });
+          }
+        }
+      }
+      return { success: true, orders };
+    }
+    const clauses = ["owner_id = ?", "is_corp IN (0, 1)", "state = 'open'", "bid = 1", "vol_remaining > 0"];
     const parameters = [Number(ownerID)];
     if (Number(stationID) > 0) { clauses.push("station_id = ?"); parameters.push(Number(stationID)); }
     if (Number(typeID) > 0) { clauses.push("type_id = ?"); parameters.push(Number(typeID)); }
-    const orders = openMarketDatabase().prepare(
+    const orders = getPreparedStatement(
+      db,
       "SELECT order_id, owner_id, station_id, region_id, type_id, price, vol_entered, vol_remaining, escrow " +
       `FROM market_orders WHERE ${clauses.join(" AND ")}`,
     ).all(...parameters);
@@ -506,8 +663,50 @@ function listOpenBuyOrders(ownerID, stationID = 0, typeID = 0) {
 // Every open order (buy and sell) of one owner.
 function listOpenOrdersForOwner(ownerID) {
   try {
-    return openMarketDatabase().prepare(
-      "SELECT order_id, bid, station_id, type_id, vol_remaining FROM market_orders WHERE owner_id = ? AND state = 'open'",
+    const db = openMarketDatabase();
+    const mirror = getMarketMirror(db);
+    if (mirror) {
+      const numOwnerID = Number(ownerID);
+      const ownerRows = Number.isFinite(numOwnerID) ? mirror.openByOwner.get(numOwnerID) : null;
+      const orders = [];
+      if (ownerRows) {
+        for (let i = 0; i < ownerRows.length; i += 1) {
+          const row = ownerRows[i];
+          if (
+            row.owner_id !== null && Number(row.owner_id) === numOwnerID &&
+            isValidCorpFlag(row.is_corp) &&
+            row.state === "open"
+          ) {
+            orders.push({
+              order_id: row.order_id,
+              bid: row.bid,
+              station_id: row.station_id,
+              type_id: row.type_id,
+              vol_remaining: row.vol_remaining,
+            });
+          }
+        }
+      }
+      return orders;
+    }
+    return getPreparedStatement(
+      db,
+      "SELECT order_id, bid, station_id, type_id, vol_remaining FROM market_orders WHERE owner_id = ? AND is_corp IN (0, 1) AND state = 'open'",
+    ).all(Number(ownerID));
+  } catch (error) {
+    return [];
+  }
+}
+
+// Detailed open-order snapshot for order-slot hygiene and cap recovery.
+function listOpenOrdersForOwnerDetailed(ownerID) {
+  try {
+    const db = openMarketDatabase();
+    return getPreparedStatement(
+      db,
+      "SELECT order_id, bid, station_id, type_id, price, vol_entered, vol_remaining, escrow, issued_at, updated_at " +
+      "FROM market_orders WHERE owner_id = ? AND is_corp IN (0, 1) AND state = 'open' " +
+      "ORDER BY issued_at ASC, (price * vol_remaining) ASC, order_id ASC",
     ).all(Number(ownerID));
   } catch (error) {
     return [];
@@ -517,7 +716,14 @@ function listOpenOrdersForOwner(ownerID) {
 // Lowest Jita seed ask with stock: the reference traders price against.
 function getJitaReferencePrice(typeID) {
   try {
-    const row = openMarketDatabase().prepare(
+    const db = openMarketDatabase();
+    const mirror = getMarketMirror(db);
+    if (mirror) {
+      const price = Number(mirror.jitaSeedPriceByType.get(Number(typeID)));
+      return Number.isFinite(price) && price > 0 ? price : 0;
+    }
+    const row = getPreparedStatement(
+      db,
       "SELECT MIN(price) AS price FROM seed_stock WHERE type_id = ? AND solar_system_id = ? AND quantity > 0",
     ).get(Number(typeID), JITA_SYSTEM_ID);
     const price = Number(row && row.price);
@@ -529,7 +735,26 @@ function getJitaReferencePrice(typeID) {
 
 function getOpenOrder(orderID) {
   try {
-    return openMarketDatabase().prepare(
+    const db = openMarketDatabase();
+    const mirror = getMarketMirror(db);
+    if (mirror) {
+      const id = Number(orderID);
+      const row = Number.isFinite(id) ? mirror.openByOrderId.get(id) : null;
+      if (row) {
+        return {
+          order_id: row.order_id,
+          owner_id: row.owner_id,
+          station_id: row.station_id,
+          type_id: row.type_id,
+          price: row.price,
+          vol_remaining: row.vol_remaining,
+          bid: row.bid,
+          state: row.state,
+        };
+      }
+    }
+    return getPreparedStatement(
+      db,
       "SELECT order_id, owner_id, station_id, type_id, price, vol_remaining, bid, state FROM market_orders WHERE order_id = ?",
     ).get(Number(orderID)) || null;
   } catch (error) {
@@ -539,7 +764,32 @@ function getOpenOrder(orderID) {
 
 function getPlayerBuyOrder(orderID) {
   try {
-    const row = openMarketDatabase().prepare(
+    const db = openMarketDatabase();
+    const mirror = getMarketMirror(db);
+    if (mirror) {
+      const id = Number(orderID);
+      const row = Number.isFinite(id) ? mirror.openByOrderId.get(id) : null;
+      if (!row || Number(row.bid) !== 1 || row.state !== "open" || Number(row.vol_remaining) <= 0 ||
+          Number(row.solar_system_id) === JITA_SYSTEM_ID || getBotOwnerIDs().has(Number(row.owner_id))) {
+        return null;
+      }
+      return {
+        order_id: row.order_id,
+        owner_id: row.owner_id,
+        is_corp: row.is_corp,
+        station_id: row.station_id,
+        solar_system_id: row.solar_system_id,
+        region_id: row.region_id,
+        type_id: row.type_id,
+        price: row.price,
+        vol_remaining: row.vol_remaining,
+        min_volume: row.min_volume,
+        bid: row.bid,
+        state: row.state,
+      };
+    }
+    const row = getPreparedStatement(
+      db,
       "SELECT order_id, owner_id, is_corp, station_id, solar_system_id, region_id, type_id, price, vol_remaining, min_volume, bid, state " +
       "FROM market_orders WHERE order_id = ?",
     ).get(Number(orderID));
@@ -553,6 +803,7 @@ function getPlayerBuyOrder(orderID) {
 
 module.exports = {
   listOpenOrdersForOwner,
+  listOpenOrdersForOwnerDetailed,
   BOT_HUB_STATION_ID,
   REGIONAL_HUB_STATION_IDS,
   getHubStationIDForBot,

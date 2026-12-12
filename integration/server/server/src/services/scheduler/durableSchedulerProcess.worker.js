@@ -150,6 +150,232 @@ function readJob(jobID) {
   return result && result.success ? result.data : null;
 }
 
+const FAR_FUTURE_EXPIRE_TYPE = "market-order.expire";
+const FAR_FUTURE_THRESHOLD_MS = 300_000;
+const FAR_FUTURE_PROMOTE_LOOKAHEAD_MS = 60_000;
+
+let indexedTableRef = null;
+const jobsByType = new Map();
+const jobTypeByID = new Map();
+const hotJobIDs = new Set();
+const farFutureExpire = new Map();
+let earliestFarExpireMs = Number.POSITIVE_INFINITY;
+let earliestFarExpireDirty = false;
+let farBucketVersion = 0;
+
+function isFarFutureExpireJob(job, nowMs) {
+  if (
+    !job ||
+    job.state !== "scheduled" ||
+    job.type !== FAR_FUTURE_EXPIRE_TYPE ||
+    isUrgentJob(job)
+  ) {
+    return false;
+  }
+  const dueAtMs = Number(job.dueAtMs || 0);
+  return Number.isFinite(dueAtMs) && dueAtMs > nowMs + FAR_FUTURE_THRESHOLD_MS;
+}
+
+function removeJobFromIndex(jobID) {
+  if (indexedTableRef === null) return;
+  const prevType = jobTypeByID.get(jobID);
+  if (prevType !== undefined) {
+    jobTypeByID.delete(jobID);
+    const typeSet = jobsByType.get(prevType);
+    if (typeSet) {
+      typeSet.delete(jobID);
+      if (typeSet.size === 0) jobsByType.delete(prevType);
+    }
+  }
+  hotJobIDs.delete(jobID);
+  const prevFarDue = farFutureExpire.get(jobID);
+  if (prevFarDue !== undefined) {
+    farFutureExpire.delete(jobID);
+    farBucketVersion += 1;
+    if (farFutureExpire.size === 0) {
+      earliestFarExpireMs = Number.POSITIVE_INFINITY;
+      earliestFarExpireDirty = false;
+    } else if (prevFarDue === earliestFarExpireMs) {
+      earliestFarExpireDirty = true;
+    }
+  }
+}
+
+function syncJobIndex(jobID, job, nowMs = Date.now()) {
+  if (indexedTableRef === null) return;
+  if (!job || typeof job !== "object") {
+    removeJobFromIndex(jobID);
+    return;
+  }
+  const nextType = String(job.type || "");
+  const prevType = jobTypeByID.get(jobID);
+  if (prevType !== nextType) {
+    if (prevType !== undefined) {
+      const oldSet = jobsByType.get(prevType);
+      if (oldSet) {
+        oldSet.delete(jobID);
+        if (oldSet.size === 0) jobsByType.delete(prevType);
+      }
+    }
+    jobTypeByID.set(jobID, nextType);
+    let nextSet = jobsByType.get(nextType);
+    if (!nextSet) {
+      nextSet = new Set();
+      jobsByType.set(nextType, nextSet);
+    }
+    nextSet.add(jobID);
+  }
+  const prevFarDue = farFutureExpire.get(jobID);
+  if (isFarFutureExpireJob(job, nowMs)) {
+    const dueAtMs = Number(job.dueAtMs || 0);
+    hotJobIDs.delete(jobID);
+    farFutureExpire.set(jobID, dueAtMs);
+    if (prevFarDue === undefined || prevFarDue !== dueAtMs) farBucketVersion += 1;
+    if (dueAtMs < earliestFarExpireMs) {
+      earliestFarExpireMs = dueAtMs;
+    } else if (prevFarDue !== undefined && prevFarDue === earliestFarExpireMs && dueAtMs > prevFarDue) {
+      earliestFarExpireDirty = true;
+    }
+  } else {
+    if (prevFarDue !== undefined) {
+      farFutureExpire.delete(jobID);
+      farBucketVersion += 1;
+      if (farFutureExpire.size === 0) {
+        earliestFarExpireMs = Number.POSITIVE_INFINITY;
+        earliestFarExpireDirty = false;
+      } else if (prevFarDue === earliestFarExpireMs) {
+        earliestFarExpireDirty = true;
+      }
+    }
+    hotJobIDs.add(jobID);
+  }
+}
+
+function rebuildJobIndexes(table, nowMs = Date.now()) {
+  jobsByType.clear();
+  jobTypeByID.clear();
+  hotJobIDs.clear();
+  farFutureExpire.clear();
+  earliestFarExpireMs = Number.POSITIVE_INFINITY;
+  earliestFarExpireDirty = false;
+  farBucketVersion += 1;
+  indexedTableRef = table;
+  if (!table || typeof table !== "object") return;
+  for (const jobID in table) {
+    const job = table[jobID];
+    if (!job || typeof job !== "object") continue;
+    const type = String(job.type || "");
+    jobTypeByID.set(jobID, type);
+    let typeSet = jobsByType.get(type);
+    if (!typeSet) {
+      typeSet = new Set();
+      jobsByType.set(type, typeSet);
+    }
+    typeSet.add(jobID);
+    if (isFarFutureExpireJob(job, nowMs)) {
+      const dueAtMs = Number(job.dueAtMs || 0);
+      farFutureExpire.set(jobID, dueAtMs);
+      if (dueAtMs < earliestFarExpireMs) earliestFarExpireMs = dueAtMs;
+    } else {
+      hotJobIDs.add(jobID);
+    }
+  }
+}
+
+function ensureJobIndexes(table, nowMs = Date.now()) {
+  if (table !== indexedTableRef) {
+    rebuildJobIndexes(table, nowMs);
+  }
+  return table;
+}
+
+function recomputeEarliestFarExpire() {
+  let min = Number.POSITIVE_INFINITY;
+  for (const dueAtMs of farFutureExpire.values()) {
+    if (dueAtMs < min) min = dueAtMs;
+  }
+  earliestFarExpireMs = min;
+  earliestFarExpireDirty = false;
+}
+
+function promoteDueFarExpire(table, nowMs) {
+  if (farFutureExpire.size === 0) {
+    earliestFarExpireMs = Number.POSITIVE_INFINITY;
+    earliestFarExpireDirty = false;
+    return;
+  }
+  if (earliestFarExpireDirty) {
+    recomputeEarliestFarExpire();
+    if (farFutureExpire.size === 0) return;
+  }
+  if (nowMs + FAR_FUTURE_PROMOTE_LOOKAHEAD_MS < earliestFarExpireMs) {
+    return;
+  }
+  const cutoff = nowMs + FAR_FUTURE_THRESHOLD_MS;
+  let nextMin = Number.POSITIVE_INFINITY;
+  let promoted = false;
+  for (const [jobID, dueAtMs] of farFutureExpire) {
+    const job = table[jobID];
+    if (!job || job.state !== "scheduled" || job.type !== FAR_FUTURE_EXPIRE_TYPE || isUrgentJob(job)) {
+      farFutureExpire.delete(jobID);
+      if (job) hotJobIDs.add(jobID);
+      promoted = true;
+      continue;
+    }
+    const actualDue = Number(job.dueAtMs || 0);
+    if (!Number.isFinite(actualDue) || actualDue <= cutoff) {
+      farFutureExpire.delete(jobID);
+      hotJobIDs.add(jobID);
+      promoted = true;
+    } else {
+      if (actualDue !== dueAtMs) farFutureExpire.set(jobID, actualDue);
+      if (actualDue < nextMin) nextMin = actualDue;
+    }
+  }
+  earliestFarExpireMs = nextMin;
+  earliestFarExpireDirty = false;
+  if (promoted) farBucketVersion += 1;
+}
+
+function normalizeQuerySet(value) {
+  const entries = Array.isArray(value) ? value : value ? [value] : [];
+  return new Set(entries.map((entry) => String(entry || "").trim()).filter(Boolean));
+}
+
+function listJobsIndexed(payload = {}) {
+  const table = ensureJobIndexes(readJobs());
+  const safeQuery = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+  const nativeTypes = normalizeQuerySet(safeQuery.types || safeQuery.type);
+  const typeFilter = nativeTypes.size > 0
+    ? nativeTypes
+    : normalizeQuerySet(safeQuery.jobTypes || safeQuery.jobType);
+  if (typeFilter.size > 0) {
+    const subset = Object.create(null);
+    for (const type of typeFilter) {
+      const ids = jobsByType.get(type);
+      if (!ids || ids.size === 0) continue;
+      for (const jobID of ids) {
+        const job = table[jobID];
+        if (job) subset[jobID] = job;
+      }
+    }
+    const queryForFilter = nativeTypes.size > 0
+      ? safeQuery
+      : { ...safeQuery, types: [...typeFilter] };
+    return listScheduledJobs(subset, queryForFilter);
+  }
+  const stateFilter = normalizeQuerySet(safeQuery.states || safeQuery.state);
+  if (stateFilter.size > 0 && !stateFilter.has("scheduled")) {
+    const subset = Object.create(null);
+    for (const jobID of hotJobIDs) {
+      const job = table[jobID];
+      if (job) subset[jobID] = job;
+    }
+    return listScheduledJobs(subset, safeQuery);
+  }
+  return listScheduledJobs(table, safeQuery);
+}
+
 function writeJob(jobID, job) {
   const result = database.write(TABLE_NAME, `/${jobID}`, cloneValue(job));
   if (!result || result.success !== true) {
@@ -157,6 +383,7 @@ function writeJob(jobID, job) {
     error.code = "SCHEDULED_JOB_WRITE_FAILED";
     throw error;
   }
+  syncJobIndex(jobID, job);
 }
 
 async function commitJobs() {
@@ -180,32 +407,72 @@ async function removeJob(jobID) {
     error.code = "SCHEDULED_JOB_REMOVE_FAILED";
     throw error;
   }
+  removeJobFromIndex(jobID);
   return true;
 }
 
+let nextWakeSuppressedByCap = false;
+let suppressedEarliestDueAtMs = Number.POSITIVE_INFINITY;
+
 function nextWakeAtMs(nowMs = Date.now()) {
-  if (dispatchPaused) return null;
-  const jobs = Object.values(readJobs()).filter(Boolean);
-  const activeLeases = jobs.filter((job) =>
-    job.state === "running" && Number(job.leaseUntilMs || 0) > nowMs,
-  ).length;
+  if (dispatchPaused) {
+    nextWakeSuppressedByCap = false;
+    suppressedEarliestDueAtMs = Number.POSITIVE_INFINITY;
+    return null;
+  }
+  const table = ensureJobIndexes(readJobs(), nowMs);
+  promoteDueFarExpire(table, nowMs);
+  let activeLeases = 0;
+  let earliestActiveLease = Number.POSITIVE_INFINITY;
+  let earliestNormalDue = Number.POSITIVE_INFINITY;
+  let earliestUrgentDue = Number.POSITIVE_INFINITY;
+  for (const jobID of hotJobIDs) {
+    const job = table[jobID];
+    if (!job || job.state === DEAD_LETTER_STATE) continue;
+    if (job.state === "running") {
+      const leaseUntilMs = Number(job.leaseUntilMs || 0);
+      if (leaseUntilMs > nowMs) {
+        activeLeases += 1;
+        if (leaseUntilMs < earliestActiveLease) earliestActiveLease = leaseUntilMs;
+      } else if (isUrgentJob(job)) {
+        if (nowMs < earliestUrgentDue) earliestUrgentDue = nowMs;
+      } else if (nowMs < earliestNormalDue) {
+        earliestNormalDue = nowMs;
+      }
+    } else if (job.state === "scheduled") {
+      const dueAtMs = Number(job.dueAtMs || 0);
+      if (dueAtMs >= 0) {
+        if (isUrgentJob(job)) {
+          if (dueAtMs < earliestUrgentDue) earliestUrgentDue = dueAtMs;
+        } else if (dueAtMs < earliestNormalDue) {
+          earliestNormalDue = dueAtMs;
+        }
+      }
+    }
+  }
+  if (farFutureExpire.size > 0 && earliestFarExpireMs >= 0 && earliestFarExpireMs < earliestNormalDue) {
+    earliestNormalDue = earliestFarExpireMs;
+  }
   const availableSlots = Math.max(0, MAX_CONCURRENT_DISPATCH - activeLeases);
   const urgentSlots = Math.max(0, MAX_CONCURRENT_DISPATCH + URGENT_EXTRA_SLOTS - activeLeases);
-  let next = Number.POSITIVE_INFINITY;
-  for (const job of jobs) {
-    if (job.state === DEAD_LETTER_STATE) continue;
-    let candidate = Number.POSITIVE_INFINITY;
-    const slots = isUrgentJob(job) ? urgentSlots : availableSlots;
-    if (job.state === "running") {
-      // A full dispatcher wakes when the first live lease runs out.
-      const leaseUntilMs = Number(job.leaseUntilMs || 0);
-      if (leaseUntilMs <= nowMs && slots > 0) candidate = nowMs;
-      else if (leaseUntilMs > nowMs) candidate = leaseUntilMs;
-    } else if (job.state === "scheduled" && slots > 0) {
-      candidate = Number(job.dueAtMs || 0);
+  let next = earliestActiveLease;
+  let suppressed = Number.POSITIVE_INFINITY;
+  if (earliestNormalDue < Number.POSITIVE_INFINITY) {
+    if (availableSlots > 0) {
+      if (earliestNormalDue < next) next = earliestNormalDue;
+    } else if (earliestNormalDue < suppressed) {
+      suppressed = earliestNormalDue;
     }
-    if (candidate >= 0 && candidate < next) next = candidate;
   }
+  if (earliestUrgentDue < Number.POSITIVE_INFINITY) {
+    if (urgentSlots > 0) {
+      if (earliestUrgentDue < next) next = earliestUrgentDue;
+    } else if (earliestUrgentDue < suppressed) {
+      suppressed = earliestUrgentDue;
+    }
+  }
+  nextWakeSuppressedByCap = Number.isFinite(suppressed);
+  suppressedEarliestDueAtMs = suppressed;
   return Number.isFinite(next) ? Math.max(nowMs, next) : null;
 }
 
@@ -243,8 +510,22 @@ function armTimer() {
 // job leaves the timer where it is; that wake finds nothing due and rescans.
 function armTimerAt(wakeAtMs) {
   if (dispatchPaused) return;
+  if (nextWakeSuppressedByCap && wakeAtMs < suppressedEarliestDueAtMs) {
+    suppressedEarliestDueAtMs = wakeAtMs;
+  }
   if (timer && armedWakeAtMs !== null && armedWakeAtMs <= wakeAtMs) return;
   setWakeTimer(Math.max(Date.now(), wakeAtMs));
+}
+
+// O(1) wakeup after freeing a running slot without rescanning all future jobs.
+function wakeAfterSlotRelease(releasedRunning, nextDueAtMs = null) {
+  if (dispatchPaused) return;
+  if (nextDueAtMs !== null) {
+    armTimerAt(nextDueAtMs);
+  }
+  if (releasedRunning && (nextWakeSuppressedByCap || !timer)) {
+    armTimerAt(Number.isFinite(suppressedEarliestDueAtMs) ? suppressedEarliestDueAtMs : Date.now());
+  }
 }
 
 // Dispatch passes whose leases are written but not yet saved and published. Shutdown waits for
@@ -267,26 +548,44 @@ async function leaseDueJobs() {
   if (closing || database.isShutdownInProgress() || dispatchPaused) return null;
   const leasedJobs = [];
   const nowMs = Date.now();
-  const jobs = Object.values(readJobs())
-    .filter(Boolean)
-    .sort((left, right) => (Number(isUrgentJob(right)) - Number(isUrgentJob(left))) ||
+  const table = ensureJobIndexes(readJobs(), nowMs);
+  promoteDueFarExpire(table, nowMs);
+  let activeLeases = 0;
+  const dueCandidates = [];
+  for (const jobID of hotJobIDs) {
+    const job = table[jobID];
+    if (!job || job.state === DEAD_LETTER_STATE) continue;
+    if (job.state === "running") {
+      if (Number(job.leaseUntilMs || 0) > nowMs) {
+        activeLeases += 1;
+      } else {
+        dueCandidates.push(job);
+      }
+    } else if (job.state === "scheduled" && Number(job.dueAtMs || 0) <= nowMs) {
+      dueCandidates.push(job);
+    }
+  }
+  if (dueCandidates.length === 0) {
+    return leasedJobs;
+  }
+  if (dueCandidates.length > 1) {
+    dueCandidates.sort((left, right) => (Number(isUrgentJob(right)) - Number(isUrgentJob(left))) ||
       (Number(left.dueAtMs) - Number(right.dueAtMs)));
-  const activeLeases = jobs.filter((job) =>
-    job.state === "running" && Number(job.leaseUntilMs || 0) > nowMs,
-  ).length;
+  }
   let availableSlots = Math.max(0, MAX_CONCURRENT_DISPATCH - activeLeases);
   // Urgent jobs sort first and may run up to URGENT_EXTRA_SLOTS past the cap.
   let urgentSlots = Math.max(0, MAX_CONCURRENT_DISPATCH + URGENT_EXTRA_SLOTS - activeLeases);
-  for (const current of jobs) {
+  for (const current of dueCandidates) {
     const urgent = isUrgentJob(current);
     if (urgent ? urgentSlots <= 0 : availableSlots <= 0) {
+      nextWakeSuppressedByCap = true;
+      const candidateDue = current.state === "running" ? nowMs : Number(current.dueAtMs || nowMs);
+      if (candidateDue < suppressedEarliestDueAtMs) suppressedEarliestDueAtMs = candidateDue;
       if (urgent) continue;
       break;
     }
     let job = current;
-    if (job.state === DEAD_LETTER_STATE) continue;
     if (job.state === "running") {
-      if (Number(job.leaseUntilMs || 0) > nowMs) continue;
       job = {
         ...job,
         state: "scheduled",
@@ -295,7 +594,6 @@ async function leaseDueJobs() {
         leaseUntilMs: 0,
       };
     }
-    if (job.state !== "scheduled" || Number(job.dueAtMs) > nowMs) continue;
     const leased = {
       ...job,
       state: "running",
@@ -487,11 +785,16 @@ async function handleCommand(command, payload = {}, { metadata }) {
   if (command === "cancelMany") {
     const unique = [...new Set((Array.isArray(payload.jobIDs) ? payload.jobIDs : []).map(normalizeJobID))];
     let cancelled = 0;
+    let releasedRunning = false;
     for (const jobID of unique) {
-      if (readJob(jobID)) cancelled += 1;
+      const existing = readJob(jobID);
+      if (existing) {
+        cancelled += 1;
+        if (existing.state === "running") releasedRunning = true;
+      }
       await removeJob(jobID);
     }
-    if (cancelled > 0) armTimer();
+    if (releasedRunning) wakeAfterSlotRelease(true);
     return { cancelled };
   }
   if (command === "wakeEarlier") {
@@ -519,14 +822,17 @@ async function handleCommand(command, payload = {}, { metadata }) {
     return cloneValue(next);
   }
   if (command === "cancel") {
-    await removeJob(normalizeJobID(payload.jobID));
-    armTimer();
+    const jobID = normalizeJobID(payload.jobID);
+    const existing = readJob(jobID);
+    const wasRunning = Boolean(existing && existing.state === "running");
+    await removeJob(jobID);
+    if (wasRunning) wakeAfterSlotRelease(true);
     return true;
   }
   if (command === "ack") {
     const current = requireLease(payload);
     await removeJob(current.jobID);
-    armTimer();
+    wakeAfterSlotRelease(true);
     return true;
   }
   if (command === "validateLease") {
@@ -552,18 +858,40 @@ async function handleCommand(command, payload = {}, { metadata }) {
       updatedAtMs: Date.now(),
     };
     writeJob(current.jobID, next);
-    armTimer();
+    wakeAfterSlotRelease(true, deadLettered ? null : next.dueAtMs);
     return cloneValue(next);
   }
   if (command === "get") {
     return cloneValue(readJob(payload.jobID) || null);
   }
   if (command === "list") {
-    return listScheduledJobs(readJobs(), payload);
+    return listJobsIndexed(payload);
   }
   const error = new Error(`Unknown scheduler command: ${command}`);
   error.code = "SCHEDULER_COMMAND_UNKNOWN";
   throw error;
+}
+
+let schedulerShrinkTimer = null;
+
+function shrinkSchedulerSqliteMemory() {
+  if (process.env.EVEJS_SCHEDULER_SQLITE_SHRINK === "0") {
+    return false;
+  }
+  try {
+    const sqliteStore = require(path.join(__dirname, "../../gameStore/sqliteStore"));
+    if (sqliteStore && typeof sqliteStore.shrinkMemory === "function") {
+      return sqliteStore.shrinkMemory();
+    }
+  } catch (_) {}
+  return false;
+}
+
+function stopSchedulerShrinkTimer() {
+  if (schedulerShrinkTimer) {
+    if (typeof clearInterval === "function") clearInterval(schedulerShrinkTimer);
+    schedulerShrinkTimer = null;
+  }
 }
 
 createOrderedProcessHost({
@@ -572,11 +900,32 @@ createOrderedProcessHost({
     database.ensureTable(TABLE_NAME);
     publishEvent = publish;
     armTimer();
+    shrinkSchedulerSqliteMemory();
+    if (
+      !schedulerShrinkTimer &&
+      typeof setInterval === "function" &&
+      process.env.EVEJS_SCHEDULER_SQLITE_SHRINK !== "0"
+    ) {
+      const shrinkIntervalMs = Math.max(
+        10_000,
+        Math.trunc(Number(process.env.EVEJS_SCHEDULER_SQLITE_SHRINK_INTERVAL_MS) || 5 * 60 * 1000),
+      );
+      schedulerShrinkTimer = setInterval(() => {
+        if (closing || (typeof database.isShutdownInProgress === "function" && database.isShutdownInProgress())) {
+          return;
+        }
+        shrinkSchedulerSqliteMemory();
+      }, shrinkIntervalMs);
+      if (typeof schedulerShrinkTimer.unref === "function") {
+        schedulerShrinkTimer.unref();
+      }
+    }
   },
   handleCommand(command, payload, context) {
     return runInJobLane(() => handleCommand(command, payload, context));
   },
   async onShutdown() {
+    stopSchedulerShrinkTimer();
     closing = true;
     if (timer) clearTimeout(timer);
     timer = null;

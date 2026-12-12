@@ -343,8 +343,24 @@ function getBotCount() {
 function getBotByCharacterID(characterID) {
   const id = Math.trunc(Number(characterID) || 0);
   if (!Number.isSafeInteger(id) || id <= 0) return null;
-  ensureBotProfileIndex();
-  const record = botProfilesByCharacterID && botProfilesByCharacterID.get(id);
+  let record = botProfilesByCharacterID ? botProfilesByCharacterID.get(id) : null;
+  if (!record) {
+    if (botProfilesByCharacterID) {
+      repo.ensureTable(TABLE);
+      const direct = repo.read(TABLE, `/${id}`);
+      if (direct && direct.success && direct.data && Number(direct.data.characterID) === id) {
+        record = direct.data;
+      }
+    } else {
+      const direct = readBots()[String(id)];
+      if (direct && Number(direct.characterID) === id) {
+        record = direct;
+      } else {
+        ensureBotProfileIndex();
+        record = botProfilesByCharacterID && botProfilesByCharacterID.get(id);
+      }
+    }
+  }
   if (!record) return null;
   const charMod = require("../character/characterState");
   const readLite = charMod.peekCharacterRecord || charMod.readSharedCharacterRecord || charMod.getCharacterRecord;
@@ -359,6 +375,7 @@ function getBotByCharacterID(characterID) {
 const noFlushBotRepo = {
   write: (table, pth, data) => repo.write(table, pth, data),
   flushTableSync: () => ({ success: true, flushed: false }),
+  flushRowsSync: () => ({ success: true, flushed: false }),
 };
 function saveBot(record, options = {}) {
   return saveBotWithRepo(record, options, options && options.flush === false ? noFlushBotRepo : repo);

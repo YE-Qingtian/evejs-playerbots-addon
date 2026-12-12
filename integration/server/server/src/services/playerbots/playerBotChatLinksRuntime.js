@@ -132,7 +132,7 @@ function knownAround(bot, systemID, pilots = []) {
     if (record.characterName) rows.push({ name: String(record.characterName), typeID: TYPE_CHARACTER, itemID: positive(id) });
     if (positive(record.corporationID)) corps.add(positive(record.corporationID));
     if (positive(record.allianceID)) {
-      const alliance = safe(() => require("../corporation/allianceState").getAllianceRecord(positive(record.allianceID)), null);
+      const alliance = safe(() => deps.corporations().getAllianceRecord(positive(record.allianceID)), null);
       if (alliance && alliance.allianceName) rows.push({ name: String(alliance.allianceName), typeID: TYPE_ALLIANCE, itemID: positive(record.allianceID) });
     }
   }

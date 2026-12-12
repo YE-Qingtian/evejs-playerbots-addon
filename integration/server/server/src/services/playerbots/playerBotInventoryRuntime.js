@@ -17,11 +17,26 @@ const STRUCTURE_SERVICE_SLOT_FLAGS = Object.freeze([164, 165, 166, 167, 168, 169
 
 let invBroker = null;
 
-function getInvBroker() {
+function lookupManagedInvBroker(serviceManager) {
+  if (!serviceManager || typeof serviceManager.lookup !== "function") return null;
+  try {
+    return serviceManager.lookup("invbroker") || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function getInvBroker(session = null) {
+  const fromSession = lookupManagedInvBroker(session && session.serviceManager);
+  if (fromSession) return fromSession;
   try {
     const { getLiveInventoryBroker } = require("../inventory/corporationOfficeInventoryObservers");
-    const live = typeof getLiveInventoryBroker === "function" ? getLiveInventoryBroker() : null;
-    if (live) return live;
+    const live = typeof getLiveInventoryBroker === "function"
+      ? getLiveInventoryBroker(session && session.serviceManager)
+      : null;
+    if (live) {
+      return lookupManagedInvBroker(live.serviceManager) || live;
+    }
   } catch (_) {
     // Fall back to local broker in isolated unit tests.
   }
@@ -47,34 +62,85 @@ function unitsOf(item) {
   return Number.isFinite(units) && units > 0 ? Math.trunc(units) : 1;
 }
 
+function extractBoundObjectID(bound) {
+  return bound && bound.value && Array.isArray(bound.value.value)
+    ? bound.value.value[0]
+    : null;
+}
+
 function withBoundInventory(session, bindCall, action) {
-  const broker = getInvBroker();
+  const broker = getInvBroker(session);
   const previousBoundObjectID = session.currentBoundObjectID;
   const hadParent = previousBoundObjectID != null && broker._boundContexts instanceof Map
     ? broker._boundContexts.has(previousBoundObjectID)
     : false;
+  const parentService = previousBoundObjectID == null
+    ? null
+    : broker.serviceManager && typeof broker.serviceManager.lookup === "function"
+      ? broker.serviceManager.lookup(previousBoundObjectID, session)
+      : null;
   let boundID = null;
   try {
     const bound = bindCall(broker);
-    boundID = bound && bound.value && Array.isArray(bound.value.value) ? bound.value.value[0] : null;
+    boundID = extractBoundObjectID(bound);
     if (!boundID) throw new Error("PLAYERBOT_INVENTORY_BIND_FAILED");
     session.currentBoundObjectID = boundID;
     return action(broker);
   } finally {
-    if (boundID && boundID !== previousBoundObjectID) {
-      if (broker._boundContexts instanceof Map) {
-        broker._boundContexts.delete(boundID);
-      }
-      const states = session && session._boundObjectState;
-      if (states && typeof states === "object") {
-        for (const key of Reflect.ownKeys(states)) {
-          if (states[key] && states[key].objectID === boundID) delete states[key];
+    try {
+      if (boundID && boundID !== previousBoundObjectID) {
+        if (broker._boundContexts instanceof Map) {
+          broker._boundContexts.delete(boundID);
+        }
+        const states = session && session._boundObjectState;
+        if (states && typeof states === "object") {
+          for (const key of Reflect.ownKeys(states)) {
+            if (states[key] && states[key].objectID === boundID) delete states[key];
+          }
         }
       }
+    } finally {
+      const parentReleased =
+        (hadParent && broker._boundContexts instanceof Map && !broker._boundContexts.has(previousBoundObjectID)) ||
+        Boolean(
+          parentService &&
+          broker.serviceManager &&
+          typeof broker.serviceManager.lookup === "function" &&
+          broker.serviceManager.lookup(previousBoundObjectID, session) !== parentService,
+        );
+      session.currentBoundObjectID = parentReleased ? null : previousBoundObjectID;
     }
-    const parentReleased = hadParent && broker._boundContexts instanceof Map && !broker._boundContexts.has(previousBoundObjectID);
-    session.currentBoundObjectID = parentReleased ? null : previousBoundObjectID;
   }
+}
+
+function runInventoryOperation(session, bind, action) {
+  if (
+    !session ||
+    !bind ||
+    !action ||
+    (bind.method !== "GetInventory" && bind.method !== "GetInventoryFromId") ||
+    (action.method !== "GetCapacity" && action.method !== "Add" && action.method !== "StackAll") ||
+    !Array.isArray(bind.args) ||
+    !Array.isArray(action.args)
+  ) {
+    throw new Error("INVALID_SCOPED_INVENTORY_OPERATION");
+  }
+  return withBoundInventory(
+    session,
+    (broker) =>
+      bind.method === "GetInventory"
+        ? broker.Handle_GetInventory(bind.args, session, bind.kwargs ?? null)
+        : broker.Handle_GetInventoryFromId(bind.args, session, bind.kwargs ?? null),
+    (broker) => {
+      if (action.method === "GetCapacity") {
+        return broker.Handle_GetCapacity(action.args, session, action.kwargs ?? null);
+      }
+      if (action.method === "Add") {
+        return broker.Handle_Add(action.args, session, action.kwargs ?? null);
+      }
+      return broker.Handle_StackAll(action.args, session, action.kwargs ?? null);
+    },
+  );
 }
 
 function readKeyVal(value, key) {
@@ -466,6 +532,7 @@ function moveCargoToStructure(bot, itemID, structureID, destinationFlagID, quant
 }
 
 module.exports = {
+  runInventoryOperation,
   FLAG_CARGO,
   FLAG_DRONE_BAY,
   countCargo,

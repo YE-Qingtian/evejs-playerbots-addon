@@ -6889,6 +6889,79 @@ async function applySellOrderCrossingAfterModify(session, order, newPrice) {
   };
 }
 
+async function readRegionalOrderBookCore(args, session, project) {
+  const typeID = Number(args && args.length > 0 ? args[0] : 0) || 0;
+  const regionID = getNumericSessionValue(session, ["regionid", "regionID"]);
+  const currentStationID = getNumericSessionValue(session, [
+    "stationid",
+    "stationID",
+    "structureid",
+    "structureID",
+    "locationid",
+  ]);
+  const currentSolarSystemID = getNumericSessionValue(session, [
+    "solarsystemid2",
+    "solarsystemid",
+    "solarSystemID",
+  ]);
+  log.debug(`[MarketProxy] GetOrders type=${typeID} region=${regionID}`);
+
+  if (!typeID || !regionID) {
+    return project([], [], typeID, currentStationID, currentSolarSystemID, true);
+  }
+
+  try {
+    const result = await marketDaemonClient.call("GetOrders", {
+      region_id: regionID,
+      type_id: typeID,
+    });
+    const structureMarketAccess = createStructureMarketRowAccessScope(
+      session,
+      Date.now(),
+    );
+    const sells = structureMarketAccess.filterRows(
+      result && result.sells,
+    );
+    const buys = structureMarketAccess.filterRows(
+      result && result.buys,
+    );
+    return project(sells, buys, typeID, currentStationID, currentSolarSystemID, false);
+  } catch (error) {
+    throwMarketUnavailable("GetOrders", error);
+  }
+}
+
+function projectRegionalOrderWire(sells, buys, typeID, currentStationID, currentSolarSystemID, empty) {
+  return buildCachedMethodCallResult(
+    empty ? [EMPTY_ORDER_ROWSET, EMPTY_ORDER_ROWSET] : [
+      buildOrderRowset(sells, { currentStationID, currentSolarSystemID }),
+      buildOrderRowset(buys, { currentStationID, currentSolarSystemID }),
+    ],
+    {
+      method: "GetOrders",
+      args: [typeID],
+      sessionInfo: "solarsystemid2",
+      sessionInfoValue: currentSolarSystemID,
+    },
+  );
+}
+
+function projectRegionalOrderQuotes(sells, buys) {
+  function quotes(rows) {
+    const result = [];
+    for (const row of rows) {
+      const price = Number(roundIsk(row && row.price)) || 0;
+      const quantity = Number(row && row.vol_remaining) || 0;
+      const stationID = Number(row && row.station_id) || 0;
+      if (price > 0 && quantity > 0 && stationID > 0) {
+        result.push({ price, quantity, stationID });
+      }
+    }
+    return result;
+  }
+  return { sells: quotes(sells), buys: quotes(buys) };
+}
+
 class MarketProxyService extends BaseService {
   constructor() {
     super("marketProxy");
@@ -7038,70 +7111,12 @@ class MarketProxyService extends BaseService {
   }
 
   async Handle_GetOrders(args, session) {
-    const typeID = Number(args && args.length > 0 ? args[0] : 0) || 0;
-    const regionID = getNumericSessionValue(session, ["regionid", "regionID"]);
-    const currentStationID = getNumericSessionValue(session, [
-      "stationid",
-      "stationID",
-      "structureid",
-      "structureID",
-      "locationid",
-    ]);
-    const currentSolarSystemID = getNumericSessionValue(session, [
-      "solarsystemid2",
-      "solarsystemid",
-      "solarSystemID",
-    ]);
-    log.debug(`[MarketProxy] GetOrders type=${typeID} region=${regionID}`);
+    return readRegionalOrderBookCore(args, session, projectRegionalOrderWire);
+  }
 
-    if (!typeID || !regionID) {
-      return buildCachedMethodCallResult(
-        [EMPTY_ORDER_ROWSET, EMPTY_ORDER_ROWSET],
-        {
-          method: "GetOrders",
-          args: [typeID],
-          sessionInfo: "solarsystemid2",
-          sessionInfoValue: currentSolarSystemID,
-        },
-      );
-    }
-
-    try {
-      const result = await marketDaemonClient.call("GetOrders", {
-        region_id: regionID,
-        type_id: typeID,
-      });
-      const structureMarketAccess = createStructureMarketRowAccessScope(
-        session,
-        Date.now(),
-      );
-      const sells = structureMarketAccess.filterRows(
-        result && result.sells,
-      );
-      const buys = structureMarketAccess.filterRows(
-        result && result.buys,
-      );
-      return buildCachedMethodCallResult(
-        [
-          buildOrderRowset(sells, {
-            currentStationID,
-            currentSolarSystemID,
-          }),
-          buildOrderRowset(buys, {
-            currentStationID,
-            currentSolarSystemID,
-          }),
-        ],
-        {
-          method: "GetOrders",
-          args: [typeID],
-          sessionInfo: "solarsystemid2",
-          sessionInfoValue: currentSolarSystemID,
-        },
-      );
-    } catch (error) {
-      throwMarketUnavailable("GetOrders", error);
-    }
+  // Local advisory data only; deliberately not a remotely dispatchable Handle_.
+  async readRegionalOrderQuotes(typeID, session) {
+    return readRegionalOrderBookCore([typeID], session, projectRegionalOrderQuotes);
   }
 
   async Handle_GetOldPriceHistory(args) {
