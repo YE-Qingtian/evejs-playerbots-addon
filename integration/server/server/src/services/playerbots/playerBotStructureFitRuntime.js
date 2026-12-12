@@ -88,10 +88,28 @@ function note(key, line) {
   try { deps.logger().info(`[PlayerBots] Structure fit: ${line}`); } catch (_) { /* logging is a bonus */ }
 }
 
+let typeByNameCacheRegistry = null;
+const typeByNameCache = new Map();
+const TYPE_BY_NAME_CACHE_LIMIT = 256;
+
 function typeByName(name) {
+  const key = String(name || "").trim();
+  if (!key) return null;
   try {
-    const found = deps.registry().resolveItemByName(name);
-    return found && found.success && found.match ? found.match : null;
+    const registry = deps.registry();
+    if (!registry || typeof registry.resolveItemByName !== "function") return null;
+    if (registry !== typeByNameCacheRegistry) {
+      typeByNameCache.clear();
+      typeByNameCacheRegistry = registry;
+    }
+    if (typeByNameCache.has(key)) return typeByNameCache.get(key);
+    const found = registry.resolveItemByName(key, { exactOnly: true });
+    const match = found && found.success && found.match ? found.match : null;
+    if (typeByNameCache.size >= TYPE_BY_NAME_CACHE_LIMIT) {
+      typeByNameCache.delete(typeByNameCache.keys().next().value);
+    }
+    typeByNameCache.set(key, match);
+    return match;
   } catch (_) { return null; }
 }
 
@@ -287,6 +305,17 @@ function pass(bot, depot, now = Date.now()) {
     if (count > 0) { have.set(part.typeID, count - 1); return false; }
     return true;
   });
+  // Bring any already-fitted offline service modules online before returning
+  // "complete" (rescues fuelled structures whose service module slipped offline).
+  for (const item of fitted) {
+    if (!SERVICE.includes(Number(item.flagID))) continue;
+    if (item.moduleState && item.moduleState.online) continue;
+    try {
+      const live = (typeof deps.itemStore().findItemById === "function" && deps.itemStore().findItemById(positive(item.itemID))) || item;
+      const online = deps.serviceModules().tryAutoOnlineFittedStructureServiceModule(structureID, live);
+      if (online && online.success && online.changed !== false) stats.onlined += 1;
+    } catch (_) { /* tried again next pass */ }
+  }
   let result = "complete";
   // One part a pass; a part that is waiting lets the next one move.
   for (const part of missing) {

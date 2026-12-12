@@ -86,8 +86,41 @@ function save() {
   try { repo().write(TABLE, ROW, load()); } catch (_) { /* in memory */ }
 }
 
-// The corporation's headquarters NPC station and how far it is from a hub:
-// { stationID, systemID, jumps } or null when it is not far off.
+function resolveCorpHome(corporationID) {
+  const corp = positive(corporationID);
+  if (!corp) return { stationID: 0, systemID: 0 };
+  try {
+    const homeBase = deps.home && deps.home();
+    const base = homeBase && typeof homeBase.getHomeBase === "function" ? homeBase.getHomeBase(corp) : null;
+    if (base && positive(base.systemID || base.solarSystemID)) {
+      return { stationID: positive(base.stationID), systemID: positive(base.systemID || base.solarSystemID) };
+    }
+  } catch (_) { /* next */ }
+  try {
+    const dep = require("./playerBotCorpDepositRuntime").resolveDepot(corp);
+    if (dep && positive(dep.systemID || dep.solarSystemID)) {
+      return { stationID: positive(dep.stationID), systemID: positive(dep.systemID || dep.solarSystemID) };
+    }
+  } catch (_) { /* next */ }
+  const record = deps.corporations().getCorporationRecord(corp) || {};
+  const stationID = positive(record.stationID);
+  if (stationID) {
+    const station = stationID < 1_000_000_000 ? deps.world().getStationByID(stationID) : null;
+    if (station && positive(station.solarSystemID)) {
+      return { stationID, systemID: positive(station.solarSystemID) };
+    }
+    try {
+      const st = require("../structure/structureState").getStructureByID(stationID, { refresh: false });
+      if (st && positive(st.solarSystemID || st.systemID)) {
+        return { stationID, systemID: positive(st.solarSystemID || st.systemID) };
+      }
+    } catch (_) { /* none */ }
+  }
+  return { stationID: 0, systemID: 0 };
+}
+
+// The corporation's headquarters station/structure and how far it is from a
+// hub: { stationID, systemID, jumps } or null when it is not far off.
 function marketFor(corporationID) {
   const corp = positive(corporationID);
   if (!corp || !enabled()) return null;
@@ -96,10 +129,9 @@ function marketFor(corporationID) {
   let value = null;
   try {
     if (deps.styles().isBotCorporation(corp)) {
-      const record = deps.corporations().getCorporationRecord(corp) || {};
-      const stationID = positive(record.stationID);
-      const station = stationID && stationID < 1_000_000_000 ? deps.world().getStationByID(stationID) : null;
-      const systemID = positive(station && station.solarSystemID);
+      const home = resolveCorpHome(corp);
+      const stationID = home.stationID;
+      const systemID = home.systemID;
       if (systemID) {
         const system = deps.world().getSolarSystemByID(systemID) || {};
         const hubs = Object.values(deps.economy().REGIONAL_HUB_STATION_IDS || {})
@@ -148,8 +180,7 @@ function allianceMarketFor(bot) {
     const corps = deps.corporations();
     const allianceID = positive((corps.getCorporationRecord(corp) || {}).allianceID);
     if (!allianceID) return 0;
-    const home = positive((corps.getCorporationRecord(corp) || {}).stationID);
-    const homeSystem = positive((deps.world().getStationByID(home) || {}).solarSystemID);
+    const homeSystem = resolveCorpHome(corp).systemID;
     let best = 0;
     let bestJumps = ALLIANCE_JUMPS + 1;
     for (const memberID of corps.getAllianceCorporationIDs(allianceID) || []) {
@@ -531,4 +562,4 @@ function summary() {
   return Object.entries(all.corps).map(([corporationID, entry]) => ({ corporationID: Number(corporationID), ...entry, types: (entry.types || []).length }));
 }
 
-module.exports = { enabled, marketFor, stationFor, stocks, buysAt, planFor, advance, summary, _testing: { deps, stockList, askPrice, reset() { state = null; repository = null; eligibleCache.clear(); keepers.clear(); } } };
+module.exports = { enabled, marketFor, stationFor, stocks, buysAt, planFor, advance, summary, _testing: { deps, resolveCorpHome, stockList, askPrice, reset() { state = null; repository = null; eligibleCache.clear(); keepers.clear(); } } };

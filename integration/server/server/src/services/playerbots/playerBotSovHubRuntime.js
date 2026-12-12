@@ -26,6 +26,7 @@ const DISPATCH_EVERY_MS = 60_000;
 const RECORD_TTL_MS = 3 * 24 * 60 * 60_000;
 const LAUNCH_RANGE_METERS = 150_000;
 const CORP_RESERVE_SHARE = 0.2;
+const MAX_SOV_HUB_SPEND_ISK = 5_000_000_000;
 
 const lazy = (file) => { let cached; return () => (cached ||= require(file)); };
 const deps = {
@@ -272,8 +273,11 @@ async function advanceSupply(operation, bot, kit) {
     }
     let stationID = 0;
     try { stationID = positive(deps.operations().findUpgradeMarketStation(bot, { hullTypeID: HUB_TYPE_ID, moduleTypeIDs: [] })); } catch (_) { stationID = 0; }
-    stationID ||= positive(sellers[0].stationID);
-    const cost = priceOf(HUB_TYPE_ID) * 1.1;
+    const seller = sellers.find((entry) => positive(entry && entry.stationID) === stationID) || sellers[0];
+    stationID ||= positive(seller && seller.stationID);
+    const ask = Math.max(priceOf(HUB_TYPE_ID), Number(seller && seller.estimatedCost) || 0);
+    operation.expectedPrice = ask;
+    const cost = Math.min(MAX_SOV_HUB_SPEND_ISK, ask > 0 ? ask * 1.1 : 1_500_000_000);
     const funded = await fundFromCorporation(bot, cost, `Sovereignty Hub for ${systemID}`);
     operation.marketStationID = stationID;
     operation.stage = "to-market";
@@ -293,8 +297,29 @@ async function advanceSupply(operation, bot, kit) {
       // The market buy spends against the operation's limit: one hub at the
       // going price plus a margin (without it the quantity came out empty).
       operation.spent = Number(operation.spent) || 0;
-      const price = priceOf(HUB_TYPE_ID);
-      operation.maxSpend = Math.max(Number(operation.maxSpend) || 0, operation.spent + Math.min(1_000_000_000, price > 0 ? Math.ceil(price * 1.25) : 1_000_000_000));
+      let liveAsk = Math.max(priceOf(HUB_TYPE_ID), Number(operation.expectedPrice) || 0);
+      try {
+        const trade = require("./playerBotTradeRuntime");
+        if (trade && typeof trade.readQuote === "function") {
+          const quote = await trade.readQuote(bot.characterName, HUB_TYPE_ID);
+          const askPrice = Number(quote && quote.bestAsk && quote.bestAsk.price) || 0;
+          if (askPrice > liveAsk) liveAsk = askPrice;
+        }
+      } catch (_) { /* optional live quote */ }
+      try {
+        const liveSellers = deps.economy().findSellStationsForPackage([{ typeID: HUB_TYPE_ID, quantity: 1 }]) || [];
+        const atStation = liveSellers.find((entry) => positive(entry && entry.stationID) === stationID) || liveSellers[0];
+        const est = Number(atStation && atStation.estimatedCost) || 0;
+        if (est > liveAsk) liveAsk = est;
+      } catch (_) { /* optional seller lookup */ }
+      if (liveAsk > 0) operation.expectedPrice = liveAsk;
+      const budgetCap = Math.min(MAX_SOV_HUB_SPEND_ISK, liveAsk > 0 ? Math.ceil(liveAsk * 1.15) : MAX_SOV_HUB_SPEND_ISK);
+      let pilotBal = 0;
+      try { pilotBal = Math.max(0, Number(deps.wallet().getCharacterWallet(positive(bot.characterID))?.balance) || 0); } catch (_) { pilotBal = 0; }
+      if (pilotBal < budgetCap) {
+        await fundFromCorporation(bot, budgetCap - pilotBal, `Sovereignty Hub top-up for ${systemID}`);
+      }
+      operation.maxSpend = Math.max(Number(operation.maxSpend) || 0, operation.spent + budgetCap);
       const bought = await kit.buyMarketUnits(operation, bot, HUB_TYPE_ID, 1, stationID);
       if (bought && bought.review) return kit.block(operation, "review", bought.review);
       if (bought && bought.unavailable && positive(bought.sourceStationID) && positive(bought.sourceStationID) !== stationID) {

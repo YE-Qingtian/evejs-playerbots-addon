@@ -176,6 +176,7 @@ function defaultDeps() {
     industryChain: () => require("./playerBotIndustryChainRuntime"),
     industryStaticData: () => require("../industry/industryStaticData"),
     fitSkills: () => require("./playerBotFitSkills"),
+    config: () => require("./playerBotConfigurationRuntime"),
     override: () => require("./playerBotOverrideRuntime"),
     log: () => require("../../utils/logger"),
     now: () => Date.now(),
@@ -213,6 +214,14 @@ function industryDemandGoals(bot) {
   return [...goals];
 }
 
+function isCapitalShipsEnabled() {
+  try {
+    const cfg = deps.config();
+    if (cfg && typeof cfg.getSettings === "function") return cfg.getSettings().capitalShipsEnabled === true;
+  } catch (_) { /* env fallback */ }
+  return String(process.env.EVEJS_PLAYER_BOTS_CAPITAL_SHIPS || "").trim() === "1";
+}
+
 // The bot's plan: goals in training order, as [skillTypeID, level].
 function planFor(bot) {
   const specialty = String(bot && bot.specialty || "");
@@ -221,7 +230,7 @@ function planFor(bot) {
     try {
       // The fit curriculum knows security and piracy; sovereignty pilots fly security's ladder.
       const pilot = specialty === "sovereignty" ? { ...bot, specialty: "security" } : bot;
-      combat = deps.fitSkills().getCurriculumForBot(pilot) || [];
+      combat = deps.fitSkills().getCurriculumForBot(pilot, { capitalShipsEnabled: isCapitalShipsEnabled() }) || [];
     } catch (_) { combat = []; }
     return [...CORE_GOALS.slice(0, 12), ...combat, ...CORE_GOALS.slice(12)];
   }
