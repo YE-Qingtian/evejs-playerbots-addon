@@ -139,17 +139,20 @@ function homeFor(bot) {
   return getHomeBase(corporationOf(bot));
 }
 
-function jumpsBetween(fromSystemID, toSystemID) {
+function jumpsBetween(fromSystemID, toSystemID, routeOptions = null) {
   const from = positive(fromSystemID);
   const to = positive(toSystemID);
   if (!from || !to) return Infinity;
+  const avoidHighsec = Boolean(routeOptions && routeOptions.avoidHighsec === true);
   if (from === to) return 0;
-  const key = `${from}:${to}`;
+  const key = `${avoidHighsec ? "nohs:" : ""}${from}:${to}`;
   const cached = routeCache.get(key);
   if (cached && Date.now() - cached.at < ROUTE_CACHE_MS) return cached.hops;
   let hops = Infinity;
   try {
-    const route = deps.space().findStargateRoute(from, to);
+    const route = avoidHighsec
+      ? deps.space().findStargateRoute(from, to, { avoidHighsec: true })
+      : deps.space().findStargateRoute(from, to);
     if (route && route.success) hops = Array.isArray(route.gates) ? route.gates.length : Infinity;
   } catch { hops = Infinity; }
   if (routeCache.size > 20_000) routeCache.clear();
@@ -162,7 +165,61 @@ function distanceFromHome(bot) {
   const home = homeFor(bot);
   if (!home) return null;
   const character = readCharacterRecord(positive(bot && bot.characterID));
-  return { home, hops: jumpsBetween(character.solarSystemID, home.systemID), range: homeRangeJumps() };
+  let routeOptions = null;
+  try {
+    const space = deps.space();
+    if (space && typeof space.routeOptionsFor === "function") {
+      routeOptions = space.routeOptionsFor(bot, character.corporationID);
+    }
+  } catch { routeOptions = null; }
+  return { home, hops: jumpsBetween(character.solarSystemID, home.systemID, routeOptions), range: homeRangeJumps() };
+}
+
+// Whether a restricted capital/supercapital can safely dock at a structure HQ.
+function canShipDockAtStructure(stationID, shipTypeID) {
+  const sid = positive(stationID);
+  const shipID = positive(shipTypeID);
+  if (!sid || !shipID) return false;
+  let structureState = null;
+  try { structureState = deps.structures(); } catch { structureState = null; }
+  let structure = null;
+  try {
+    if (structureState && typeof structureState.getStructureByID === "function") {
+      structure = structureState.getStructureByID(sid, { refresh: false });
+    }
+  } catch { structure = null; }
+  if (!structure) {
+    try {
+      const world = deps.worldData();
+      if (world && typeof world.getStructureByID === "function") structure = world.getStructureByID(sid);
+    } catch { structure = null; }
+  }
+  if (!structure || structure.destroyedAt || structure.unanchoring || structure.dockable === false) return false;
+  let groupID = 0;
+  try {
+    groupID = positive((require("../inventory/itemTypeRegistry").resolveItemByTypeID(shipID) || {}).groupID);
+  } catch { groupID = 0; }
+  const isSuper = groupID === 30 || groupID === 659;
+  const stType = positive(structure.typeID);
+  try {
+    if (structureState && typeof structureState.hasStructureOneWayUndockRestriction === "function") {
+      if (structureState.hasStructureOneWayUndockRestriction(structure, shipID) === true) return false;
+    } else if (stType === 35825 || stType === 35826 || (isSuper && stType === 35827)) {
+      return false;
+    }
+    if (structureState && typeof structureState.canShipTypeDockAtStructure === "function") {
+      const verdict = structureState.canShipTypeDockAtStructure(shipID, structure);
+      if (typeof verdict === "boolean") return verdict;
+      if (verdict && typeof verdict === "object") {
+        if (verdict.success !== true) return false;
+        if (verdict.data && verdict.data.oneWayUndock === true) return false;
+        return true;
+      }
+    }
+  } catch { /* fallback below */ }
+  if (isSuper) return stType === 35834 || stType === 40340;
+  if (stType === 35836) return groupID === 883;
+  return [35833, 35834, 35827, 40340, 47512, 47513, 47514, 47515, 47516].includes(stType);
 }
 
 // A docked bot with no job, further from home than the range, flies home.
@@ -174,6 +231,24 @@ function chooseReturnHome(bot) {
   const character = readCharacterRecord(positive(bot.characterID));
   if (!positive(character.stationID || character.structureID)) return null;
   if (positive(character.stationID || character.structureID) === distance.home.stationID) return null;
+  try {
+    const space = deps.space();
+    const shipTypeID = positive(character.shipTypeID || bot.shipTypeID);
+    if (space && typeof space.isRestrictedCapitalShip === "function" &&
+        space.isRestrictedCapitalShip(shipTypeID)) {
+      const homeSys = deps.worldData().getSolarSystemByID(distance.home.systemID);
+      if (homeSys && Number(homeSys.security) >= 0.45) return null;
+      if (distance.home.kind === "structure" && !canShipDockAtStructure(distance.home.stationID, shipTypeID)) {
+        return null;
+      }
+      if (distance.home.kind === "station") {
+        try {
+          const groupID = positive((require("../inventory/itemTypeRegistry").resolveItemByTypeID(shipTypeID) || {}).groupID);
+          if (groupID === 30 || groupID === 659) return null;
+        } catch { /* ignore */ }
+      }
+    }
+  } catch { /* best effort */ }
   return { kind: "relocate", stationID: distance.home.stationID, home: true, hops: distance.hops };
 }
 

@@ -66,6 +66,29 @@ function tierLimitsFor(fit) {
   return null;
 }
 
+// Category 8 (Charge) items excluding non-ammo utility charges (cap boosters,
+// nanite repair paste, reusable scripts) carry ammunition: true so
+// ammunitionTypeIDs() and needsAmmunitionOrFighters() restock them.
+// Ice products / fuel (category 4) stay non-ammunition cargo.
+const NON_AMMO_CHARGE_GROUPS = new Set([
+  87, 907, 908, 909, 910, 911, 916, 1153, 1400, 1549, 1551, 1559, 1569, 1701, 1702,
+]);
+const NON_AMMO_CARGO_FALLBACK_IDS = new Set([
+  16272, 16273, 16274, 16275, 17887, 17888, 17889, 28668,
+]);
+function isAmmunitionCargoType(typeID) {
+  const id = Number(typeID) || 0;
+  if (!(id > 0)) return false;
+  let info = null;
+  try {
+    info = require("../inventory/itemTypeRegistry").resolveItemByTypeID(id);
+  } catch (_) { info = null; }
+  if (info && Number(info.categoryID) > 0) {
+    return Number(info.categoryID) === 8 && !NON_AMMO_CHARGE_GROUPS.has(Number(info.groupID));
+  }
+  return !NON_AMMO_CARGO_FALLBACK_IDS.has(id);
+}
+
 const materializedCache = new Map();
 function materializeFit(fit) {
   if (materializedCache.has(fit.id)) return materializedCache.get(fit.id);
@@ -101,7 +124,12 @@ function materializeFit(fit) {
     fitSlotPlan: fit.slots.map(([typeID, flagID]) => ({ typeID, flagID, family: familyForSlot(typeID, flagID) })),
     droneTypeIDs: [...(fit.droneTypeIDs || [])],
     fighterTypeIDs: [...(fit.fighterTypeIDs || [])],
-    fitCargoPlan: (fit.cargo || []).map(([typeID, quantity, flagID]) => ({ typeID, quantity, ...(flagID && { flagID }) })),
+    fitCargoPlan: (fit.cargo || []).map(([typeID, quantity, flagID]) => ({
+      typeID,
+      quantity,
+      ...(flagID && { flagID }),
+      ...(isAmmunitionCargoType(typeID) && { ammunition: true }),
+    })),
   };
   materializedCache.set(fit.id, rung);
   return rung;

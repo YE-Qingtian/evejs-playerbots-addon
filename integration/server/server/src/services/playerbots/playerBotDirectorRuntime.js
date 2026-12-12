@@ -1498,7 +1498,9 @@ function chooseTradeAssignment(bot, options, balance, operations) {
       ? operations.getRequiredUpgradeBalance(upgrade, bot)
       : (Number(upgrade.minBalance) || 0))
     : 0;
-  if (options.skipUpgrade !== true && upgrade && balance >= minUpgradeBalance &&
+  const tradeReplenishAllowance = upgrade && upgrade.replenishOnly === true && typeof operations.corpShipAllowance === "function"
+    ? Number(operations.corpShipAllowance(bot)) || 0 : 0;
+  if (options.skipUpgrade !== true && upgrade && balance + tradeReplenishAllowance >= minUpgradeBalance &&
       !upgradeCoolingDown(lastOperation)) {
     return {
       kind: "upgrade",
@@ -1547,7 +1549,9 @@ function chooseMiningAssignment(bot, options = {}) {
       ? Number(require("./playerBotCorpEconomyRuntime").getCumulativeNetProfit(bot).reinvestableProfit) || 0
       : 0;
     const hasEarnedProfit = upgrade && (upgrade.replenishOnly === true || earnedProfit >= minimumProfit);
-    if (upgrade && hasEarnedProfit && balance >= getDirectorUpgradeMinBalance(operations, bot, upgrade) &&
+    const miningReplenishAllowance = upgrade && upgrade.replenishOnly === true && typeof operations.corpShipAllowance === "function"
+      ? Number(operations.corpShipAllowance(bot)) || 0 : 0;
+    if (upgrade && hasEarnedProfit && balance + miningReplenishAllowance >= getDirectorUpgradeMinBalance(operations, bot, upgrade) &&
         !upgradeCoolingDown(peekDirectorOperation(operations, bot.characterID))) {
       return {
         kind: "upgrade",
@@ -1741,6 +1745,149 @@ function chooseIdleSovereigntySecurity(bot, operationRuntime, options = {}) {
   return rearm;
 }
 
+const DOCKED_REARM_COOLDOWN_MS = 5 * 60_000;
+const dockedRearmCooldown = new Map(); // characterID -> ms
+
+const NAKED_REFIT_TRADE_GROUPS = Object.freeze(new Set([28, 380, 513, 902, 1202]));
+const NAKED_REFIT_MINING_GROUPS = Object.freeze(new Set([463, 543, 883, 941, 1283]));
+const NAKED_REFIT_SKIP_GROUPS = Object.freeze(new Set([
+  29,   // Capsule
+  31,   // Shuttle
+  237,  // Corvette
+  30,   // Titan
+  485,  // Dreadnought
+  547,  // Carrier
+  659,  // Supercarrier
+  1538, // Force Auxiliary
+  4594, // Lancer Dreadnought
+  5120, // Heavy Capital
+]));
+
+function readDirectorCharRecord(charID) {
+  const reader = (characterState && (characterState.peekCharacterRecord || characterState.readSharedCharacterRecord)) || readSharedCharacterRecord;
+  return (typeof reader === "function" ? reader(charID) : null) || {};
+}
+
+function naturalNakedRefitRole(shipTypeID, groupID, specialty) {
+  if (NAKED_REFIT_TRADE_GROUPS.has(groupID)) return "trade";
+  if (NAKED_REFIT_MINING_GROUPS.has(groupID) || shipTypeID === 32880) return "mining";
+  return specialty === "piracy" ? "piracy" : "security";
+}
+
+// Universal cross-role naked-ship self-healing: any non-paused pilot flying a
+// 100% naked refittable hull (0 real modules in flags 11..34, excluding
+// capsules, shuttles, corvettes and restricted combat capitals) immediately
+// triggers a replenishOnly refit under its hull's natural role.
+// O(1) fast exit on the first fitted real module for every fitted ship.
+function chooseNakedShipRefitAssignment(bot, operations, options = {}) {
+  if (!bot || !operations || typeof operations.nextShipUpgrade !== "function") return null;
+  if (options && options.skipUpgrade === true) return null;
+  if (bot.status === "paused" || bot.autonomyPaused === true) return null;
+  const charID = Number(bot.characterID) || 0;
+  if (!charID) return null;
+  const lastOp = peekDirectorOperation(operations, charID);
+  if (typeof upgradeCoolingDown === "function" && upgradeCoolingDown(lastOp)) return null;
+  const char = readDirectorCharRecord(charID);
+  const shipID = Number(char.shipID) || 0;
+  const shipTypeID = Number(char.shipTypeID || bot.shipTypeID) || 0;
+  if (!shipID || !shipTypeID || shipTypeID === 670 || shipTypeID === 33328) return null;
+  let registry;
+  let itemStore;
+  try {
+    registry = require("../inventory/itemTypeRegistry");
+    itemStore = require("../inventory/itemStore");
+  } catch (_) {
+    return null;
+  }
+  if (!registry || typeof registry.resolveItemByTypeID !== "function" ||
+      !itemStore || typeof itemStore.listCharacterItems !== "function") {
+    return null;
+  }
+  const hullInfo = registry.resolveItemByTypeID(shipTypeID) || {};
+  const groupID = Number(hullInfo.groupID) || 0;
+  if (!groupID || (Number(hullInfo.categoryID) && Number(hullInfo.categoryID) !== 6) ||
+      NAKED_REFIT_SKIP_GROUPS.has(groupID)) {
+    return null;
+  }
+  let shipItems = [];
+  try {
+    shipItems = itemStore.listCharacterItems(charID, { locationID: shipID }) || [];
+  } catch (_) {
+    return null;
+  }
+  for (let i = 0; i < shipItems.length; i += 1) {
+    const item = shipItems[i];
+    if (!item) continue;
+    const flagID = Number(item.flagID) || 0;
+    if (flagID < 11 || flagID > 34) continue;
+    const catID = item.categoryID !== undefined
+      ? Number(item.categoryID)
+      : Number((registry.resolveItemByTypeID(Number(item.typeID)) || {}).categoryID);
+    if (catID !== 8) return null;
+  }
+  const naturalRole = naturalNakedRefitRole(shipTypeID, groupID, String(bot.specialty || ""));
+  let upgrade = null;
+  try {
+    upgrade = operations.nextShipUpgrade(bot, naturalRole, { nakedRefit: true });
+  } catch (_) {
+    upgrade = null;
+  }
+  if (!upgrade || upgrade.replenishOnly !== true || Number(upgrade.hullTypeID) !== shipTypeID) {
+    return null;
+  }
+  const balance = Number(getCharacterWallet(charID)?.balance) || 0;
+  const allowance = typeof operations.corpShipAllowance === "function"
+    ? Math.max(0, Number(operations.corpShipAllowance(bot)) || 0)
+    : 0;
+  const marketStationID = typeof operations.findUpgradeMarketStation === "function"
+    ? Number(operations.findUpgradeMarketStation(bot, upgrade)) || 0
+    : Number(hubStationFor(bot)) || 0;
+  if (!marketStationID) return null;
+  const minUpgradeBalance = getDirectorUpgradeMinBalance(operations, bot, upgrade);
+  if (balance + allowance < minUpgradeBalance) return null;
+  return {
+    kind: "upgrade",
+    role: naturalRole,
+    rung: upgrade,
+    marketStationID,
+  };
+}
+
+async function maybeRearmDockedBot(bot, now = Date.now()) {
+  if (!bot) return false;
+  const charID = Number(bot.characterID) || 0;
+  if (!charID) return false;
+  if (now - (Number(dockedRearmCooldown.get(charID)) || 0) < DOCKED_REARM_COOLDOWN_MS) return false;
+  const character = readSharedCharacterRecord(charID) || {};
+  const shipID = Number(character.shipID) || 0;
+  const dockedAt = Number(character.stationID || character.structureID) || 0;
+  if (!shipID || !dockedAt || Number(character.shipTypeID) === 670) return false;
+  let rearmRt;
+  try { rearmRt = require("./playerBotRearmRuntime"); } catch (_) { return false; }
+  if (!rearmRt || typeof rearmRt.dryWeapons !== "function" || typeof rearmRt.rearm !== "function") return false;
+  let dry = [];
+  try { dry = rearmRt.dryWeapons(bot, shipID) || []; } catch (_) { dry = []; }
+  if (!dry.length) return false;
+  dockedRearmCooldown.set(charID, now);
+  if (dockedRearmCooldown.size > 10_000) dockedRearmCooldown.delete(dockedRearmCooldown.keys().next().value);
+  try {
+    const outcome = await rearmRt.rearm(bot);
+    if (outcome && outcome.rearmed) {
+      try {
+        const space = require("./playerBotSpaceRuntime");
+        const session = space && typeof space.getActorSession === "function" ? space.getActorSession(bot) : null;
+        if (session) require("./playerBotCombatRangeRuntime").loadEmptyWeapons(bot, session, shipID);
+      } catch (_) { /* best effort */ }
+      try {
+        const ops = require("./playerBotOperationRuntime");
+        if (ops && typeof ops.forgetFitReadiness === "function") ops.forgetFitReadiness(charID);
+      } catch (_) { /* best effort */ }
+      return true;
+    }
+  } catch (_) { /* cooldown prevents spin */ }
+  return false;
+}
+
 function chooseRearmAssignment(bot, role, operationRuntime, options = {}, upgrade = null) {
   const id = Number(bot.characterID) || 0;
   const note = (reason) => {
@@ -1787,7 +1934,7 @@ function chooseRearmAssignment(bot, role, operationRuntime, options = {}, upgrad
     // refuses any other ship the pilot can't pay for (startShipUpgrade), and
     // counting it here sent broke pilots into an upgrade that failed every
     // pass instead of on to the free ship (2026-12-08, d78).
-    const allowance = rung.doctrine && !rung.replenishOnly && typeof operationRuntime.corpShipAllowance === "function"
+    const allowance = (rung.doctrine || rung.replenishOnly === true) && typeof operationRuntime.corpShipAllowance === "function"
       ? Number(operationRuntime.corpShipAllowance(bot)) || 0 : 0;
     const needed = getDirectorUpgradeMinBalance(operationRuntime, bot, rung);
     if (balance + allowance >= needed) {
@@ -1848,14 +1995,23 @@ function minerPatrolSystem(bot, operations) {
   const worldData = require("../../space/worldData");
   const here = BOT_CAPACITY.getBotSystemID(bot);
   const space = require("./playerBotSpaceRuntime");
+  const char = readSharedCharacterRecord(bot.characterID) || {};
+  const routeOpts = typeof space.routeOptionsFor === "function"
+    ? space.routeOptionsFor(bot, char.corporationID || corporationID) : undefined;
+  const isRestrictedCap = Boolean((routeOpts && routeOpts.avoidHighsec) ||
+    (typeof space.isRestrictedCapitalShip === "function" && space.isRestrictedCapitalShip(char.shipTypeID || bot.shipTypeID)));
   let best = null;
   for (const [systemID, miners] of [...counts].sort((a, b) => b[1] - a[1]).slice(0, 8)) {
+    if (isRestrictedCap) {
+      const sys = typeof worldData.getSolarSystemByID === "function" ? worldData.getSolarSystemByID(systemID) : null;
+      if (sys && Number(sys.security) >= 0.45) continue;
+    }
     const station = (worldData.getStationsForSystem(systemID) || [])[0];
     if (!station) continue;
     let hops = 0;
     if (here && here !== systemID) {
       try {
-        const route = space.findStargateRoute(here, systemID);
+        const route = space.findStargateRoute(here, systemID, routeOpts);
         hops = route && route.success ? route.systemIDs.length - 1 : Infinity;
       } catch (_) { hops = Infinity; }
     }
@@ -1932,6 +2088,8 @@ function chooseAssignment(bot, options = {}) {
   }
   const structurePackage = packageItem;
   if (structurePurchasePlan) return { kind: "structure-procurement", plan: structurePurchasePlan };
+  const nakedRefit = chooseNakedShipRefitAssignment(bot, operations, options);
+  if (nakedRefit) return nakedRefit;
   // Between jobs, a pilot far from its corporation's headquarters flies home
   // first, so its next job is found around home (playerBotHomeBaseRuntime.js).
   if (!options.prioritizeHeadquarters && options.skipReturnHome !== true) {
@@ -2146,7 +2304,9 @@ function chooseAssignment(bot, options = {}) {
   }
   const combatUpgradeEarned = upgrade && (upgrade.replenishOnly === true || unarmedFighter ||
     earnedProfit >= (Number(upgrade.minEarnedProfit) || 0) || Boolean(warShipSupport));
-  if (options.skipUpgrade !== true && upgrade && balance >= getDirectorUpgradeMinBalance(operationRuntime, bot, upgrade) && combatUpgradeEarned &&
+  const combatReplenishAllowance = upgrade && upgrade.replenishOnly === true && typeof operationRuntime.corpShipAllowance === "function"
+    ? Number(operationRuntime.corpShipAllowance(bot)) || 0 : 0;
+  if (options.skipUpgrade !== true && upgrade && balance + combatReplenishAllowance >= getDirectorUpgradeMinBalance(operationRuntime, bot, upgrade) && combatUpgradeEarned &&
       !upgradeCoolingDown(peekDirectorOperation(operations, bot.characterID))) {
     return {
       kind: "upgrade",
@@ -3199,6 +3359,9 @@ async function runDirectorInternal(bots = [], options = {}) {
       assignment = { kind: "colony" };
     }
     if (!assignment && headquartersWorkCanStart && structureRuntime.isMissingCorporationHeadquarters?.(bot)) { skipped(bot, "waiting for corporation headquarters work"); continue; }
+    if (!humanControlled && ["security", "piracy", "sovereignty"].includes(bot.specialty)) {
+      await maybeRearmDockedBot(bot, now);
+    }
     const liveMission = missionIsLive(BOT_CAPACITY.getBotSystemID(bot));
     if (!assignment && !humanControlled && !overSystemLimit &&
         (!liveMission || (activeAgentMissions < maxAgentMissions && summary["agent-mission"] < 4)) &&
@@ -3443,6 +3606,9 @@ async function runDirectorInternal(bots = [], options = {}) {
       continue;
     }
     assignmentAttempts += 1;
+    if (["combat", "agent-mission", "sovereignty"].includes(assignment.kind)) {
+      await maybeRearmDockedBot(bot, now);
+    }
     let result = assignment.kind === "order-courier"
       ? require("./playerBotOperationRuntime").startFulfill(bot.characterName, assignment.order)
       : assignment.kind === "order-build"
@@ -3885,7 +4051,7 @@ module.exports = {
   takeFallbackStats,
   clearAssignmentCooldowns,
   forgetRemovedPilotDirectorState,
-  _testing: { chooseRearmAssignment, readyCurrentShip, freeCombatShip, readyShipTried, readyShipRunning, freeShipGiven, readyPace, readinessSlot, chooseDowntimeAssignment, fighterOnly, saveState, saveStateDurable, flushDirectorTableDurable, industryCoolingDown, marketOrderCapacityCoolingDown, emptySaleCoolingDown, upgradeCoolingDown, combatCoolingDown, countProductiveBots, onlineHumanCorporationIDs,
+  _testing: { maybeRearmDockedBot, chooseNakedShipRefitAssignment, dockedRearmCooldown, minerPatrolSystem, chooseRearmAssignment, readyCurrentShip, freeCombatShip, readyShipTried, readyShipRunning, freeShipGiven, readyPace, readinessSlot, chooseDowntimeAssignment, fighterOnly, saveState, saveStateDurable, flushDirectorTableDurable, industryCoolingDown, marketOrderCapacityCoolingDown, emptySaleCoolingDown, upgradeCoolingDown, combatCoolingDown, countProductiveBots, onlineHumanCorporationIDs,
     chooseAssignment, chooseMiningAssignment, isFiniteDestinationWork, countBotRosterBySystem, applyRelocationReservations,
     chooseStructureMaintenanceAssignment,
     choosePostCapacityAssignment, findRelocationStation, selectWorkToPause, getCapacityWorkEntries,

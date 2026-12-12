@@ -1535,6 +1535,42 @@ function dock(bot, stationID) {
     if (!scene.getEntityByID(numericStationID)) {
       return { success: false, message: `Destination ${numericStationID} is not available in the local system.` };
     }
+    if (!worldData.getStationByID(numericStationID)) {
+      try {
+        const structureState = require("../structure/structureState");
+        if (structureState && typeof structureState.canCharacterDockAtStructure === "function") {
+          const liveShip = scene.getShipEntityForSession ? scene.getShipEntityForSession(session) : null;
+          const charRec = readCharacterRecord(bot.characterID) || {};
+          const shipTypeID = normalizePositiveID(
+            (liveShip && liveShip.typeID) || session.shipTypeID || charRec.shipTypeID || bot.shipTypeID,
+          );
+          const structureRecord =
+            (typeof structureState.getStructureByID === "function" &&
+              structureState.getStructureByID(numericStationID, { refresh: false })) ||
+            destination;
+          const access = structureState.canCharacterDockAtStructure(session, structureRecord, { shipTypeID });
+          if (!access || access.success !== true) {
+            const errCode = (access && access.errorMsg) || "STRUCTURE_DOCKING_DENIED";
+            return {
+              success: false,
+              errorMsg: errCode,
+              message: `Could not dock ${bot.characterName} at ${numericStationID}: ${errCode}.`,
+            };
+          }
+          if (
+            (access.data && access.data.oneWayUndock === true) ||
+            (typeof structureState.hasStructureOneWayUndockRestriction === "function" &&
+              structureState.hasStructureOneWayUndockRestriction(structureRecord, shipTypeID) === true)
+          ) {
+            return {
+              success: false,
+              errorMsg: "SHIP_EXCLUDED_FROM_STRUCTURE",
+              message: `Could not dock ${bot.characterName} at ${numericStationID}: SHIP_EXCLUDED_FROM_STRUCTURE.`,
+            };
+          }
+        }
+      } catch (_) { /* fall through to Handle_CmdDock if structureState unavailable */ }
+    }
     const BeyonceService = require("../ship/beyonceService");
     new BeyonceService().Handle_CmdDock([numericStationID], session);
     const character = readCharacterRecord(bot.characterID) || {};
@@ -1606,19 +1642,57 @@ function allianceBridgeEdges(allianceID) {
   // A changed network drops the alliance's cached routes.
   const signature = edges ? [...edges.values()].flat().map((edge) => `${edge.itemID}>${edge.destinationID}`).sort().join(",") : "";
   if (cached && cached.signature !== signature) {
-    for (const key of [...stargateRouteCache.keys()]) if (key.startsWith(`a${alliance}:`)) stargateRouteCache.delete(key);
+    for (const key of [...stargateRouteCache.keys()]) if (key.startsWith(`a${alliance}:`) || key.startsWith(`nohs:a${alliance}:`)) stargateRouteCache.delete(key);
   }
   if (bridgeCache.size > 500) bridgeCache.clear();
   bridgeCache.set(alliance, { at: Date.now(), edges, signature });
   return edges;
 }
+// Restricted combat/industrial capital classes prohibited from entering
+// High-Security space (security >= 0.45) via stargates. Excludes Freighters
+// (513), Jump Freighters (902), and Orca (941).
+const RESTRICTED_CAPITAL_GATE_GROUP_IDS = Object.freeze(new Set([
+  30,   // Titan
+  485,  // Dreadnought
+  547,  // Carrier
+  659,  // Supercarrier
+  883,  // Capital Industrial Ship (Rorqual)
+  1538, // Force Auxiliary
+  4594, // Lancer Dreadnought
+  5120, // Heavy Capital / Carrier variant
+]));
+const capitalGateGroupCache = new Map();
+
+function isRestrictedCapitalShip(shipTypeID) {
+  const id = normalizePositiveID(shipTypeID);
+  if (!id) return false;
+  let groupID = capitalGateGroupCache.get(id);
+  if (groupID === undefined) {
+    try {
+      const item = require("../inventory/itemTypeRegistry").resolveItemByTypeID(id);
+      groupID = normalizePositiveID(item && item.groupID);
+    } catch (_) {
+      groupID = 0;
+    }
+    if (capitalGateGroupCache.size > 4096) capitalGateGroupCache.clear();
+    capitalGateGroupCache.set(id, groupID);
+  }
+  return RESTRICTED_CAPITAL_GATE_GROUP_IDS.has(groupID);
+}
+
 // Route options for a pilot: its alliance's bridges, unless its ship was
-// refused by one lately (capitals and some hulls may not use them).
+// refused by one lately (capitals and some hulls may not use them), plus
+// avoidHighsec: true for restricted capital hulls.
 function routeOptionsFor(bot, corporationID = 0) {
   const id = normalizePositiveID(bot && bot.characterID);
-  if (id && (bridgeRefused.get(id) || 0) > Date.now()) return {};
-  const alliance = allianceOfCorporation(corporationID || (bot && bot.corporationID));
-  return alliance ? { allianceID: alliance } : {};
+  const character = id ? (readCharacterRecord(id) || {}) : {};
+  const shipTypeID = normalizePositiveID(character.shipTypeID || (bot && bot.shipTypeID));
+  const avoidHighsec = isRestrictedCapitalShip(shipTypeID);
+  const options = avoidHighsec ? { avoidHighsec: true } : {};
+  if (id && (bridgeRefused.get(id) || 0) > Date.now()) return options;
+  const alliance = allianceOfCorporation(corporationID || character.corporationID || (bot && bot.corporationID));
+  if (alliance) options.allianceID = alliance;
+  return options;
 }
 
 function findStargateRoute(fromSystemID, toSystemID, options = {}) {
@@ -1628,8 +1702,20 @@ function findStargateRoute(fromSystemID, toSystemID, options = {}) {
       !worldData.getSolarSystemByID(destinationID)) {
     return { success: false, message: "The source or destination system does not exist." };
   }
+  const avoidHighsec = Boolean(options && options.avoidHighsec === true);
+  if (avoidHighsec) {
+    const destSystem = worldData.getSolarSystemByID(destinationID);
+    if (destSystem && Number(destSystem.security) >= 0.45) {
+      return {
+        success: false,
+        reason: "CAPITAL_HIGHSEC_DESTINATION",
+        message: "Capital ships cannot route into High-Security space via stargates.",
+      };
+    }
+  }
   const bridges = options && options.allianceID ? allianceBridgeEdges(options.allianceID) : null;
-  const prefix = bridges ? `a${normalizePositiveID(options.allianceID)}:` : "";
+  const nohsPrefix = avoidHighsec ? "nohs:" : "";
+  const prefix = `${nohsPrefix}${bridges ? `a${normalizePositiveID(options.allianceID)}:` : ""}`;
   const cacheKey = `${prefix}${startID}:${destinationID}`;
   const cached = readCachedStargateRoute(cacheKey);
   if (cached) return cached;
@@ -1703,6 +1789,10 @@ function findStargateRoute(fromSystemID, toSystemID, options = {}) {
       const nextSystemID = normalizePositiveID(gate.destinationSolarSystemID) ||
         normalizePositiveID(destinationGate && destinationGate.solarSystemID);
       if (!nextSystemID) continue;
+      if (avoidHighsec) {
+        const nextSystem = worldData.getSolarSystemByID(nextSystemID);
+        if (nextSystem && Number(nextSystem.security) >= 0.45) continue;
+      }
       const cost = current.cost + routeSystemCost(nextSystemID);
       const hops = current.gates.length + 1;
       const frontier = routeFrontiersBySystem.get(nextSystemID) || [];
@@ -2481,6 +2571,7 @@ function dockUnseenIdle(watched, working, now = Date.now()) {
     const session = actorSessions.get(id);
     if (!session || isDockedSession(session) || session._transitionState) continue;
     // Read the ship where it is; never attach a detached one just to look.
+    let idleShipTypeID = 0;
     try {
       if (!session._space) continue;
       const scene = spaceRuntime.getSceneForSession(session);
@@ -2488,9 +2579,10 @@ function dockUnseenIdle(watched, working, now = Date.now()) {
       if (!entity) continue;
       if (Number(entity.warpScrambleStatus) > 0 || entity.mode === "WARP" || entity.pendingWarp) continue;
       if (require("./playerBotCombatRuntime").getControlledDrones(scene, entity.itemID).length > 0) continue;
+      idleShipTypeID = normalizePositiveID(entity.typeID || session.shipTypeID);
     } catch (_) { continue; }
     const corporationID = normalizePositiveID(session.corporationID || session.corpid || bot.corporationID);
-    const dockableID = quiet._testing.dockableIn(systemID, corporationID);
+    const dockableID = quiet._testing.dockableIn(systemID, corporationID, idleShipTypeID);
     if (!dockableID) continue;
     try {
       const moved = require("../../space/transitions").jumpSessionToDockableLocation(session, dockableID);
@@ -2563,7 +2655,7 @@ function dockStaleUnseen(watched, now = Date.now()) {
       }
     } catch (_) { continue; }
     const corporationID = normalizePositiveID(session.corporationID || session.corpid || bot.corporationID);
-    const dockableID = quiet._testing.dockableIn(systemID, corporationID);
+    const dockableID = quiet._testing.dockableIn(systemID, corporationID, normalizePositiveID(shipTypeID || session.shipTypeID));
     if (!dockableID) continue;
     try {
       const moved = require("../../space/transitions").jumpSessionToDockableLocation(session, dockableID);
@@ -2763,6 +2855,8 @@ module.exports = {
   spaceGauges,
   staleSpaceMinutes,
   routeOptionsFor,
+  isRestrictedCapitalShip,
+  RESTRICTED_CAPITAL_GATE_GROUP_IDS,
   allianceBridgeEdges,
   listedLocalPilots,
   listedScopedPilots,

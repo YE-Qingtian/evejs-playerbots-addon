@@ -153,7 +153,7 @@ function classify(item, typeID) {
   if (/structurerepair|hullrepair/.test(lower) || /Hull Repair/i.test(group)) return out("hullRep");
   if (/Assault Damage Control/i.test(name) || /assaultdamagecontrol/.test(lower)) return out("adc");
   if (/hardener|resonance/.test(lower) || /Hardener/i.test(group)) return out("hardener");
-  if (/Sensor Booster|Tracking Computer|Missile Guidance Computer|ECCM|Signal Amplifier/i.test(group)) return out("selfBuff");
+  if (info.groupID === 646 || info.groupID === 1706 || /Sensor Booster|Tracking Computer|Missile Guidance Computer|ECCM|Signal Amplifier|Drone Tracking|Capital Sensor Array|Omnidirectional Tracking Link|Networked Sensor Array/i.test(`${group} ${name}`)) return out("selfBuff");
   return null;
 }
 
@@ -289,6 +289,15 @@ function useModules(bot, attached, ctx = {}) {
   const done = { on: [], off: [] };
   const turnOn = (item, info, to = null) => { if (on(attached, item, info, to)) done.on.push(info.kind); };
   const turnOff = (item, info) => { if (off(attached, item, info)) done.off.push(info.kind); };
+
+  // Auto-load charges (Cap Boosters for Ancillary Shield Boosters, Nanite
+  // Repair Paste for Ancillary Armor Repairers) before tank activation.
+  for (const item of modules) {
+    const info = kindOf(item);
+    if (info && info.kind === "tank" && /^(fueledshieldboosting|fueledarmorrepair)$/i.test(String(info.effect || "")) && !activeState(entity, item)) {
+      ensureCharge(bot, attached, item);
+    }
+  }
 
   // Tank: shield boosters, armor repairers and hardeners by the tactical
   // engine's thresholds (it runs them too while it drives the fight; the same
