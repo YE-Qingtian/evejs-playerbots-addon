@@ -422,6 +422,7 @@ The menu on the left groups the pages by what you are doing:
 | **Processes** | Every part that carries the bots (game loop, director, scheduler, space, brain, saves) as tiles that glow by state. |
 | **Brain** | The AI chat provider and model, its health, and what the pilots said lately. |
 | **War economy** | Ships and ISK lost and destroyed, ammunition, fuel and replacements, per day and per corporation. |
+| **Market** | Open buy and sell orders and completed wallet trades for bot pilots and their corporations, searchable and paginated, with filters by station, corporation and item. Click an item for its bid/ask depth, listed stock and traded price and volume; listings alone never count as sales. |
 | **Projects** | What fleets, corporations and alliances are working toward (the coordinator; off by default, groundwork only for now). |
 | **Settings** | Autonomous work, seeding, population and work limits, timings, headquarters (home range, risk tolerance, alliance mode), bot fleets, the name library, Delete all bots. |
 | **Guide** | Plain-language help for every page and command, built in. |

@@ -477,6 +477,29 @@ function createDashboardServer(options = {}) {
       }
       return proxyMutation(response, "/v1/dashboard/corporation-priorities", "POST", await readJsonBody(request));
     }
+    if (url.pathname === "/api/market" || url.pathname === "/api/market-commodity") {
+      if (request.method !== "GET") {
+        send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET" });
+        return;
+      }
+      const query = new URLSearchParams();
+      if (url.pathname === "/api/market") {
+        const view = String(url.searchParams.get("view") || "").trim().toLowerCase();
+        if (view === "sell" || view === "trades") query.set("view", view);
+        else if (view) query.set("view", "buy");
+        const offset = positiveInteger(url.searchParams.get("offset"), 0, 10_000_000);
+        const limit = positiveInteger(url.searchParams.get("limit"), 30, 100) || 30;
+        query.set("offset", String(offset));
+        query.set("limit", String(limit));
+      }
+      for (const key of ["search", "station", "corporation", "item"]) {
+        const value = String(url.searchParams.get(key) || "").trim().slice(0, 80);
+        if (value) query.set(key, value);
+      }
+      const typeID = String(url.searchParams.get("typeID") || "").replace(/[^0-9]/g, "").slice(0, 16);
+      if (typeID) query.set("typeID", typeID);
+      return proxyApi(response, url.pathname === "/api/market" ? "/v1/dashboard/market" : "/v1/dashboard/market-commodity", query.toString() ? `?${query}` : "");
+    }
     if (url.pathname === "/api/operations") {
       if (request.method !== "GET") {
         send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET" });
