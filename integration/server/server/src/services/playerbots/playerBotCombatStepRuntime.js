@@ -89,12 +89,120 @@ function retargetWeapons(bot, attached, modules, targetID) {
   return stopped;
 }
 
+const FIGHTER_TUBE_FLAGS = Object.freeze([159, 160, 161, 162, 163]);
+const fighterTubeCountCache = new Map(); // shipTypeID -> tube count
+
+function fighterTubeCount(shipTypeID) {
+  const id = positive(shipTypeID);
+  if (!id) return 0;
+  if (fighterTubeCountCache.has(id)) return fighterTubeCountCache.get(id);
+  let count = 0;
+  try {
+    const fitting = deps.fitting();
+    const raw = fitting && typeof fitting.getTypeAttributeValue === "function"
+      ? Number(fitting.getTypeAttributeValue(id, "fighterTubes")) || 0
+      : 0;
+    count = Number.isFinite(raw) && raw > 0 ? Math.min(FIGHTER_TUBE_FLAGS.length, Math.trunc(raw)) : 0;
+  } catch (_) { count = 0; }
+  if (fighterTubeCountCache.size > 4_096) fighterTubeCountCache.clear();
+  fighterTubeCountCache.set(id, count);
+  return count;
+}
+
+function hasFighterTubes(shipTypeID) {
+  return fighterTubeCount(shipTypeID) > 0;
+}
+
+function controlledFightersInSpace(scene, shipID) {
+  const sid = positive(shipID);
+  if (!sid || !scene) return [];
+  const out = [];
+  const seen = new Set();
+  if (scene.dynamicEntities && typeof scene.dynamicEntities.values === "function") {
+    for (const entity of scene.dynamicEntities.values()) {
+      if (!entity || positive(entity.controllerID || entity.ownerShipID) !== sid) continue;
+      if (!/fighter/i.test(String(entity.kind || ""))) continue;
+      const eid = positive(entity.itemID);
+      if (eid && !seen.has(eid)) {
+        seen.add(eid);
+        out.push(entity);
+      }
+    }
+  }
+  if (!out.length) {
+    try {
+      const fr = require("../fighter/fighterRuntime");
+      if (fr && typeof fr.buildFightersInSpaceRowsForShip === "function") {
+        for (const row of fr.buildFightersInSpaceRowsForShip(scene, sid) || []) {
+          const eid = positive(row && row[1]);
+          if (eid && !seen.has(eid)) {
+            seen.add(eid);
+            out.push({ itemID: eid, tubeFlagID: positive(row[0]), typeID: positive(row[2]), kind: "fighter", controllerID: sid });
+          }
+        }
+      }
+    } catch (_) { /* no fighterRuntime */ }
+  }
+  return out;
+}
+
+function shipFighterStackCount(bot, shipID) {
+  const sid = positive(shipID);
+  if (!bot || !sid) return 0;
+  try {
+    const store = deps.itemStore();
+    const bayFlag = Number((store && store.ITEM_FLAGS && store.ITEM_FLAGS.FIGHTER_BAY) || 158);
+    const charID = positive(bot.characterID);
+    const items = store && typeof store.listContainerItems === "function"
+      ? (store.listContainerItems(charID, sid) || [])
+      : (store && typeof store.listCharacterItems === "function"
+        ? (store.listCharacterItems(charID, { locationID: sid }) || [])
+        : []);
+    return items.filter((item) => {
+      if (!item) return false;
+      const flag = Number(item.flagID);
+      return flag === bayFlag || FIGHTER_TUBE_FLAGS.includes(flag);
+    }).length;
+  } catch (_) { return 0; }
+}
+
+function recallAllFighters(attached) {
+  const out = controlledFightersInSpace(attached && attached.scene, attached && attached.entity && attached.entity.itemID);
+  if (!out.length) return 0;
+  try {
+    require("../fighter/fighterRuntime").recallFightersToTubes(attached.session, out.map((entity) => positive(entity.itemID)));
+  } catch (_) { /* best effort */ }
+  return out.length;
+}
+
+function recallHurtFighters(attached) {
+  const out = controlledFightersInSpace(attached && attached.scene, attached && attached.entity && attached.entity.itemID);
+  if (!out.length) return 0;
+  const hurt = [];
+  for (const entity of out) {
+    const state = entity.conditionState || {};
+    const health = 1 - Number(state.damage || state.structureDamage || 0);
+    if (health < 0.3) hurt.push(positive(entity.itemID));
+  }
+  if (hurt.length) {
+    try {
+      require("../fighter/fighterRuntime").recallFightersToTubes(attached.session, hurt);
+    } catch (_) { /* best effort */ }
+  }
+  return hurt.length;
+}
+
 // Out of ammunition: nothing loaded, nothing in the hold for the guns, no
-// drones in space or in the bay. Reloading (a charge in the hold) is only a
-// pause.
+// fighters or drones in space or in the bay. Reloading (a charge in the hold)
+// is only a pause.
 function isDry(bot, attached, profile, modules) {
-  if (!profile || !profile.weapons.length && !modules.length) return false;
-  const weapons = modules.filter((item) => deps.fitting().typeHasEffectName(positive(item.typeID), "turretFitted") ||
+  const list = Array.isArray(modules) ? modules : [];
+  if ((!profile || !profile.weapons.length) && !list.length) return false;
+  if (hasFighterTubes(attached && attached.entity && attached.entity.typeID)) {
+    if (controlledFightersInSpace(attached.scene, attached.entity.itemID).length > 0) return false;
+    if (shipFighterStackCount(bot, attached.entity.itemID) > 0) return false;
+  }
+  const weapons = list.filter((item) => deps.fitting().typeHasEffectName(positive(item.typeID), "turretFitted") ||
     deps.fitting().typeHasEffectName(positive(item.typeID), "launcherFitted"));
   if (!weapons.length) return false;
   const loaded = weapons.some((item) => {
@@ -103,6 +211,10 @@ function isDry(bot, attached, profile, modules) {
   if (loaded) return false;
   const inHold = weapons.some((item) => deps.ranges().ammoOptions(bot, positive(attached.entity.itemID), item).length > 0);
   if (inHold) return false;
+  // Primary gunships (4+ fitted turrets/launchers: Battleships, Marauders, BCs)
+  // with ALL guns/launchers dry must dock to rearm instead of trying to clear
+  // high-tier sites with 5 light drones.
+  if (weapons.length >= 4) return true;
   if (deps.combat().getControlledDrones(attached.scene, attached.entity.itemID).length > 0) return false;
   // Drones still in the bay count: the ship fights on with them.
   try {
@@ -115,21 +227,40 @@ function isDry(bot, attached, profile, modules) {
 
 // One rule for staying, whether the bot started the fight or was shot at:
 // the engagement policy (tank under 35% for 3 s or under 20%, hull damage,
-// capacitor) with guns counting as weapons.
-function stayVerdict(bot, attached) {
+// capacitor) with guns, fighters and logistics role accounted for.
+function stayVerdict(bot, attached, role = "", modules = null) {
   try {
     const state = deps.space().getSpaceState(bot);
     const fit = deps.fit().buildCombatFitSnapshot(bot, attached.entity).fit || {};
     const tankLayer = Number(fit.armorHP) > Number(fit.shieldCapacity) * 1.2 ? "armor" : "shield";
     const drones = deps.combat().getControlledDrones(attached.scene, attached.entity.itemID);
     const id = positive(bot.characterID);
-    const guns = fittedModules(bot, attached.entity.itemID).filter((item) => {
-      const fitting = deps.fitting();
-      return fitting.isEffectivelyOnlineModule(item) &&
-        (fitting.typeHasEffectName(positive(item.typeID), "turretFitted") || fitting.typeHasEffectName(positive(item.typeID), "launcherFitted"));
-    }).length;
-    const verdict = require("./playerBotEngagementPolicy").decide({ state, fit, tankLayer, engaged: true, deployed: drones.length, guns },
-      stayMemory.get(id), Date.now());
+    const fitted = Array.isArray(modules) ? modules : fittedModules(bot, attached.entity.itemID);
+    const fitting = deps.fitting();
+    const guns = fitted.filter((item) =>
+      fitting.isEffectivelyOnlineModule(item) &&
+      (fitting.typeHasEffectName(positive(item.typeID), "turretFitted") || fitting.typeHasEffectName(positive(item.typeID), "launcherFitted")),
+    ).length;
+    const fighters = hasFighterTubes(attached && attached.entity && attached.entity.typeID)
+      ? controlledFightersInSpace(attached.scene, attached.entity.itemID).length +
+        shipFighterStackCount(bot, attached.entity.itemID)
+      : 0;
+    const isLogi = role === "logistics";
+    let op = null;
+    try {
+      const ops = deps.operations();
+      op = typeof ops.peekOperation === "function"
+        ? ops.peekOperation(id)
+        : (typeof ops.getOperation === "function" ? ops.getOperation(id) : null);
+    } catch (_) { op = null; }
+    const inQrfOrGang = Boolean(
+      op && (["gang", "hunt", "capital", "fleet-attack"].includes(op.kind) || positive(op.defensiveTargetID)),
+    );
+    const verdict = require("./playerBotEngagementPolicy").decide(
+      { state, fit, tankLayer, engaged: true, deployed: drones.length + fighters, guns: guns + fighters, fighters, isLogi, inQrfOrGang },
+      stayMemory.get(id),
+      Date.now(),
+    );
     stayMemory.set(id, verdict.memory);
     if (stayMemory.size > 10_000) stayMemory.delete(stayMemory.keys().next().value);
     return verdict;
@@ -280,8 +411,20 @@ const lastRound = new Map(); // `${botID}:${targetID}` -> ms
 
 function dpsOf(bot, attached) {
   const profile = deps.ranges().profile(bot, attached.entity.itemID, attached.entity) || { weapons: [] };
+  let fighterDps = 0;
+  const tubes = fighterTubeCount(attached && attached.entity && attached.entity.typeID);
+  if (tubes > 0) {
+    const launchedFighters = controlledFightersInSpace(attached.scene, attached.entity.itemID);
+    if (launchedFighters.length > 0) {
+      fighterDps = launchedFighters.length * 180;
+    } else {
+      const bayFighterStacks = shipFighterStackCount(bot, attached.entity.itemID);
+      fighterDps = Math.min(tubes, bayFighterStacks) * 180;
+    }
+  }
   return profile.weapons.reduce((sum, weapon) => sum + (Number(weapon.dps) || 0), 0) +
-    deps.combat().getControlledDrones(attached.scene, attached.entity.itemID).length * 25;
+    deps.combat().getControlledDrones(attached.scene, attached.entity.itemID).length * 25 +
+    fighterDps;
 }
 
 function logiOnGrid(scene, corporationID) {
@@ -406,7 +549,7 @@ function diagnose(bot, attached, modules, result) {
     });
     require("../../utils/logger").info(`[PlayerBots] Combat step char=${id} ship=${typeName(attached.entity.typeID) || attached.entity.typeID} ` +
       `role=${result.role || "?"} guns=${weapons.length} online=${online.length} loaded=${loaded.length} fired=${Number(result.fired) || 0} ` +
-      `drones=${Number(result.drones) || 0}${result.withdraw ? ` withdraw=${result.withdraw}` : ""}${result.pursuit ? ` pursuit=${result.pursuit}` : ""}.`);
+      `drones=${Number(result.drones) || 0}${Number(result.fighters) > 0 ? ` fighters=${Number(result.fighters)}` : ""}${result.withdraw ? ` withdraw=${result.withdraw}` : ""}${result.pursuit ? ` pursuit=${result.pursuit}` : ""}.`);
   } catch (_) { /* diagnostics only */ }
 }
 
@@ -439,22 +582,47 @@ function stepInner(bot, targetEntityID, options = {}) {
     let profile = deps.ranges().profile(bot, attached.entity.itemID, attached.entity);
     const modules = fittedModules(bot, attached.entity.itemID);
     const role = roleOf(bot, attached.entity.itemID, profile);
-    const verdict = stayVerdict(bot, attached);
-    if (verdict.action !== "continue") {
-      // Withdrawing: drones home while the ship aligns (the retreat waits
-      // for them a few seconds when it can), tackle and combat modules off,
+    const verdict = stayVerdict(bot, attached, role, modules);
+    if (verdict.action === "withdraw") {
+      // Withdrawing: drones and fighters home while the ship aligns (the retreat
+      // waits for them a few seconds when it can), tackle and combat modules off,
       // the micro jump drive and ECM burst on (playerBotModuleUseRuntime).
       try {
         const out = deps.combat().getControlledDrones(attached.scene, attached.entity.itemID);
         if (out.length) deps.drones().commandReturnBay(attached.session, out.map((drone) => Number(drone.itemID)));
       } catch (_) { /* best effort */ }
+      if (hasFighterTubes(attached.entity.typeID)) {
+        try { recallAllFighters(attached); } catch (_) { /* best effort */ }
+      }
       try { require("./playerBotModuleUseRuntime").useModules(bot, attached, { target, mode: options.mode, withdrawing: true, force: true }); } catch (_) { /* modules */ }
       try { deps.operations().requestThreatRetreat(positive(bot.characterID), targetID, `combat: ${verdict.reason}`); } catch (_) { /* no job to retreat */ }
       return { handled: true, role, withdraw: verdict.reason };
     }
     if (isDry(bot, attached, profile, modules)) {
-      try { deps.operations().requestThreatRetreat(positive(bot.characterID), targetID, "combat: out of ammunition"); } catch (_) { /* no job */ }
-      return { handled: true, role, withdraw: "out-of-ammunition" };
+      const dronesInSpace = (() => {
+        try { return deps.combat().getControlledCombatDrones(attached.scene, attached.entity.itemID) || []; } catch (_) { return []; }
+      })();
+      const bayDrones = dronesInSpace.length > 0 ? 0 : (() => {
+        try {
+          const store = deps.itemStore();
+          const bayFlag = Number(store && store.ITEM_FLAGS && store.ITEM_FLAGS.DRONE_BAY);
+          const charID = positive(bot.characterID);
+          const shipID = positive(attached.entity.itemID);
+          const bay = store && typeof store.listContainerItems === "function"
+            ? (store.listContainerItems(charID, shipID, bayFlag) || [])
+            : (store && typeof store.listCharacterItems === "function"
+              ? (store.listCharacterItems(charID, { locationID: shipID, flagID: bayFlag }) || [])
+              : []);
+          return bay.filter((item) => {
+            if (!item || Number(item.flagID) !== bayFlag) return false;
+            try { return typeof deps.combat().isCombatDroneType === "function" ? deps.combat().isCombatDroneType(item.typeID) : true; } catch (_) { return true; }
+          }).length;
+        } catch (_) { return 0; }
+      })();
+      if (dronesInSpace.length === 0 && bayDrones === 0) {
+        try { deps.operations().requestThreatRetreat(positive(bot.characterID), targetID, "combat: out of ammunition"); } catch (_) { /* no job */ }
+        return { handled: true, role, withdraw: "out-of-ammunition" };
+      }
     }
     retargetWeapons(bot, attached, modules, targetID);
     if (role === "logistics" && repairStep(bot, attached, modules) > 0) return { handled: true, role };
@@ -480,9 +648,13 @@ function stepInner(bot, targetEntityID, options = {}) {
     // (an emergency retreat leaves them; that is the retreat's call).
     if (Number.isFinite(distance) && distance > 150_000) {
       const out = deps.combat().getControlledDrones(attached.scene, attached.entity.itemID);
+      const recalledFighters = hasFighterTubes(attached.entity.typeID) ? recallAllFighters(attached) : 0;
       if (out.length) {
         try { deps.drones().commandReturnBay(attached.session, out.map((drone) => Number(drone.itemID))); } catch (_) { /* retried */ }
         return { handled: true, role, pursuit: "recalling-drones" };
+      }
+      if (recalledFighters > 0) {
+        return { handled: true, role, pursuit: "recalling-fighters" };
       }
       try { deps.space().warp(bot, targetID); } catch (_) { /* retried */ }
       return { handled: true, role, pursuit: "warping" };
@@ -501,7 +673,14 @@ function stepInner(bot, targetEntityID, options = {}) {
       const combatMode = options.mode || (target && target.session ? "war" : "security");
       try { fired = deps.fleet()._combatKit.fireWeapons(bot, attached, targetID, combatMode); } catch (_) { fired = 0; }
     }
-    if (fired && profile) noteIncoming(targetID, positive(bot.characterID), profile.weapons.reduce((sum, weapon) => sum + (Number(weapon.dps) || 0), 0));
+    let fighters = 0;
+    if (hasFighterTubes(attached.entity.typeID)) {
+      try { fighters = Number(deps.fleet()._combatKit.useFighters(bot, attached, targetID)) || 0; } catch (_) { fighters = 0; }
+      try { recallHurtFighters(attached); } catch (_) { /* fighters fly on */ }
+    }
+    const weaponIncoming = fired && profile ? profile.weapons.reduce((sum, weapon) => sum + (Number(weapon.dps) || 0), 0) : 0;
+    const totalIncoming = weaponIncoming + (fighters > 0 ? fighters * 180 : 0);
+    if (totalIncoming > 0) noteIncoming(targetID, positive(bot.characterID), totalIncoming);
     let drones = deps.combat().getControlledCombatDrones(attached.scene, attached.entity.itemID);
     const controlRange = (profile && profile.droneControlRange) || 20_000;
     if (!drones.length && (!Number.isFinite(distance) || distance <= controlRange)) {
@@ -515,7 +694,7 @@ function stepInner(bot, targetEntityID, options = {}) {
       try { deps.drones().commandEngage(attached.session, idle.map((drone) => Number(drone.itemID)), targetID); } catch (_) { /* retried */ }
     }
     const movement = maneuver(bot, attached, targetID, orbit, distance);
-    return { handled: fired > 0 || drones.length > 0 || role === "tackle", role, orbit, movement, fired, drones: drones.length };
+    return { handled: fired > 0 || drones.length > 0 || fighters > 0 || role === "tackle" || role === "ewar", role, orbit, movement, fired, drones: drones.length, fighters };
   } catch (_) {
     return { handled: false };
   }
@@ -575,5 +754,5 @@ module.exports = {
   incomingDps,
   isDoomed,
   maneuver,
-  _testing: { missileWillReach, stepInterval, fastSlots, incoming, classify, orbitFor, priority, deps, oosFights, isDry, maneuver, reset() { diagAt.clear(); lastStep.clear(); roles.clear(); oosFights.clear(); stayMemory.clear(); } },
+  _testing: { stayVerdict, missileWillReach, stepInterval, fastSlots, incoming, classify, orbitFor, priority, deps, oosFights, isDry, dpsOf, hasFighterTubes, fighterTubeCount, controlledFightersInSpace, recallAllFighters, recallHurtFighters, maneuver, reset() { diagAt.clear(); lastStep.clear(); roles.clear(); oosFights.clear(); stayMemory.clear(); fighterTubeCountCache.clear(); } },
 };

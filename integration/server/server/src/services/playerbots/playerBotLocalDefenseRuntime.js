@@ -7,6 +7,8 @@ const positive = (value) =>
   Number.isSafeInteger(Number(value)) && Number(value) > 0;
 const priority = { escort: 1, damage: 2, web: 2, neut: 2, scram: 3 };
 const terminal = new Set(["closed", "expired"]);
+const TERMINAL_EVENT_RETAIN_COUNT = 32;
+const TERMINAL_EVENT_PRUNE_AGE_MS = 600_000;
 
 function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
   function read() {
@@ -177,12 +179,21 @@ function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
     return { accepted: true, eventID: event.id, status: event.status };
   }
   function dispatch(candidates) {
-    const state = read(),
+    const current = peek(),
       settings = config(),
-      time = now(),
       assigned = [];
-    let changed = false;
     if (!settings.enabled) return assigned;
+    let hasOpenEvent = false;
+    for (const event of Object.values(current.events || {})) {
+      if (event && !terminal.has(event.status) && event.status !== "resolving") {
+        hasOpenEvent = true;
+        break;
+      }
+    }
+    if (!hasOpenEvent) return assigned;
+    const state = read(),
+      time = now();
+    let changed = false;
     const events = Object.values(state.events)
       .filter((e) => !terminal.has(e.status) && e.status !== "resolving")
       .sort(
@@ -229,7 +240,7 @@ function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
             ["security", "piracy"].includes(c.role) &&
             c.systemID === event.systemID &&
             c.scope === event.scope &&
-            settings.responderIDs.includes(c.characterID) &&
+            (!Array.isArray(settings.responderIDs) || settings.responderIDs.length === 0 || settings.responderIDs.includes(c.characterID)) &&
             canAssist(c, event) === true,
         )
         .sort(
@@ -343,6 +354,10 @@ function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
     record(event, "closing", { reason });
   }
   function close(eventID, reason = "threat-ended", expired = false) {
+    const current = peek(),
+      peekEvent = current.events && current.events[eventID];
+    if (!peekEvent || terminal.has(peekEvent.status) || peekEvent.status === "resolving")
+      return false;
     const state = read(),
       event = state.events[eventID];
     if (!event || terminal.has(event.status) || event.status === "resolving")
@@ -352,6 +367,9 @@ function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
     return true;
   }
   function update(characterID, token, phase, evidence = {}) {
+    const current = peek(),
+      peekLease = current.leases && current.leases[characterID];
+    if (!peekLease || peekLease.token !== token) return false;
     const state = read(),
       lease = state.leases[characterID];
     if (!lease || lease.token !== token) return false;
@@ -400,6 +418,15 @@ function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
     return true;
   }
   function disable() {
+    const current = peek();
+    let hasOpenEvent = false;
+    for (const event of Object.values(current.events || {})) {
+      if (event && !terminal.has(event.status) && event.status !== "resolving") {
+        hasOpenEvent = true;
+        break;
+      }
+    }
+    if (!hasOpenEvent) return;
     const state = read();
     let changed = false;
     for (const event of Object.values(state.events))
@@ -426,9 +453,60 @@ function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
     }
     commit(state);
   }
+  function findPrunableTerminalEventIDs(sourceState, time) {
+    const events = sourceState.events || {};
+    const keys = Object.keys(events);
+    if (keys.length <= TERMINAL_EVENT_RETAIN_COUNT) return [];
+    const terminalEvents = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      const event = events[keys[i]];
+      if (event && terminal.has(event.status)) terminalEvents.push(event);
+    }
+    if (terminalEvents.length <= TERMINAL_EVENT_RETAIN_COUNT) return [];
+    const leasedEventIDs = new Set();
+    for (const lease of Object.values(sourceState.leases || {})) {
+      if (lease && lease.eventID) leasedEventIDs.add(lease.eventID);
+    }
+    terminalEvents.sort(
+      (a, b) =>
+        Number(b.lastThreatAt || 0) - Number(a.lastThreatAt || 0) ||
+        String(b.id || "").localeCompare(String(a.id || "")),
+    );
+    const prunable = [];
+    for (let i = TERMINAL_EVENT_RETAIN_COUNT; i < terminalEvents.length; i += 1) {
+      const event = terminalEvents[i];
+      if (
+        time - Number(event.lastThreatAt || 0) > TERMINAL_EVENT_PRUNE_AGE_MS &&
+        !leasedEventIDs.has(event.id)
+      ) {
+        prunable.push(event.id);
+      }
+    }
+    return prunable;
+  }
   function maintain() {
-    const state = read(),
-      settings = config();
+    const current = peek(),
+      settings = config(),
+      time = now();
+    let needsClose = false;
+    for (const event of Object.values(current.events || {})) {
+      if (!event || terminal.has(event.status) || event.status === "resolving") continue;
+      const disabled =
+        !settings.enabled ||
+        !localDefenseCovers(settings, event.systemID) ||
+        Object.values(event.victims || {}).some((v) => !roleEnabled(v.role));
+      if (
+        disabled ||
+        time - event.lastThreatAt >
+          (event.lastKind === "escort" ? 90000 : 30000)
+      ) {
+        needsClose = true;
+        break;
+      }
+    }
+    const prunableOnPeek = findPrunableTerminalEventIDs(current, time);
+    if (!needsClose && prunableOnPeek.length === 0) return;
+    const state = read();
     let changed = false;
     for (const event of Object.values(state.events)) {
       if (terminal.has(event.status) || event.status === "resolving") continue;
@@ -438,7 +516,7 @@ function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
         Object.values(event.victims).some((v) => !roleEnabled(v.role));
       if (
         disabled ||
-        now() - event.lastThreatAt >
+        time - event.lastThreatAt >
           (event.lastKind === "escort" ? 90000 : 30000)
       ) {
         beginClose(
@@ -450,12 +528,16 @@ function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
         changed = true;
       }
     }
+    for (const eventID of findPrunableTerminalEventIDs(state, time)) {
+      delete state.events[eventID];
+      changed = true;
+    }
     if (changed) commit(state);
   }
   function annotate(characterID, token, patch) {
-    const state = read(),
-      lease = state.leases[characterID];
-    if (!lease || lease.token !== token) return false;
+    const current = peek(),
+      peekLease = current.leases && current.leases[characterID];
+    if (!peekLease || peekLease.token !== token) return false;
     const allowed = new Set([
       "memory",
       "lastCommandAt",
@@ -468,10 +550,13 @@ function createCoordinator({ load, save, now = Date.now, config, canAssist }) {
       throw new Error("INVALID_DEFENSE_LEASE_PATCH");
     if (
       Object.entries(patch).every(
-        ([key, value]) => JSON.stringify(lease[key]) === JSON.stringify(value),
+        ([key, value]) => JSON.stringify(peekLease[key]) === JSON.stringify(value),
       )
     )
       return true;
+    const state = read(),
+      lease = state.leases[characterID];
+    if (!lease || lease.token !== token) return false;
     Object.assign(lease, clone(patch));
     commit(state);
     return true;

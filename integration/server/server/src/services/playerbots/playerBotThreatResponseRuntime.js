@@ -55,6 +55,7 @@ function wake(characterID) {
   return true;
 }
 
+const ACTIVE_COMBAT_OP_KINDS = new Set(["combat", "gang", "hunt", "capital", "cyno", "fleet-attack", "fleet-duty"]);
 const NPC_ASSESSMENT_REUSE_MS = 3_000;
 const lastNpcAssessmentByCharacter = new Map();
 
@@ -168,8 +169,13 @@ async function handleIncomingThreat(payload, dependencies = {}) {
     // PI/courier/industrial job leaves it executing business work under fire.
     // Queue the durable intent; an in-flight economic commit keeps ownership
     // until its safe handoff instead of being cancelled or replayed.
+    if (operation && ACTIVE_COMBAT_OP_KINDS.has(operation.kind) && operation.kind !== "combat" &&
+        ["active", "holding"].includes(operation.status)) {
+      wake(bot.characterID);
+      return { handled: true, action: "active-combat-op-wake", attackerEntityID };
+    }
     if (localSettings.generalRescue !== false && operation &&
-        operation.kind !== "combat" && operation.kind !== "mine" && ["active", "holding"].includes(operation.status)) {
+        !ACTIVE_COMBAT_OP_KINDS.has(operation.kind) && operation.kind !== "mine" && ["active", "holding"].includes(operation.status)) {
       operationRuntime.requestThreatRetreat(bot.characterID, attackerEntityID,
         "non-combat operation under local attack");
       return {handled:true,action:"local-rescue-noncombat-evacuation",attackerEntityID};
@@ -287,6 +293,10 @@ async function handleIncomingThreat(payload, dependencies = {}) {
       reason: decision.reason || "no-validated-combat-fit" };
   }
 
+  if (operation && ACTIVE_COMBAT_OP_KINDS.has(operation.kind) && ["active", "holding"].includes(operation.status)) {
+    wake(bot.characterID);
+    return { handled: true, action: "active-combat-op-wake", attackerEntityID };
+  }
   // Industry, courier, fleet-follow and logistics pilots keep their durable
   // transaction record, but abandon navigation and dock before resuming it.
   operationRuntime.requestThreatRetreat(bot.characterID, attackerEntityID,

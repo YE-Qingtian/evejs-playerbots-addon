@@ -6,7 +6,7 @@ const defaults = Object.freeze({
   reengageShield: 0.65,
   hullDamageLimit: 0.2,
   armorDamageLimit: 0.5,
-  activeCapFloor: 0.15,
+  activeCapFloor: 0.05,
   lowShieldMs: 3000,
   strengthRatio: 1.6,
   helpWaitMs: 15000,
@@ -79,13 +79,15 @@ function decide(input, previous = {}, now = Date.now()) {
     return answer("evade", "no-validated-effective-output");
   if (
     state.hullDamage >= p.hullDamageLimit ||
-    state.armorDamage >= p.armorDamageLimit
+    (input.tankLayer !== "armor" && state.armorDamage >= p.armorDamageLimit)
   )
     return answer("evade", "critical-structural-damage");
-  const shield = Number(state.shield),
-    cap = Number(state.capacitorRatio);
-  if (!Number.isFinite(shield)) return answer("evade", "unknown-own-reserves");
-  if (shield < p.criticalShield)
+  const activeTank = input.tankLayer === "armor"
+    ? 1 - Number(state.armorDamage || 0)
+    : Number(state.shield ?? 1);
+  const cap = Number(state.capacitorRatio);
+  if (!Number.isFinite(activeTank)) return answer("evade", "unknown-own-reserves");
+  if (activeTank < p.criticalShield)
     return answer(
       state.warpScrambleStatus > 0 ? "clear-tackle" : "evade",
       "critical-shield",
@@ -95,7 +97,7 @@ function decide(input, previous = {}, now = Date.now()) {
     (!Number.isFinite(cap) || cap < p.activeCapFloor)
   )
     return answer("evade", "active-fit-capacitor-critical");
-  if (shield < p.retreatShield) memory.lowSince ??= now;
+  if (activeTank < p.retreatShield) memory.lowSince ??= now;
   else delete memory.lowSince;
   if (memory.lowSince !== undefined && now - memory.lowSince >= p.lowShieldMs) {
     memory.withdrawing = true;
@@ -105,11 +107,11 @@ function decide(input, previous = {}, now = Date.now()) {
     );
   }
   if (memory.withdrawing) {
-    if (shield < p.reengageShield)
+    if (activeTank < p.reengageShield)
       return answer("evade", "reengagement-hysteresis");
     delete memory.withdrawing;
   }
-  if (!input.alreadyEngaged && shield < p.entryShield)
+  if (!input.alreadyEngaged && activeTank < p.entryShield)
     return answer("evade", "entry-reserve-low");
   const own = Number(input.ownEffectiveHP),
     enemy = Number(input.targetEffectiveHP);
@@ -143,7 +145,7 @@ function decide(input, previous = {}, now = Date.now()) {
   delete memory.helpWaitSince;
   if (!(own > 0 && enemy > 0))
     return answer(
-      input.alreadyEngaged && shield >= 0.65 ? "engage" : "evade",
+      input.alreadyEngaged && activeTank >= 0.65 ? "engage" : "evade",
       "opponent-strength-uncertain",
     );
   return answer(

@@ -212,6 +212,42 @@ function supportFor(bot, target, scene) {
       !["closed", "expired", "resolving"].includes(e.status) &&
       Date.now() - e.lastThreatAt <= 30000,
   );
+  const countedIDs = new Set([Number(bot.characterID)]);
+  const allyCombatWeight = (allyCharID, allyBot, allyEntity, ds, fit) => {
+    if (!allyEntity || allyEntity.destroying) return 0;
+    let hasGunsOrFighters = Number(fit && fit.weaponRange) > 0;
+    if (!hasGunsOrFighters && allyCharID > 0) {
+      try {
+        const mods = require("../fitting/liveFittingState").getFittedModuleItems(allyCharID, Number(allyEntity.itemID)) || [];
+        if (hasWeapons(mods)) hasGunsOrFighters = true;
+      } catch (_) { /* optional fitting */ }
+    }
+    if (!hasGunsOrFighters) {
+      try {
+        const stepMod = require("./playerBotCombatStepRuntime");
+        if (stepMod && stepMod._testing && typeof stepMod._testing.hasFighterTubes === "function" &&
+            stepMod._testing.hasFighterTubes(allyEntity.typeID)) {
+          if (typeof stepMod._testing.controlledFightersInSpace === "function" &&
+              stepMod._testing.controlledFightersInSpace(scene, allyEntity.itemID).length > 0) {
+            hasGunsOrFighters = true;
+          } else if (allyCharID > 0) {
+            const store = require("../inventory/itemStore");
+            const shipID = Number(allyEntity.itemID);
+            const items = typeof store.listContainerItems === "function"
+              ? (store.listContainerItems(allyCharID, shipID) || [])
+              : (store.listCharacterItems(allyCharID, { locationID: shipID }) || []);
+            if (items.some((item) => { const f = Number(item && item.flagID); return f === 158 || (f >= 159 && f <= 163); })) {
+              hasGunsOrFighters = true;
+            }
+          }
+        }
+      } catch (_) { /* optional fighter check */ }
+    }
+    if (hasGunsOrFighters) return 1;
+    const totalDrones = Math.max(Number(fit && fit.totalDrones) || 0, Array.isArray(ds) ? ds.length : 0);
+    if (totalDrones > 0) return Math.min(1, totalDrones / 5);
+    return 0;
+  };
   for (const lease of Object.values(snapshot.leases)) {
     const event = events.find((e) => e.id === lease.eventID);
     if (
@@ -246,25 +282,41 @@ function supportFor(bot, target, scene) {
     )
       continue;
     const ds = combat().getControlledDrones(scene, actor.entity.itemID);
-    // Count support only when drones are actually assigned and within control range.
     const fit = require("./playerBotCombatFitRuntime").buildCombatFitSnapshot(
       actor.bot,
       actor.entity,
       { deployedDrones: ds },
     ).fit;
-    if (
-      !fit?.ready ||
-      distance(actor.entity.position, target.position) >
-        fit.droneControlRange ||
-      !ds.some((d) => Number(d.targetID) === Number(target.itemID))
-    )
-      continue;
+    const weight = allyCombatWeight(Number(lease.characterID), actor.bot, actor.entity, ds, fit);
+    if (!(weight > 0)) continue;
+    countedIDs.add(Number(lease.characterID));
     onGridEffectiveHP +=
       combat().estimateEffectiveHitPoints(
         actor.entity.typeID,
         actor.entity,
         fit,
-      ) * Math.min(1, fit.totalDrones / 5);
+      ) * weight;
+  }
+  const botCorpID = Number(bot && bot.corporationID) || 0;
+  const sceneShips = scene && typeof scene.getShipEntities === "function"
+    ? scene.getShipEntities()
+    : (scene && scene.dynamicEntities && typeof scene.dynamicEntities.values === "function"
+      ? scene.dynamicEntities.values()
+      : []);
+  for (const ship of sceneShips || []) {
+    if (!ship || ship.destroying || String(ship.kind || "").toLowerCase() !== "ship" || !ship.session) continue;
+    const allyCharID = Number(ship.session.characterID || ship.session.charID || ship.session.charid) || 0;
+    if (!allyCharID || countedIDs.has(allyCharID) || Number(ship.itemID) === Number(target?.itemID)) continue;
+    if (target && target.position && distance(ship.position, target.position) > 250000) continue;
+    const shipCorpID = Number(ship.session.corporationID || ship.session.corpid) || 0;
+    const sameCorp = botCorpID > 0 && shipCorpID === botCorpID;
+    if (!sameCorp && !related(allyCharID, bot.characterID)) continue;
+    const ds = combat().getControlledDrones(scene, ship.itemID) || [];
+    const weight = allyCombatWeight(allyCharID, null, ship, ds, null);
+    if (!(weight > 0)) continue;
+    countedIDs.add(allyCharID);
+    onGridEffectiveHP +=
+      combat().estimateEffectiveHitPoints(ship.typeID, ship) * weight;
   }
   const ownLease = snapshot.leases[bot.characterID];
   const protectedIDs = new Set([
@@ -532,18 +584,18 @@ function reportThreat(scene, attacker, victim, kind) {
 async function advance(characterID, options = {}) {
   const c = core();
   c.maintain();
-  let snapshot = c.snapshot(),
-    lease = snapshot.leases[characterID];
+  const peeked = view();
+  let lease = peeked.leases && peeked.leases[characterID];
   if (!lease) return null;
   const owner = interrupts.acquire(characterID, "local-defense", lease.token);
   if (!owner) return { delayMs: 1000, busy: true };
   try {
-    const event = snapshot.events[lease.eventID],
+    const event = (peeked.events || {})[lease.eventID],
       actor = attached(characterID),
       settings = config.get();
     if (!settings.enabled) {
       c.disable();
-      lease = c.snapshot().leases[characterID];
+      lease = (view().leases || {})[characterID];
     }
     if (
       !actor ||
@@ -578,7 +630,7 @@ async function advance(characterID, options = {}) {
       c.update(characterID, lease.token, "disengaging", {
         reason: "pilot-or-original-operation-unavailable",
       });
-      lease = c.snapshot().leases[characterID];
+      lease = (view().leases || {})[characterID];
     }
     const controlled = combat().getControlledDrones(scene, entity.itemID);
     const target = scene.getEntityByID(event.attackerID);
@@ -615,7 +667,7 @@ async function advance(characterID, options = {}) {
       ) {
         for (const id of Object.keys(event.victims).map(Number)) wake(id);
       }
-      lease = c.snapshot().leases[characterID];
+      lease = (view().leases || {})[characterID];
     }
     if (
       lease.phase !== "disengaging" &&
@@ -624,7 +676,7 @@ async function advance(characterID, options = {}) {
       c.update(characterID, lease.token, "disengaging", {
         reason: "individual-engagement-right-expired",
       });
-      lease = c.snapshot().leases[characterID];
+      lease = (view().leases || {})[characterID];
     }
     if (lease.phase === "disengaging") {
       // Hand control back immediately when escape is pending or the pilot cannot
@@ -845,7 +897,7 @@ async function advance(characterID, options = {}) {
   }
 }
 function cancelIncident(id) {
-  const leases = Object.values(core().snapshot().leases).filter(
+  const leases = Object.values(view().leases || {}).filter(
     (l) => l.eventID === id,
   );
   const closed = core().close(id, "operator-cancelled");
