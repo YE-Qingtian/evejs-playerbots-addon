@@ -1636,6 +1636,15 @@ async function recallCombatDronesAndWait(operation, bot, defense) {
   return false;
 }
 
+// Escort-wait state is per trip: leaving the belt for any safety return must
+// clear it, or a stale start time makes the next trip's escort response
+// window expire instantly (or never, when the start time was lost).
+function clearMiningEscortWait(operation) {
+  operation.miningEscortWaiting = false;
+  operation.miningEscortWaitStartedAtMs = 0;
+  operation.miningEscortWaitLoggedAtMs = 0;
+}
+
 async function advanceMining(operation, bot) {
   if (operation.stage === "corp-deposit") return require("./playerBotCorpDepositRuntime").advance(operation, bot, corpDepositKit());
   if (Number(operation.miningThreatPolicyVersion) !== 2) {
@@ -1668,6 +1677,7 @@ async function advanceMining(operation, bot) {
       space.stopMining(bot);
       if (operation.stage !== "return") {
         operation.stage = "return";
+        clearMiningEscortWait(operation);
         operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: now };
         record(operation, `Hostile ${threat.attackerName || `pilot ${threat.attackerCharacterID || threatID}`} attacked the miner without a qualified escort able to respond; lasers stopped and the ship is withdrawing.`);
         await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
@@ -1694,12 +1704,15 @@ async function advanceMining(operation, bot) {
         await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
         return { delayMs: 3_000 };
       }
-      if (defense.tankLeft(attached.entity) < defense.FLEE_TANK) {
+      const fleeAt = typeof defense.fleeThreshold === "function"
+        ? defense.fleeThreshold(bot.characterID) : defense.FLEE_TANK;
+      if (defense.tankLeft(attached.entity) < fleeAt) {
         operation.incomingThreat.action = "retreat";
         operation.threatReturnStationID = minerEvacuationStation(operation, bot);
         operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: now };
+        clearMiningEscortWait(operation);
         operation.stage = "return";
-        record(operation, "Tank below 40%; the miner pulls its drones and warps out.");
+        record(operation, "Tank below the miner's flee line; the miner pulls its drones and warps out.");
         defense.recallCombatDrones(bot);
         await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
         return { delayMs: STEP_DELAY_MS };
@@ -1711,9 +1724,11 @@ async function advanceMining(operation, bot) {
     } else {
       let scene = null;
       let attacker = null;
+      let minerEntity = null;
       try {
         const attached = space.getActorSpace(bot);
         scene = attached.scene;
+        minerEntity = attached && attached.entity;
         attacker = scene && scene.getEntityByID(threatID);
       } catch (_) {
         // The normal mining state machine handles a ship that is already docked or recovering.
@@ -1738,16 +1753,39 @@ async function advanceMining(operation, bot) {
           operation.incomingThreat.action = "retreat";
           operation.threatReturnStationID = minerEvacuationStation(operation, bot);
           operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: now };
+          clearMiningEscortWait(operation);
           operation.stage = "return";
           record(operation, `Mining escort ${escort.characterName || escort.characterID || "assigned"} cannot cover the hostile ship; lasers stopped and the miner is withdrawing.`);
           await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
           return { delayMs: STEP_DELAY_MS };
         }
-        if (now - Number(threat.receivedAtMs || now) > 20_000 &&
+        // The escort fighting the attacker does not stop the attacker shooting
+        // the miner: below its own flee line the miner withdraws anyway.
+        const defense = require("./playerBotMinerDefenseRuntime");
+        const fleeAt = typeof defense.fleeThreshold === "function"
+          ? defense.fleeThreshold(bot.characterID) : defense.FLEE_TANK;
+        if (minerEntity && defense.tankLeft(minerEntity) < fleeAt) {
+          operation.incomingThreat.action = "retreat";
+          operation.threatReturnStationID = minerEvacuationStation(operation, bot);
+          operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: now };
+          clearMiningEscortWait(operation);
+          operation.stage = "return";
+          record(operation, "Tank below the miner's flee line while its escort fights; lasers stopped and the miner is withdrawing.");
+          await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+          return { delayMs: STEP_DELAY_MS };
+        }
+        // A missing or future response timestamp must not restart this window
+        // on every poll: only a plausible, recent stamp counts as waiting.
+        const receivedAtMs = Number(threat.receivedAtMs);
+        const responseExpired = !(Number.isFinite(receivedAtMs) && receivedAtMs > 0 &&
+          receivedAtMs <= now && now - receivedAtMs <= 20_000);
+        if (responseExpired &&
             Number(escortOperation.targetID) !== threatID &&
             Number(escortOperation.defensiveTargetID) !== threatID) {
           operation.incomingThreat.action = "retreat";
           operation.threatReturnStationID = minerEvacuationStation(operation, bot);
+          operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: now };
+          clearMiningEscortWait(operation);
           operation.stage = "return";
           record(operation, "The security escort could not establish a legal response to the attacker; the miner is withdrawing.");
           await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
@@ -1846,6 +1884,12 @@ async function advanceMining(operation, bot) {
       operation.threatReturnStationID = minerEvacuationStation(operation, bot);
       operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: Date.now() };
       operation.miningEscortLost = true;
+      // The dead assignment must not survive the trip: keeping it made every
+      // later trip return at once and blocked a replacement escort.
+      operation.escortCharacterID = 0;
+      operation.escortCharacterName = "";
+      operation.escortFitTier = 0;
+      clearMiningEscortWait(operation);
       operation.stage = "return";
       record(operation, `Security escort ${escortState.characterName || operation.escortCharacterName || escortState.characterID} was destroyed; the miner is returning to station.`);
       await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
@@ -1897,9 +1941,15 @@ async function advanceMining(operation, bot) {
           operation.miningEscortWaiting = true;
           operation.miningEscortWaitStartedAtMs = Date.now();
           record(operation, `Mining lasers paused: ${visiblePirateNpcCount} pirate rat(s) are visible and no fitted security escort is on the belt and engaging yet.`);
+        } else if (!Number(operation.miningEscortWaitStartedAtMs)) {
+          // A persisted wait without its start time (older record) would
+          // otherwise restart the response window on every poll forever.
+          operation.miningEscortWaitStartedAtMs = Date.now();
+          operation.miningEscortWaitLoggedAtMs = 0;
         }
         if (shouldWithdrawMinerWithoutEscort(state)) {
           operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: Date.now() };
+          clearMiningEscortWait(operation);
           operation.stage = "return";
           record(operation, "The miner is taking damage or warp-disrupted before escort cover is established; withdrawing to protect the remaining hull.");
           await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
@@ -1917,6 +1967,7 @@ async function advanceMining(operation, bot) {
           Date.now() - escortWaitStartedAtMs >= MINING_ESCORT_MAX_RESPONSE_WAIT_MS;
         if (noQualifiedEscort || escortResponseExpired) {
           operation.dangerousBelts = { ...(operation.dangerousBelts || {}), [String(operation.beltID)]: Date.now() };
+          clearMiningEscortWait(operation);
           operation.stage = "return";
           operation.threatReturnStationID = minerEvacuationStation(operation, bot);
           record(operation, noQualifiedEscort
@@ -2148,6 +2199,7 @@ async function advanceMining(operation, bot) {
       delete operation.incomingThreat;
       record(operation, "The ship reached its mining base after the threat response; clearing the alert before the next safe work cycle.");
     }
+    clearMiningEscortWait(operation);
     operation.stage = "unload";
     await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
   }
