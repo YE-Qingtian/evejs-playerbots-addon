@@ -380,6 +380,29 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       else sendJson(response, 200, payload);
       return;
     }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/market-commodities") {
+      const startedAt = performance.now();
+      const payload = require("./playerBotMarketDashboardRuntime").getCommodityBrowser({
+        search: url.searchParams.get("search"),
+        category: url.searchParams.get("category"),
+        noOrders: url.searchParams.get("noOrders"),
+        orders: url.searchParams.get("orders"),
+        offset: url.searchParams.get("offset"),
+        limit: url.searchParams.get("limit"),
+      });
+      telemetry.recordWork("dashboard.market-commodities", performance.now() - startedAt);
+      sendJson(response, 200, payload);
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/market-overview") {
+      const startedAt = performance.now();
+      const payload = require("./playerBotMarketDashboardRuntime").getMarketOverview({
+        limit: url.searchParams.get("limit"),
+      });
+      telemetry.recordWork("dashboard.market-overview", performance.now() - startedAt);
+      sendJson(response, 200, payload);
+      return;
+    }
     // The last 24 hours, one sample a minute (playerBotHistoryRuntime).
     if (request.method === "GET" && url.pathname === "/v1/dashboard/history") {
       sendJson(response, 200, require("./playerBotHistoryRuntime").history(url.searchParams.get("since")));

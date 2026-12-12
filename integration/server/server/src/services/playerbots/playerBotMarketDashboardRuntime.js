@@ -20,7 +20,10 @@
 //
 // Snapshots are built only when the dashboard asks, and each is reused for a
 // while (orders 30 s, trades 60 s), so polling the page cannot turn this
-// into a refresh scan of every bot wallet.
+// into a refresh scan of every bot wallet. The overview and the commodity
+// browser read those same snapshots, and the marketable-item list is a
+// static SDE index built once from the local item registry, so searching
+// or paging the browser never rescans a wallet either.
 
 const ORDERS_CACHE_MS = 30_000;
 const TRADES_CACHE_MS = 60_000;
@@ -36,7 +39,21 @@ const MAX_PAGE_SIZE = 100;
 const DEFAULT_PAGE_SIZE = 30;
 const MAX_DEPTH_LEVELS = 10;
 const MAX_FACETS = 200;
+const DEFAULT_OVERVIEW_ROWS = 10;
 const HISTORY_WINDOW_DAYS = Math.round(HISTORY_MS / (24 * 60 * 60 * 1_000));
+const DAY_MS = 24 * 60 * 60 * 1_000;
+// SDE category names for the browser's category filter, as the Industry
+// catalog labels them. A category outside this map is shown by number.
+const CATEGORY_NAMES = Object.freeze({
+  2: "Containers", 3: "Stations", 4: "Materials", 5: "Accessories", 6: "Ships",
+  7: "Modules", 8: "Charges", 9: "Blueprints", 17: "Commodities and components",
+  18: "Drones", 20: "Implants", 22: "Deployables", 23: "Starbase", 24: "Reactions",
+  25: "Asteroids", 30: "Apparel", 32: "Subsystems", 34: "Ancient relics",
+  35: "Decryptors", 39: "Infrastructure upgrades", 40: "Sovereignty structures",
+  41: "Planetary industry", 43: "Planetary commodities", 46: "Orbitals",
+  63: "Special edition", 65: "Structures", 66: "Structure modules", 87: "Fighters",
+  91: "SKINs",
+});
 
 function lazy(path) {
   let value = null;
@@ -232,7 +249,7 @@ function makeNames(bots, corporationIDs) {
     return items.get(typeID);
   }
 
-  return { party, station, item, corporation, pilot };
+  return { party, station, item };
 }
 
 // -------------------------------------------------------------------- orders
@@ -543,6 +560,136 @@ function getTradesSnapshot(now) {
   return tradesSnapshot;
 }
 
+// ------------------------------------------------------- SDE commodity index
+// The browser's item list comes from the local SDE through the item type
+// registry, never from order or wallet names: an item nobody has traded yet
+// is listed here, and an item bots merely traded is not. A type counts as
+// marketable when it is published and its SDE record lists a market group
+// (marketGroupID > 0). Published types whose record carries no market-group
+// field at all have unknown marketability: they are counted and reported as
+// unknown, and kept out of the browser, rather than passed off as known
+// marketable or known unmarketable. The index is built once per registry
+// and reused, so a browser search is a scan of this list, not of the SDE.
+
+let marketableIndex = null;
+
+function normalizeSdeType(type) {
+  const typeID = positive(type && type.typeID);
+  if (!typeID) return null;
+  const categoryID = positive(type.categoryID);
+  const categoryName = String(type.categoryName || "").trim()
+    || (categoryID ? (CATEGORY_NAMES[categoryID] || `Category ${categoryID}`) : "Unknown category");
+  const groupID = positive(type.groupID);
+  const groupName = String(type.groupName || "").trim()
+    || (groupID ? `Group ${groupID}` : "Unknown group");
+  const hasMarketGroup = type.marketGroupID !== undefined;
+  const marketGroupID = positive(type.marketGroupID);
+  const published = type.published !== false;
+  return {
+    typeID,
+    item: String(type.name || type.typeName || `Type ${typeID}`),
+    categoryID,
+    categoryName,
+    groupID,
+    groupName,
+    marketGroupID,
+    marketable: !published || hasMarketGroup ? published && marketGroupID > 0 : null,
+    published,
+  };
+}
+
+function getMarketableIndex() {
+  const registry = safe(() => deps.registry(), null);
+  if (marketableIndex && marketableIndex.registry === registry) return marketableIndex;
+  const index = {
+    registry,
+    available: false,
+    items: [],
+    byTypeID: new Map(),
+    publishedTypes: 0,
+    marketableTypes: 0,
+    unknownMarketableTypes: 0,
+  };
+  let listed = null;
+  try {
+    listed = registry && typeof registry.listItemTypes === "function" ? registry.listItemTypes() : null;
+  } catch (_) {
+    listed = null;
+  }
+  // An unreadable list is not cached: the next ask retries the registry
+  // instead of reporting the market as unknown for the rest of the run.
+  if (!Array.isArray(listed)) return index;
+  for (const type of listed) {
+    const row = normalizeSdeType(type);
+    if (!row || index.byTypeID.has(row.typeID)) continue;
+    index.byTypeID.set(row.typeID, row);
+    if (!row.published) continue;
+    index.publishedTypes += 1;
+    if (row.marketable === true) index.items.push(row);
+    else if (row.marketable === null) index.unknownMarketableTypes += 1;
+  }
+  index.items.sort((a, b) => a.categoryName.localeCompare(b.categoryName)
+    || a.groupName.localeCompare(b.groupName)
+    || a.item.localeCompare(b.item)
+    || a.typeID - b.typeID);
+  index.marketableTypes = index.items.length;
+  index.available = true;
+  marketableIndex = index;
+  return index;
+}
+
+// One SDE type by ID: from the cached index when it was built, else a single
+// registry lookup. Null means the type is not in the local SDE at all, which
+// callers report as unknown rather than as unmarketable.
+function sdeTypeFor(typeID) {
+  const id = positive(typeID);
+  if (!id) return null;
+  const index = getMarketableIndex();
+  if (index.available) return index.byTypeID.get(id) || null;
+  const type = safe(() => deps.registry().resolveItemByTypeID(id), null);
+  return type ? normalizeSdeType(type) : null;
+}
+
+function emptyTradeAggregate(typeID, item) {
+  return {
+    typeID, item, count: 0, volume: 0, value: 0, vwap: null,
+    lastAt: null, lastPrice: null, firstAt: null,
+  };
+}
+
+// Per-item trade totals over the cached snapshot rows (already newest
+// first), so the first row seen for an item is its latest trade.
+function tradeAggregates(rows) {
+  const byType = new Map();
+  for (const row of rows) {
+    let aggregate = byType.get(row.typeID);
+    if (!aggregate) {
+      aggregate = emptyTradeAggregate(row.typeID, row.item);
+      aggregate.lastAt = row.time;
+      aggregate.lastPrice = row.price;
+      byType.set(row.typeID, aggregate);
+    }
+    aggregate.count += 1;
+    aggregate.volume += row.quantity;
+    aggregate.value = round2(aggregate.value + row.total);
+    aggregate.firstAt = row.time;
+  }
+  for (const aggregate of byType.values()) {
+    aggregate.vwap = aggregate.volume > 0 ? round2(aggregate.value / aggregate.volume) : null;
+  }
+  return byType;
+}
+
+function knownTimeMs(value) {
+  const at = Date.parse(value || "");
+  return Number.isFinite(at) && at > 0 ? at : 0;
+}
+
+function overviewRowLimit(limit) {
+  const requested = Math.trunc(Number(limit) || 0);
+  return requested > 0 ? Math.min(MAX_PAGE_SIZE, requested) : DEFAULT_OVERVIEW_ROWS;
+}
+
 // -------------------------------------------------------------------- filters
 
 function partiesOf(row) {
@@ -655,6 +802,231 @@ function getMarketPage(query = {}) {
   };
 }
 
+// Best bot bid/ask and open quantities per item, aggregated once from the
+// cached orders snapshot (bot pilots and their corporations only, as built
+// by buildOrders). No wallet or per-item order read happens here: paging
+// or searching the browser reuses this map and the trades snapshot.
+function botQuotesByType(orderRows) {
+  const byType = new Map();
+  for (const row of orderRows) {
+    let quote = byType.get(row.typeID);
+    if (!quote) {
+      quote = {
+        hasOrders: true, hasBuyOrders: false, hasSellOrders: false,
+        bestBid: null, bidQuantity: 0, bidOrders: 0,
+        bestAsk: null, askQuantity: 0, askOrders: 0,
+      };
+      byType.set(row.typeID, quote);
+    }
+    if (row.side === "buy") {
+      quote.hasBuyOrders = true;
+      quote.bestBid = quote.bestBid === null ? row.price : Math.max(quote.bestBid, row.price);
+      quote.bidQuantity += row.quantity;
+      quote.bidOrders += 1;
+    } else if (row.side === "sell") {
+      quote.hasSellOrders = true;
+      quote.bestAsk = quote.bestAsk === null ? row.price : Math.min(quote.bestAsk, row.price);
+      quote.askQuantity += row.quantity;
+      quote.askOrders += 1;
+    }
+  }
+  return byType;
+}
+
+const EMPTY_QUOTE = Object.freeze({
+  hasOrders: false, hasBuyOrders: false, hasSellOrders: false,
+  bestBid: null, bidQuantity: 0, bidOrders: 0,
+  bestAsk: null, askQuantity: 0, askOrders: 0,
+});
+
+function noOrdersFilter(query) {
+  const flag = (value) => ["1", "true", "yes", "on"].includes(String(value ?? "").trim().toLowerCase());
+  if (flag(query.noOrders) || flag(query.noBotOrders) || flag(query.withoutOrders)) return true;
+  const orders = String(query.orders ?? "").trim().toLowerCase();
+  return orders === "none" || orders === "no" || orders === "noorders" || orders === "no-orders";
+}
+
+// The commodity browser: ALL published marketable SDE items by default,
+// whether or not a bot order is open. The zero-order view is an explicit
+// filter (noOrders=1, or orders=none), never the default. Each row shows
+// that item's best bid/ask and open quantities from the cached bot orders
+// snapshot, plus recent trade figures from the cached wallet-trade
+// snapshot; an item with no fill there traded zero times in the window.
+// When the SDE list itself cannot be read, the browser says so
+// (available: false, counts null) instead of claiming an empty market.
+function getCommodityBrowser(query = {}) {
+  const now = deps.now();
+  const orders = getOrdersSnapshot(now);
+  const trades = getTradesSnapshot(now);
+  const index = getMarketableIndex();
+  const search = text(query.search ?? query.item);
+  const category = text(query.category ?? query.categoryID);
+  const noOrders = noOrdersFilter(query);
+  const quotesByType = botQuotesByType(orders.rows);
+  const words = search && !/^\d+$/.test(search) ? search.toLowerCase().split(/\s+/) : [];
+  const searched = index.items.filter((item) => {
+    if (noOrders && quotesByType.has(item.typeID)) return false;
+    if (/^\d+$/.test(search)) return item.typeID === Number(search);
+    if (!words.length) return true;
+    const haystack = `${item.item} ${item.categoryName} ${item.groupName} ${item.typeID}`.toLowerCase();
+    return words.every((word) => haystack.includes(word));
+  });
+  const categoryCounts = new Map();
+  for (const item of searched) {
+    const facet = categoryCounts.get(item.categoryID)
+      || { id: item.categoryID, name: item.categoryName, count: 0 };
+    facet.count += 1;
+    categoryCounts.set(item.categoryID, facet);
+  }
+  const categories = [...categoryCounts.values()]
+    .sort((a, b) => (a.id === 0 ? 1 : 0) - (b.id === 0 ? 1 : 0) || a.name.localeCompare(b.name));
+  const matching = searched.filter((item) => {
+    if (!category) return true;
+    return /^\d+$/.test(category)
+      ? item.categoryID === Number(category)
+      : item.categoryName.toLowerCase().includes(category.toLowerCase());
+  });
+  const aggregates = tradeAggregates(trades.rows);
+  const paged = page(matching, query.offset, query.limit,
+    (a, b) => a.item.localeCompare(b.item) || a.typeID - b.typeID);
+  return {
+    view: "commodities",
+    generatedAt: iso(now),
+    available: index.available,
+    rows: paged.rows.map((item) => ({
+      ...item,
+      name: item.item,
+      ...(quotesByType.get(item.typeID) || EMPTY_QUOTE),
+      recentTrades: aggregates.get(item.typeID) || emptyTradeAggregate(item.typeID, item.item),
+    })),
+    total: paged.total,
+    offset: paged.offset,
+    limit: paged.limit,
+    filters: { search, category, noOrders },
+    facets: { categories },
+    history: trades.history,
+    coverage: {
+      scope: noOrders
+        ? "Published marketable SDE items with no open buy or sell orders from bot pilots or their corporations"
+        : "Published marketable SDE items; best bid, best ask and open quantities are from open orders of bot pilots and their corporations only",
+      orders: orders.coverage,
+      trades: trades.coverage,
+      sdeAvailable: index.available,
+      marketableTypes: index.available ? index.marketableTypes : null,
+      publishedTypes: index.available ? index.publishedTypes : null,
+      unknownMarketableTypes: index.available ? index.unknownMarketableTypes : null,
+      noOrderMarketableTypes: index.available
+        ? index.items.filter((item) => !quotesByType.has(item.typeID)).length
+        : null,
+      withOrderMarketableTypes: index.available
+        ? index.items.filter((item) => quotesByType.has(item.typeID)).length
+        : null,
+      generatedAt: iso(now),
+    },
+  };
+}
+
+// The overview: recent traded volume and value over the whole bot-wallet
+// window (and trailing 24 hours), the items traded in that window that have
+// no bot sell order open, and the oldest unfilled buy orders. Buy orders
+// whose listing time is unknown are counted and named as excluded; they are
+// never guessed at or ranked by something else.
+function getMarketOverview(query = {}) {
+  const now = deps.now();
+  const orders = getOrdersSnapshot(now);
+  const trades = getTradesSnapshot(now);
+  const index = getMarketableIndex();
+  const rowLimit = overviewRowLimit(query.limit);
+  const aggregates = tradeAggregates(trades.rows);
+  const sellTypes = new Set();
+  const buyCounts = new Map();
+  for (const row of orders.rows) {
+    if (row.side === "sell") sellTypes.add(row.typeID);
+    else buyCounts.set(row.typeID, (buyCounts.get(row.typeID) || 0) + 1);
+  }
+  const tradedWithoutSell = [...aggregates.values()]
+    .filter((aggregate) => !sellTypes.has(aggregate.typeID))
+    .sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt)
+      || b.value - a.value
+      || String(a.item).localeCompare(String(b.item)));
+  const tradedRows = tradedWithoutSell.slice(0, rowLimit).map((aggregate) => {
+    const sde = sdeTypeFor(aggregate.typeID);
+    return {
+      ...aggregate,
+      categoryID: sde ? sde.categoryID : 0,
+      categoryName: sde ? sde.categoryName : "Unknown category",
+      groupID: sde ? sde.groupID : 0,
+      groupName: sde ? sde.groupName : "Unknown group",
+      buyOrderCount: buyCounts.get(aggregate.typeID) || 0,
+      sellOrderCount: 0,
+      hasSellOrders: false,
+    };
+  });
+  let unknownTimestampBuyOrders = 0;
+  const timedBuys = [];
+  for (const row of orders.rows) {
+    if (row.side !== "buy") continue;
+    const issuedAtMs = knownTimeMs(row.time);
+    if (!issuedAtMs) {
+      unknownTimestampBuyOrders += 1;
+      continue;
+    }
+    timedBuys.push({ ...row, issuedAtMs, ageMs: Math.max(0, orders.at - issuedAtMs) });
+  }
+  timedBuys.sort((a, b) => a.issuedAtMs - b.issuedAtMs
+    || b.price - a.price
+    || String(a.orderID).localeCompare(String(b.orderID)));
+  const dayAgo = trades.at - DAY_MS;
+  const last24 = { count: 0, volume: 0, value: 0 };
+  for (const row of trades.rows) {
+    if (knownTimeMs(row.time) < dayAgo) continue;
+    last24.count += 1;
+    last24.volume += row.quantity;
+    last24.value = round2(last24.value + row.total);
+  }
+  const orderedTypes = new Set(orders.rows.map((row) => row.typeID));
+  return {
+    view: "overview",
+    generatedAt: iso(now),
+    limit: rowLimit,
+    recentTrades: {
+      windowDays: trades.history.windowDays,
+      from: trades.history.from,
+      to: trades.history.to,
+      count: trades.rows.length,
+      volume: trades.rows.reduce((sum, row) => sum + row.quantity, 0),
+      value: round2(trades.rows.reduce((sum, row) => sum + row.total, 0)),
+      earliestAt: trades.history.earliestAt,
+      latestAt: trades.history.latestAt,
+    },
+    last24Hours: last24,
+    tradedWithoutSellOrders: tradedRows,
+    oldestUnfilledBuyOrders: timedBuys.slice(0, rowLimit),
+    counts: {
+      openBuyOrders: timedBuys.length + unknownTimestampBuyOrders,
+      openSellOrders: orders.rows.filter((row) => row.side === "sell").length,
+      buyOrdersWithKnownTime: timedBuys.length,
+      buyOrdersWithUnknownTime: unknownTimestampBuyOrders,
+      tradedItems: aggregates.size,
+      tradedItemsWithoutSellOrders: tradedWithoutSell.length,
+    },
+    marketable: {
+      available: index.available,
+      marketableTypes: index.available ? index.marketableTypes : null,
+      unknownMarketableTypes: index.available ? index.unknownMarketableTypes : null,
+      noOrderMarketableTypes: index.available
+        ? index.items.filter((item) => !orderedTypes.has(item.typeID)).length
+        : null,
+    },
+    history: trades.history,
+    coverage: {
+      scope: "Open orders of bot pilots and their corporations, and their wallet trades in the window below",
+      orders: orders.coverage,
+      trades: trades.coverage,
+    },
+  };
+}
+
 function depthLevels(orders, direction) {
   const byPrice = new Map();
   for (const order of orders) {
@@ -677,6 +1049,20 @@ function getCommodityDetail(query = {}) {
   const trades = getTradesSnapshot(now);
   const names = makeNames(new Map(), new Set());
   if (!typeID) {
+    const needle = itemText.toLowerCase();
+    // The SDE index first, so an item with no bot order or trade can still
+    // be opened by name; the order/trade names are the fallback for when
+    // the SDE list is unavailable.
+    const index = getMarketableIndex();
+    if (index.available) {
+      const hit = index.items
+        .filter((item) => item.item.toLowerCase() === needle || item.item.toLowerCase().includes(needle))
+        .sort((a, b) => (a.item.toLowerCase() === needle ? -1 : 0) - (b.item.toLowerCase() === needle ? -1 : 0)
+          || a.item.localeCompare(b.item))[0];
+      if (hit) typeID = hit.typeID;
+    }
+  }
+  if (!typeID) {
     const known = new Map();
     for (const row of [...orders.rows, ...trades.rows]) {
       if (!known.has(row.typeID)) known.set(row.typeID, row.item);
@@ -689,6 +1075,9 @@ function getCommodityDetail(query = {}) {
     if (!candidates.length) {
       return {
         found: false, typeID: 0, item: itemText,
+        categoryID: 0, categoryName: "Unknown category", groupID: 0, groupName: "Unknown group",
+        marketGroupID: 0, marketable: null,
+        hasBuyOrders: false, hasSellOrders: false,
         bestBid: null, bestAsk: null, spread: null, spreadPercent: null,
         bidQuantity: 0, askQuantity: 0, bidOrders: 0, askOrders: 0,
         depth: { bids: [], asks: [] },
@@ -712,10 +1101,21 @@ function getCommodityDetail(query = {}) {
   const volume = itemTrades.reduce((sum, row) => sum + row.quantity, 0);
   const value = round2(itemTrades.reduce((sum, row) => sum + row.total, 0));
   const newest = itemTrades[0] || null;
+  const sde = sdeTypeFor(typeID);
   return {
     found: true,
     typeID,
-    item: (itemTrades[0]?.item) || (buyOrders[0]?.item) || (sellOrders[0]?.item) || names.item(typeID) || `Type ${typeID}`,
+    item: (itemTrades[0]?.item) || (buyOrders[0]?.item) || (sellOrders[0]?.item) || sde?.item || names.item(typeID) || `Type ${typeID}`,
+    categoryID: sde ? sde.categoryID : 0,
+    categoryName: sde ? sde.categoryName : "Unknown category",
+    groupID: sde ? sde.groupID : 0,
+    groupName: sde ? sde.groupName : "Unknown group",
+    marketGroupID: sde ? sde.marketGroupID : 0,
+    // True/false when the SDE record says, null when it does not say or the
+    // type is not in the local SDE: unknown is shown as unknown.
+    marketable: sde ? sde.marketable : null,
+    hasBuyOrders: buyOrders.length > 0,
+    hasSellOrders: sellOrders.length > 0,
     bestBid,
     bestAsk,
     spread: bestBid !== null && bestAsk !== null ? round2(bestAsk - bestBid) : null,
@@ -749,6 +1149,8 @@ function getCommodityDetail(query = {}) {
 module.exports = {
   getMarketPage,
   getCommodityDetail,
+  getCommodityBrowser,
+  getMarketOverview,
   ORDERS_CACHE_MS,
   TRADES_CACHE_MS,
   HISTORY_MS,
@@ -758,6 +1160,7 @@ module.exports = {
     reset() {
       ordersSnapshot = null;
       tradesSnapshot = null;
+      marketableIndex = null;
     },
     normalizeCopy,
     dedupeCopies,

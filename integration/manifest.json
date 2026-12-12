@@ -523,8 +523,8 @@
     },
     "server/src/services/playerbots/playerBotAddonApiRuntime.js": {
       "baseSha256": null,
-      "sourceSha256": "8e61ba997df3338f5eb17e0b88e553fca050c091fe0666c4de4a036709414a6c",
-      "overlaySha256": "8e61ba997df3338f5eb17e0b88e553fca050c091fe0666c4de4a036709414a6c",
+      "sourceSha256": "31a2921f3b0207df843c8e88e42514d957450603470800ea39284d3cecf43bc7",
+      "overlaySha256": "31a2921f3b0207df843c8e88e42514d957450603470800ea39284d3cecf43bc7",
       "subsystem": "playerbots-core"
     },
     "server/src/services/playerbots/playerBotAgentMissionRuntime.js": {
@@ -1856,8 +1856,8 @@
     "server/src/services/playerbots/playerBotMarketDashboardRuntime.js": {
       "baseSha256": null,
       "subsystem": "playerbots-core",
-      "sourceSha256": "907b38af8a3ecb4e9909813f3f999e4104ed2482d658f1663131664fdfa4d9a1",
-      "overlaySha256": "907b38af8a3ecb4e9909813f3f999e4104ed2482d658f1663131664fdfa4d9a1"
+      "sourceSha256": "c1fcf8a51801770b235605eda1435b1789878d3f144535e11afaf7d228a6f57d",
+      "overlaySha256": "c1fcf8a51801770b235605eda1435b1789878d3f144535e11afaf7d228a6f57d"
     }
   },
   "addonFiles": {
@@ -1909,10 +1909,10 @@
     "addons/playerbots/dashboard/js/view-story.js": "41f2809e987213836829d1096a4533152632028ef9c9745efedfe6d4cbf97e8a",
     "addons/playerbots/dashboard/js/view-world.js": "888c6b1daa237e3906c45c4078a409fd5d6ec81a5b24a6b215728802d85eca25",
     "addons/playerbots/dashboard/styles.css": "812a4ff2ebf00fc9e052a0a9f76584a1bbe159a9ff25288de6a5cdeb4abb6f8d",
-    "addons/playerbots/dashboard-server.js": "837f18d6ac46897c3a62542796c452ae6bfe58adddd90c1a2da1066902f0104e",
+    "addons/playerbots/dashboard-server.js": "291712e84e9557ddae82e9c73a9c38f3feaf40864e70a1b3eca92f3e33316a0d",
     "addons/playerbots/index.js": "a2127c74988f4994061ca61d0f453f35eca7d3f3a2fa301876a44917c5b212d8",
     "addons/playerbots/manifest.json": "9ab945bd7813cc542ac34c9f1e5fc3d2e7023dd31f91be2c938619a1c8b24d42",
     "addons/playerbots/playerbots.py": "f375e4dc136b61ded768214fde7240ce914e8a6be5b334e8d51291e83af41660",
-    "addons/playerbots/dashboard/js/view-market.js": "42b742464da064e1cd8b47557d6b625eb9accb13dc08901164f60fa261673a8e"
+    "addons/playerbots/dashboard/js/view-market.js": "ca064075048adfd4380b0fa3823b51169b0874cfc584976244543ef5a26ce6f4"
   }
 }
